@@ -324,7 +324,7 @@ pub(crate) async fn require_owner(st: &ChatState, headers: &HeaderMap) -> Result
         return Err(refuse(
             StatusCode::UNAUTHORIZED,
             "auth.owner_gate.missing_bearer",
-            "missing bearer session token",
+            "You are not signed in. Sign in as this device's owner, then try again.",
         ));
     };
     let caller = match resolve_bearer(&st.engine, token).await {
@@ -338,14 +338,14 @@ pub(crate) async fn require_owner(st: &ChatState, headers: &HeaderMap) -> Result
             return Err(refuse(
                 StatusCode::FORBIDDEN,
                 "auth.owner_gate.not_owner",
-                "contacts and chat are owner (SYSTEM_ADMIN) surfaces",
+                "You are signed in, but not as this device's owner. This act needs the owner account (full access).",
             ))
         }
         Ok(None) => {
             return Err(refuse(
                 StatusCode::UNAUTHORIZED,
                 "auth.owner_gate.invalid_session",
-                "invalid or expired session",
+                "Your session is no longer valid. Sign in again to continue.",
             ))
         }
         Err(e) => {
@@ -603,7 +603,7 @@ fn owner_only(owner: &Owner) -> Result<(), Response> {
         return Err(refuse(
             StatusCode::FORBIDDEN,
             "contacts.delegate_may_not_answer",
-            "answering a contact request is the owner's own act",
+            "This sign-in acts for the owner, and that doesn't include answering contact requests. Sign in as this device's owner to answer them.",
         ));
     }
     Ok(())
@@ -1653,7 +1653,7 @@ pub(crate) fn dial_hints_of_code(
         return Err(refuse(
             StatusCode::BAD_REQUEST,
             "contacts.malformed_body",
-            "key_id must be a non-empty federation key id",
+            "That didn't work, and it isn't anything you did. Update CIRIS, then try again.",
         ));
     }
     let code = match FedCodeE2::decode(input) {

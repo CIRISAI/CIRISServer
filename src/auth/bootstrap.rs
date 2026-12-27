@@ -866,8 +866,7 @@ fn verify_node_code_pin(st: &SetupState, req: &SetupRootRequest) -> Option<Respo
         return Some(super::refusal::refuse(
             StatusCode::BAD_REQUEST,
             "auth.claim.wrong_node",
-            "supplied NodeCode does not match this node's identity — \
-             you may have reached the wrong node",
+            "The claim reached a different device than the one your code is for, so nothing was claimed. Check the code, then try again.",
         ));
     }
     None

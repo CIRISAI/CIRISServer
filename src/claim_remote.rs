@@ -560,8 +560,7 @@ async fn claim_remote_handler(
             return crate::auth::refusal::refuse(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "claim.no_identity",
-                "no responsible-user identity yet — create your federation ID \
-                 (POST /v1/self/identity) before claiming ownership",
+                "Your CIRIS ID isn't on this device yet, so there was nothing to sign the claim with. Set up your CIRIS ID here first, then try again.",
             )
         }
         Err(e) => {
@@ -796,8 +795,7 @@ fn claim_refusal(e: &ClaimRemoteError) -> Response {
                 (Some("auth.claim.wrong_node"), _) => refuse_with(
                     code,
                     "auth.claim.wrong_node",
-                    "supplied NodeCode does not match this node's identity — \
-                     you may have reached the wrong node",
+                    "The claim reached a different device than the one your code is for, so nothing was claimed. Check the code, then try again.",
                     extra,
                 ),
                 _ => refuse_with(

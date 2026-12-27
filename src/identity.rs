@@ -1377,7 +1377,7 @@ fn parse_backend(req: &SelfIdentityRequest) -> Result<UserIdentityBackend, Respo
         other => Err(crate::auth::refusal::refuse_detail(
             StatusCode::BAD_REQUEST,
             "self_identity.backend_unknown",
-            "This device doesn't know that way of keeping a key.",
+            "This device doesn't know that way of keeping a key. Choose another one.",
             format!("unknown backend {other:?} — use pkcs11 | platform-sealed | software"),
         )),
     }
@@ -1428,7 +1428,7 @@ async fn self_identity_handler(
                 return crate::auth::refusal::refuse_detail(
                     StatusCode::BAD_REQUEST,
                     "self_identity.malformed",
-                    "The request couldn't be read.",
+                    "The request couldn't be read, so no CIRIS ID was made.",
                     e,
                 )
             }
@@ -1547,7 +1547,7 @@ async fn self_identity_handler(
         return crate::auth::refusal::refuse_detail(
             StatusCode::INTERNAL_SERVER_ERROR,
             "self_identity.no_place",
-            "This device couldn't make a folder for the new key.",
+            "This device couldn't make a folder for the new key. Check that it has free space, then try again.",
             format!("create user seed dir: {e}"),
         );
     }
@@ -1587,7 +1587,7 @@ async fn self_identity_handler(
                         return crate::auth::refusal::refuse_detail(
                             StatusCode::INTERNAL_SERVER_ERROR,
                             "self_identity.not_finished",
-                            "The CIRIS ID was made, but this device couldn't finish setting it up.",
+                            "The CIRIS ID was made, but this device couldn't finish setting it up. Close CIRIS and open it again.",
                             format!("re-open the minted identity: {e:#}"),
                         )
                     }
@@ -1601,7 +1601,7 @@ async fn self_identity_handler(
                         return crate::auth::refusal::refuse_detail(
                             StatusCode::INTERNAL_SERVER_ERROR,
                             "self_identity.not_finished",
-                            "The CIRIS ID was made, but this device couldn't finish setting it up.",
+                            "The CIRIS ID was made, but this device couldn't finish setting it up. Close CIRIS and open it again.",
                             format!("the person's key:record: {e}"),
                         )
                     }
@@ -1640,7 +1640,7 @@ async fn self_identity_handler(
     crate::auth::refusal::refuse_detail(
         StatusCode::INTERNAL_SERVER_ERROR,
         "self_identity.mint_failed",
-        "This device couldn't make a CIRIS ID.",
+        "This device couldn't make a CIRIS ID. Try again, or choose another way of keeping the key.",
         format!(
             "mint user identity (every custody rung failed): {}",
             last_err

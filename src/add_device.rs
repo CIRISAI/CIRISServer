@@ -137,7 +137,7 @@ pub const DEVICE_CLASSES: &[&str] = &["phone", "laptop", "server", "embedded", "
 /// Every id this module answers, with its English. A name edge refuses a
 /// join with is mapped to one of these ([`edge_reason`]).
 pub const TEXTS: &[(&str, &str)] = &[
-    ("add_device.no_transport", "this device has no mesh transport running, so it cannot reach your other device"),
+    ("add_device.no_transport", "This device isn't connected to the CIRIS network right now, so it can't reach your other device. Try again in a moment."),
     ("add_device.owner_binding_unavailable", "Your other device couldn't sign this device's ownership. The device is added; open its settings to claim it."),
     ("add_device.node_owned_by_another", "This device already belongs to someone else, so it was added to you without changing who owns it."),
     ("add_device.node_owner_refused", "This device was added, but it couldn't record you as its owner."),
@@ -152,13 +152,13 @@ pub const TEXTS: &[(&str, &str)] = &[
     ("add_device.session_not_ready", "This device isn't yours yet, so there is no sign-in to collect."),
     ("add_device.session_pickup_invalid", "That sign-in can only be collected by the app that asked to join."),
     ("add_device.session_collected", "This device's sign-in was already collected, or its time ran out. Sign in with your key."),
-    ("add_device.request_unknown", "no such pending request"),
+    ("add_device.request_unknown", "That request isn't waiting any more. To add that device, send a new request from it."),
     ("add_device.not_waiting", "That join request was already decided."),
     ("add_device.owner_pen_unavailable", "This device can't sign for you right now, so it can't add the device. Approve from the device that holds your key."),
     ("add_device.delegated_session", "Only you can add a device to your identity; a delegated session can't."),
     ("add_device.not_confirmed_here", "This device did not confirm that join."),
     ("add_device.not_this_person", "That device asked to join a different person."),
-    ("add_device.join_pending", "That device already has a join waiting to finish."),
+    ("add_device.join_pending", "That device already has a request waiting. Wait a moment, then make a new code and try again."),
     ("add_device.not_awaiting", "No join from that device is waiting to finish here."),
     ("add_device.record_malformed", "The new device's key record couldn't be read."),
     ("add_device.record_not_issued_by_the_person", "The new device's key record is not issued by you."),
@@ -171,8 +171,8 @@ pub const TEXTS: &[(&str, &str)] = &[
     ("add_device.expired", "Nobody confirmed the code in time. Start again on both devices."),
     ("add_device.refused", "Your other device refused the request."),
     ("add_device.owner_busy", "Your other device is busy. Try again in a minute."),
-    ("add_device.unreachable", "could not reach your other device"),
-    ("add_device.unexpected", "unexpected answer from your other device"),
+    ("add_device.unreachable", "This device couldn't reach your other device. Keep CIRIS open on both devices, on the same network if you can, then try again."),
+    ("add_device.unexpected", "This device couldn't read your other device's answer. Update CIRIS on both devices, then try again."),
     ("add_device.contact_dial_waiting", "This device couldn't dial the code yet. Keep both devices on the same network and try again."),
     ("add_device.contact_dial_refused", "This device couldn't dial that code."),
     ("add_device.cancelled", "You cancelled adding this device."),
@@ -2925,7 +2925,7 @@ fn no_mesh() -> Response {
     refuse(
         StatusCode::SERVICE_UNAVAILABLE,
         "add_device.no_transport",
-        "this device has no mesh transport running, so it cannot reach your other device",
+        "This device isn't connected to the CIRIS network right now, so it can't reach your other device. Try again in a moment.",
     )
 }
 

@@ -203,7 +203,7 @@ fn not_a_chat_member(id: &str) -> Response {
     crate::auth::refusal::refuse_detail(
         StatusCode::FORBIDDEN,
         "chat.not_a_member",
-        "You are not a member of this conversation. Only its members can read it, whoever owns the device.",
+        "You are not a member of this conversation, so this device can't show it to you.",
         format!("you hold no seated key in room {id:?} on this node"),
     )
 }

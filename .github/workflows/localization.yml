@@ -21,6 +21,9 @@ on:
   # trigger did not cover.
   push:
     branches: [main]
+  # And by hand, before a release: a version comes from a branch without a pull
+  # request, and from 0.7.7 to 0.7.9 nobody saw this red.
+  workflow_dispatch:
 
 concurrency:
   group: localization-${{ github.ref }}

@@ -6356,7 +6356,7 @@ impl RoomsHost {
     /// The store, the seal, or the mailbox.
     pub async fn send_contact_rows_sealed(&self, person: &Writer, contact: &str) -> Result<usize, Refusal> {
         let rcpt = identity_ref_thumbprint(contact).ok_or_else(|| {
-            said(400, "contacts.malformed_body", "key_id must be a non-empty federation key id", "the contact is not an identity reference")
+            said(400, "contacts.malformed_body", "That didn't work, and it isn't anything you did. Update CIRIS, then try again.", "the contact is not an identity reference")
         })?;
         let dir = self.engine.federation_directory();
         let mut kems: Vec<Vec<u8>> = match seats::devices_of(dir.as_ref(), &contact.to_owned(), false, ciris_persist::ask::seats::Reader::of_keys(crate::rooms::own_keys().as_ref())).await {
@@ -6966,12 +6966,12 @@ impl RoomsHost {
         let mut id = [0u8; 16];
         id.copy_from_slice(&rand32().map_err(store)?[..16]);
         let m = self.mesh().ok_or_else(|| {
-            Refusal::new(503, "membership.no_mesh", "The mesh isn't running on this device, so nothing can be sent.")
+            Refusal::new(503, "membership.no_mesh", "This device isn't connected to the CIRIS network right now, so nothing can be sent. Try again in a moment.")
         })?;
         let g = m.handle().await;
         let h = g
             .as_ref()
-            .ok_or_else(|| Refusal::new(503, "membership.no_mesh", "The mesh isn't running on this device, so nothing can be sent."))?;
+            .ok_or_else(|| Refusal::new(503, "membership.no_mesh", "This device isn't connected to the CIRIS network right now, so nothing can be sent. Try again in a moment."))?;
         let len = sealed.len();
         let said_in_it = cde::decode(pt).ok();
         let kind = said_in_it.as_ref().and_then(|v| text_of(v, "t")).unwrap_or_default();
@@ -9530,7 +9530,7 @@ impl RoomsHost {
                 return Err(said(
                     403,
                     "chat.no_device_list",
-                    "This key belongs to no person's devices, so it can't leave a public room.",
+                    "This member can't be matched to a person's device, so it can't leave the room this way.",
                     format!("resign (public): {} speaks for no roster", w.pen.iss),
                 ))
             }

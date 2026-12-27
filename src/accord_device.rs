@@ -168,7 +168,7 @@ fn drafts() -> std::sync::MutexGuard<'static, HashMap<String, (Instant, Slot)>> 
 fn keep(kept: Kept) -> Result<String, Refusal> {
     let mut raw = [0u8; 16];
     ciris_crypto::random::fill(&mut raw)
-        .map_err(|_| refusal(StatusCode::SERVICE_UNAVAILABLE, "accord.device.no_randomness", "This device has no randomness to name the draft. Nothing was drafted."))?;
+        .map_err(|_| refusal(StatusCode::SERVICE_UNAVAILABLE, "accord.device.no_randomness", "This device couldn't prepare that. Nothing was sent. Try again."))?;
     let id = format!("ad-{}", hex::encode(raw));
     let now = Instant::now();
     let mut m = drafts();
@@ -191,7 +191,7 @@ fn take(id: &str) -> Result<(Instant, Box<Kept>), Refusal> {
         refusal(
             StatusCode::NOT_FOUND,
             "accord.device.draft_unknown",
-            "This node holds no such draft, or its window has passed. Draft the act again.",
+            "That draft is gone or too old. Start again.",
         )
     };
     let Some((exp, slot)) = m.get_mut(id) else {
@@ -209,7 +209,7 @@ fn take(id: &str) -> Result<(Instant, Box<Kept>), Refusal> {
             Err(refusal(
                 StatusCode::CONFLICT,
                 "accord.device.already_submitted",
-                "This draft was already submitted. A signed act is sent once; draft a new one to act again.",
+                "This was already sent. Start a new one to do it again.",
             ))
         }
     }
@@ -255,7 +255,7 @@ async fn seated_holder(
             refusal(
                 StatusCode::FORBIDDEN,
                 "accord.device.not_a_holder",
-                "That key is not a holder the trust root seats on this node. Only a seated holder can run a drill or a halt.",
+                "That key isn't one of the accord's holder keys, so it can't run a drill or a halt.",
             )
         })
 }
@@ -364,8 +364,7 @@ pub fn seed_from_file(file: &[u8]) -> Result<Zeroizing<[u8; 32]>, Refusal> {
         refusal(
             StatusCode::BAD_REQUEST,
             "accord.device.second_half_unreadable",
-            "The second half of the key is not a seed file this node can read (32 bytes, or 64 hex characters). \
-             Nothing was signed.",
+            "The key file on the USB stick couldn't be read. Nothing was signed.",
         )
     };
     let mut seed = Zeroizing::new([0u8; 32]);
@@ -413,8 +412,7 @@ fn second_half_loopback_only() -> Refusal {
     refusal(
         StatusCode::FORBIDDEN,
         "accord.device.second_half_loopback_only",
-        "The second half of a holder's key is taken only on the device the stick is plugged into. Do this on that \
-         device, or sign both halves on your own device and send the two signatures. Nothing was signed.",
+        "Do this on the device the USB stick is plugged into. Nothing was signed.",
     )
 }
 
@@ -480,7 +478,7 @@ async fn check_and_assemble(
         return Err(fail(refusal(
             StatusCode::NOT_FOUND,
             "accord.device.draft_unknown",
-            "This node holds no such draft, or its window has passed. Draft the act again.",
+            "That draft is gone or too old. Start again.",
         )));
     }
     if kept.kind != kind {
@@ -494,7 +492,7 @@ async fn check_and_assemble(
         return Err(fail(refusal(
             StatusCode::CONFLICT,
             "accord.device.wrong_slot_key",
-            "The token's key is not the holder's the draft was made for. Use that holder's token.",
+            "That isn't the security key this was made for. Use that holder's key.",
         )));
     }
     let representative = ciris_crypto::composite::message_representative(&kept.draft.sig_structure);
@@ -502,7 +500,7 @@ async fn check_and_assemble(
         refusal(
             StatusCode::UNPROCESSABLE_ENTITY,
             "accord.device.bad_signature",
-            "The token's signature does not verify over the bytes the draft asked it to sign. Nothing was sent.",
+            "The security key's signature doesn't match. Nothing was sent. Try again.",
         )
     };
     let vk = ed25519_dalek::VerifyingKey::from_bytes(&sub.ed25519_public).map_err(|_| fail(bad_signature()))?;
@@ -531,7 +529,7 @@ async fn check_and_assemble(
                 fail(refusal(
                     StatusCode::SERVICE_UNAVAILABLE,
                     "accord.device.holders_not_judged",
-                    "The holder's key as the trust root seats it could not be read. Nothing was sent.",
+                    "This device couldn't check who the holders are right now. Nothing was sent. Try again shortly.",
                 ))
             })?;
             let signature =
@@ -540,8 +538,7 @@ async fn check_and_assemble(
                         fail(refusal(
                             StatusCode::UNPROCESSABLE_ENTITY,
                             "accord.device.bad_mldsa_signature",
-                            "The ML-DSA-65 signature is not the holder's over the bytes this draft asked for (another \
-                             key, another draft, or another context). Nothing was sent.",
+                            "The second signature doesn't match. Nothing was sent. Try again.",
                         ))
                     })?;
             seated_holder(engine, Some(kept.holder.as_str()), None).await.map_err(fail)?;
@@ -551,8 +548,7 @@ async fn check_and_assemble(
             return Err(fail(refusal(
                 StatusCode::NOT_IMPLEMENTED,
                 "accord.device.wrapped_not_served",
-                "This node cannot open a wrapped second half without writing it to disk, which it never does. \
-                 Nothing was signed.",
+                "The key file on this stick is locked, and this device can't open it safely. Nothing was signed.",
             )))
         }
     };
@@ -565,8 +561,7 @@ async fn check_and_assemble(
             return Err(fail(refusal(
                 StatusCode::CONFLICT,
                 "accord.device.wrong_second_half",
-                "The second half of the key is not the holder's the draft was made for. Use the stick that belongs \
-                 with this token.",
+                "That isn't the USB stick that belongs with this security key. Use the matching one.",
             )));
         }
         split
@@ -595,12 +590,12 @@ async fn owner_of_session(engine: &Engine, headers: &HeaderMap) -> Result<String
         Err(OwnerRefusal::Delegated) => Err(refusal(
             StatusCode::FORBIDDEN,
             "accord.device.delegate_may_not_act",
-            "A delegated session cannot act for a holder. Sign in as yourself.",
+            "This sign-in acts for the owner, and that doesn't include acting as an accord holder. Sign in as yourself.",
         )),
         Err(OwnerRefusal::NoOwnerSession) => Err(refusal(
             StatusCode::UNAUTHORIZED,
             "accord.device.owner_session_required",
-            "A holder acts from their own device, signed in as its owner.",
+            "Sign in as this device's owner first.",
         )),
     }
 }
@@ -772,8 +767,7 @@ async fn submit_route(kind: InvokeKind, st: St, req: axum::extract::Request) -> 
                             return refusal(
                                 StatusCode::BAD_REQUEST,
                                 "accord.device.second_half_unreadable",
-                                "The second half of the key is not a seed file this node can read (32 bytes, or 64 hex characters). \
-                                 Nothing was signed.",
+                                "The key file on the USB stick couldn't be read. Nothing was signed.",
                             )
                             .into_response()
                         }

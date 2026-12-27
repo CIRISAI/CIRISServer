@@ -290,12 +290,12 @@ async fn owner_password(
         return loopback_only();
     }
     let Some(token) = bearer(&headers) else {
-        return refuse(StatusCode::UNAUTHORIZED, "auth.owner_gate.missing_bearer", "missing bearer session token");
+        return refuse(StatusCode::UNAUTHORIZED, "auth.owner_gate.missing_bearer", "You are not signed in. Sign in as this device's owner, then try again.");
     };
     let owner = match session::resolve_bearer(&st.engine, token).await {
         Ok(Some(c)) if c.role == UserRole::SystemAdmin && c.wa_id.starts_with("wa-root-") && c.actor.is_none() => c,
         Ok(Some(_)) => return refuse(StatusCode::FORBIDDEN, "auth.owner_password.not_owner", "Only the owner can set the owner's password."),
-        Ok(None) => return refuse(StatusCode::UNAUTHORIZED, "auth.owner_gate.invalid_session", "invalid or expired session"),
+        Ok(None) => return refuse(StatusCode::UNAUTHORIZED, "auth.owner_gate.invalid_session", "Your session is no longer valid. Sign in again to continue."),
         Err(_) => return store_unavailable(),
     };
     let Ok(b) = serde_json::from_slice::<PasswordBody>(&body) else {

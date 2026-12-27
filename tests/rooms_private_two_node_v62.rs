@@ -1282,7 +1282,7 @@ async fn an_add_names_its_refusals_and_a_non_member_is_told() {
     assert_eq!((st.as_u16(), t["reason_id"].clone()), (403, json!("chat.not_a_member")), "{t}");
     assert_eq!(
         t["error"],
-        json!("You are not a member of this conversation. Only its members can read it, whoever owns the device."),
+        json!("You are not a member of this conversation, so this device can't show it to you."),
         "the client's English: {t}"
     );
 

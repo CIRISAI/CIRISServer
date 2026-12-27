@@ -58,13 +58,13 @@ pub mod owner_gate {
     /// No session was sent.
     #[must_use]
     pub fn missing_bearer() -> Response {
-        refuse(StatusCode::UNAUTHORIZED, "auth.owner_gate.missing_bearer", "missing bearer session token")
+        refuse(StatusCode::UNAUTHORIZED, "auth.owner_gate.missing_bearer", "You are not signed in. Sign in as this device's owner, then try again.")
     }
 
     /// The session is unknown here, or over.
     #[must_use]
     pub fn invalid_session() -> Response {
-        refuse(StatusCode::UNAUTHORIZED, "auth.owner_gate.invalid_session", "invalid or expired session")
+        refuse(StatusCode::UNAUTHORIZED, "auth.owner_gate.invalid_session", "Your session is no longer valid. Sign in again to continue.")
     }
 
     /// Somebody's session, and not the owner's. `why`: what the route is.

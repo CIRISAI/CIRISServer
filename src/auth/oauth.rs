@@ -3081,13 +3081,13 @@ async fn link_held(
         .and_then(|s| s.strip_prefix("Bearer "))
         .map(str::trim)
     else {
-        return super::refusal::refuse(StatusCode::UNAUTHORIZED, "auth.owner_gate.missing_bearer", "missing bearer session token");
+        return super::refusal::refuse(StatusCode::UNAUTHORIZED, "auth.owner_gate.missing_bearer", "You are not signed in. Sign in as this device's owner, then try again.");
     };
     let owner = match session::resolve_bearer(&st.engine, token).await {
         Ok(Some(c)) if c.role == super::roles::UserRole::SystemAdmin && c.wa_id.starts_with("wa-root-") && c.actor.is_none() => c,
         Ok(Some(_)) => return super::refusal::refuse(StatusCode::FORBIDDEN, "auth.oauth.link_not_owner",
             "Only the owner can link a sign-in to the owner account."),
-        Ok(None) => return super::refusal::refuse(StatusCode::UNAUTHORIZED, "auth.owner_gate.invalid_session", "invalid or expired session"),
+        Ok(None) => return super::refusal::refuse(StatusCode::UNAUTHORIZED, "auth.owner_gate.invalid_session", "Your session is no longer valid. Sign in again to continue."),
         Err(_) => return super::refusal::refuse(StatusCode::SERVICE_UNAVAILABLE, "auth.oauth.link_store_unavailable",
             "This device couldn't use its accounts right now."),
     };

@@ -1029,7 +1029,7 @@ async fn login(State(st): State<SessionState>, body: axum::body::Bytes) -> Respo
             return refuse(
                 StatusCode::UNAUTHORIZED,
                 "auth.login.invalid_credentials",
-                "invalid credentials",
+                "Invalid username or password. Please try again.",
             );
         }
         // An ambiguous NAME is not a store outage and must not read as one — the
@@ -1068,7 +1068,7 @@ async fn login(State(st): State<SessionState>, body: axum::body::Bytes) -> Respo
         return refuse(
             StatusCode::FORBIDDEN,
             "auth.login.account_inactive",
-            "account is inactive",
+            "That account is turned off on this device. Sign in with a different account.",
         );
     }
     let Some(hash) = cert.password_hash.as_deref() else {
@@ -1080,7 +1080,7 @@ async fn login(State(st): State<SessionState>, body: axum::body::Bytes) -> Respo
         return refuse(
             StatusCode::UNAUTHORIZED,
             "auth.login.no_password_set",
-            "no password set for this account",
+            "That account has no password on this device. Sign in the way you did before, for example with Google or Apple.",
         );
     };
     if !verify_password(&req.password, hash) {
@@ -1095,7 +1095,7 @@ async fn login(State(st): State<SessionState>, body: axum::body::Bytes) -> Respo
         return refuse(
             StatusCode::UNAUTHORIZED,
             "auth.login.invalid_credentials",
-            "invalid credentials",
+            "Invalid username or password. Please try again.",
         );
     }
 

@@ -233,7 +233,7 @@ impl RoomsHost {
                 return Err(Refusal::new(
                     501,
                     "moderation.report_not_served",
-                    "a member's report removes the message after 48 hours unless the room votes, and this server has no vote yet",
+                    "For now, only someone who moderates this room can report what is in it.",
                 ));
             }
         }

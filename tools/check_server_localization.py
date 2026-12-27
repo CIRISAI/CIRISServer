@@ -735,106 +735,13 @@ def _server_message_texts_all(root: Path) -> Dict[str, List[str]]:
 KNOWN_UNLOCALIZED: Tuple[str, ...] = (
     # 0.7.7 (2026-12-22). Words agreed with the client and filed there
     # (CIRISClient#638, #640); paid at the client release after 0.7.0.
-    "accord.canonical_bad_request",
-    "accord.canonical_no_head",
-    "accord.canonical_not_a_holder",
-    "accord.canonical_not_this_proposal",
-    "accord.canonical_refused",
-    "accord.canonical_seat_refused",
-    "accord.canonical_unavailable",
-    "accord.canonical_unknown",
-    "accord.delegate_may_not_act",
-    "accord.owner_session_required",
-    "auth.login.body_invalid",
-    "auth.owner_hint.store_unavailable",
-    "auth.session.inactive",
-    "block.inviter_refused",
-    "block.refusal_undecided",
-    "block.refusal_unreadable",
-    "ceremony.no_plan",
-    "ceremony.not_a_holder",
-    "ceremony.owner_only",
-    "claim.key_record_missing",
-    "peer.block_malformed",
-    "peer.block_self",
-    "peer.block_store_unavailable",
-    "peer.trust_malformed",
-    "proxy.agent_answer_not_passed",
-    "proxy.agent_not_answering",
-    "self_identity.owner_unreadable",
-    "self_identity.backend_unknown",
-    "self_identity.malformed",
-    "self_identity.mint_failed",
-    "self_identity.no_place",
-    "self_identity.not_finished",
-    "system_data.ownership_end_failed",
-    "trust_root.accept_failed",
-    "trust_root.no_owner",
-    "trust_root.not_held",
-    "trust_root.not_in_force",
-    "trust_root.owner_pen_unavailable",
     # 0.7.7: connect requests (feature `contacts:connect-request`). The ids are
     # the contract with the client; the words are in the package's report and are
     # paid at the client release that follows the feature.
-    "connect.blocked",
-    "connect.busy_there",
-    "connect.cancelled",
-    "connect.cannot_sign",
     # 0.7.8, in the client's 0.7.2 in every language.
-    "connect.getting_chats",
-    "connect.someone_unproven",
-    "connect.contact_removed",
-    "connect.device_not_ready",
-    "connect.device_on_hold",
-    "connect.id_unreadable",
-    "connect.in_answered_before",
-    "connect.in_blocked",
-    "connect.in_declined_before",
-    "connect.in_for_someone_else",
-    "connect.in_ignored",
-    "connect.in_not_readable",
-    "connect.in_not_saved",
-    "connect.in_waits_on_details",
-    "connect.key_not_found",
-    "connect.looking",
-    "connect.no_answer",
-    "connect.no_route_yet",
-    "connect.nobody_to_ask",
-    "connect.not_connected",
-    "connect.not_found",
-    "connect.owner_only",
-    "connect.rows_not_kept",
-    "connect.still_preparing",
-    "connect.still_trying",
     # 0.7.7, behind features the node does not name yet (the holder's device
     # drill and halt, #1049; flags, #911): the client asks for their words
     # when the features are named.
-    "accord.device.already_submitted",
-    "accord.device.bad_mldsa_signature",
-    "accord.device.bad_request",
-    "accord.device.bad_signature",
-    "accord.device.delegate_may_not_act",
-    "accord.device.draft_failed",
-    "accord.device.draft_unknown",
-    "accord.device.holders_not_judged",
-    "accord.device.kind_mismatch",
-    "accord.device.mldsa_signature_malformed",
-    "accord.device.no_randomness",
-    "accord.device.not_a_holder",
-    "accord.device.owner_session_required",
-    "accord.device.second_half_loopback_only",
-    "accord.device.second_half_unreadable",
-    "accord.device.wrapped_not_served",
-    "accord.device.wrong_second_half",
-    "accord.device.wrong_slot_key",
-    "moderation.cannot_be_shown",
-    "moderation.class_unknown",
-    "moderation.report_not_served",
-    "moderation.item_not_found",
-    "moderation.malformed",
-    "moderation.nothing_to_hide",
-    "moderation.nothing_to_reveal",
-    "moderation.undecided",
     # PAID AT CLIENT 0.6.15 (2026-12-18, for 0.7.2): seventeen ids, and the
     # floor in pyproject.toml is 0.6.15. The four device.removal_* ids;
     # community.name_reserved and community.self_room_private (the self room);
@@ -850,14 +757,10 @@ KNOWN_UNLOCALIZED: Tuple[str, ...] = (
     "accord.provision_holder_retired",
     # QUEUED 0.7.2: the add-device refusal the scan did not see until `said(`
     # (rooms.rs, add_device.rs) became an emitter.
-    "add_device.invite_being_answered",
     # QUEUED 0.7.2: a key in no person's device list cannot leave a public
     # room.
-    "chat.no_device_list",
     # QUEUED 0.7.2, read by ceremony tools and test builds only (no client
     # screen shows them):
-    "ceremony.bad_request",
-    "ceremony.refused",
     # QUEUED 0.7.0 (CIRISServer#867, the build registry; its routes are on
     # every node since 0.7.7 (#1046) and its readers are CI pipelines and
     # tools, which print the `refusal` token; no client words them yet;
@@ -887,29 +790,6 @@ KNOWN_UNLOCALIZED: Tuple[str, ...] = (
     # `GET /v1/system/verify-status`. The English is sent to the Client for
     # its 29 languages in the same release; they leave this list when the
     # client floor carries them.
-    "self_manifest.approval_not_held",
-    "self_manifest.approval_refused",
-    "self_manifest.approval_waiting",
-    "self_manifest.blob_not_held",
-    "self_manifest.cannot_compare_yet",
-    "self_manifest.comparison_stopped",
-    "self_manifest.files_differ",
-    "self_manifest.files_match_with_caches",
-    "self_manifest.files_unreadable",
-    "self_manifest.install_folder_unreadable",
-    "self_manifest.no_installed_tree",
-    "self_manifest.nobody_asked_yet",
-    "self_manifest.not_checked_yet",
-    "self_manifest.not_registered",
-    "self_manifest.phone_app",
-    "self_manifest.record_superseded",
-    "self_manifest.record_unusable",
-    "self_manifest.record_withdrawn",
-    "self_manifest.row_refused",
-    "self_manifest.row_waiting",
-    "self_manifest.standalone_binary",
-    "self_manifest.store_unavailable",
-    "self_manifest.verified",
     # PAID AT CLIENT 0.6.9 (2026-12-13): the sixteen 0.6.11 sign-in ids
     # (auth.oauth.link_*, auth.owner_password.*, auth.remember.*; CIRISServer#992).
     # PAID AT CLIENT 0.5.244 (2026-11-29): call.decline_reason_unknown and
@@ -1060,7 +940,6 @@ KNOWN_UNLOCALIZED: Tuple[str, ...] = (
     # roster's refusals; the floor in pyproject.toml is 0.5.230.
     # 0.6.9 (CIRISServer#985): the person's node is asked for another
     # device's addressed occurrence and that device is not live there.
-    "rooms.device_not_live",
     # 0.6.10 (CIRISServer#982): one device of a person answers an invitation
     # (membership.answered_on_another_device): PAID AT CLIENT 0.6.15.
     # 0.6.10: a person who left a room, or was removed from it (final).
@@ -1116,6 +995,9 @@ KNOWN_UNLOCALIZED: Tuple[str, ...] = (
     # OWNER REQUESTS: what a remotely claimed node needs its owner to sign, the
     # owner's device signing it, and the node applying it
     # (src/owner_requests.rs). Queued for the client bundle with their English.
+    # WHAT AN APP CAN SHOW IN A CALL (#1127): only an app that sends a malformed
+    # list ever gets this one.
+    "call.bad_shows",
 )
 
 

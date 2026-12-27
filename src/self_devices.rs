@@ -1022,7 +1022,7 @@ async fn announce_node(
             return refuse_with(
                 StatusCode::FORBIDDEN,
                 "self.announce_not_your_node",
-                "that device is not one you own, so it is not yours to announce",
+                "That device isn't one of yours. Open this page again to see which ones are.",
                 node_key_id,
             )
         }
@@ -1044,7 +1044,7 @@ async fn announce_node(
             return refuse_with(
                 StatusCode::CONFLICT,
                 "self.announce_refused",
-                "the ownership of that device could not be announced from this device",
+                "This device couldn't sign that for you. Wait a minute and try again, or do it from the device that holds your key.",
                 d,
             )
         }
