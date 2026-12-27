@@ -646,6 +646,12 @@ impl RingState {
         gone
     }
 
+    /// Whether `call_id` rings in `room` now, here or from here.
+    fn rings(&self, room: &str, call_id: &[u8; 32]) -> bool {
+        lock(&self.incoming).get(room).is_some_and(|i| i.call_id == *call_id)
+            || lock(&self.outgoing).get(room).is_some_and(|o| o.call_id == *call_id && !o.over)
+    }
+
     /// The rings live on this node now, for a client that (re)connects.
     /// How many incoming rings are live (the stale ones dropped first).
     pub(crate) fn live_count(&self) -> usize {
@@ -698,11 +704,40 @@ impl Calls {
         }
         tracing::info!(room = %room, "call: ringing");
         self.ring.publish(ringing_json(room, &i));
+        self.open_ahead(room, i.call_id, i.node.iter().cloned().collect());
         let (me, room) = (self.self_arc(), room.to_owned());
         tokio::spawn(async move {
             tokio::time::sleep(RING_STALE_AFTER).await;
             if let Some(c) = me {
                 let _ = c.ring.end_incoming(&room, Some(&i.call_id), "timeout");
+            }
+        });
+    }
+
+    /// The connection for sound to `nodes` is opened while `call_id` rings, so
+    /// nobody waits for it when they answer: about 1.5 s of every call after a
+    /// pause (CIRISServer#1145, CIRISEdge#1263). In a chat of two only. Nobody
+    /// is told of it, and Edge reports no link of a call that is not answered:
+    /// that somebody could be reached is nothing the caller should learn. Edge
+    /// leaves out whom this person refuses.
+    fn open_ahead(&self, room: &str, call_id: [u8; 32], nodes: Vec<String>) {
+        let Some(me) = self.self_arc().filter(|_| !nodes.is_empty()) else { return };
+        let room = room.to_owned();
+        tokio::spawn(async move {
+            if !matches!(me.rooms.view(&room).await, Ok(Some(v)) if v.roster.len() <= 2) {
+                return;
+            }
+            let Some(m) = me.mesh() else { return };
+            let call = ciris_edge::call::types::CallId(call_id);
+            let peers: Vec<_> = nodes.iter().map(|n| ciris_edge::store_port::PeerRef::new(n)).collect();
+            if let Some(h) = m.handle().await.as_ref() {
+                h.expect_call(&Arc::from(room.as_str()), call, &peers).await;
+            }
+            while me.ring.rings(&room, &call_id) {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            if let Some(h) = m.handle().await.as_ref() {
+                h.forget_expected(&call);
             }
         });
     }
@@ -1328,6 +1363,10 @@ impl Calls {
                     elsewhere: HashSet::new(),
                 },
             );
+            if alert == Alert::Ring {
+                let nodes = me.book().map(|b| to.iter().filter_map(|d| b.node_of_key(&room, &d.voice, &d.key)).collect());
+                me.open_ahead(&room, call_id, nodes.unwrap_or_default());
+            }
             // The envelope outcomes: `no_route` is unreachable.
             tokio::time::sleep(Duration::from_millis(1500)).await;
             me.read_outcomes(&room);
