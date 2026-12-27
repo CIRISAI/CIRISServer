@@ -446,6 +446,28 @@ pub fn check(c: &SetupChoices, class: NodeClass, seat: bool, tier: TierReading) 
     Ok(())
 }
 
+/// The choices of a body that may name only some of them: what it leaves out is
+/// as kept, or else as preset ([`options_json`]). So a person's "only people I
+/// add" reaches the node by `{"announce": false}` alone, also from an app that
+/// could not read the presets.
+fn with_the_rest(body: &[u8], kept: Option<SetupChoices>, class: NodeClass) -> Result<SetupChoices, serde_json::Error> {
+    let shaping = if class.is_phone() {
+        ShapingChoice::Phone {
+            wifi: default_position(BudgetClass::PhoneWifi),
+            cellular: default_position(BudgetClass::PhoneCellular),
+        }
+    } else {
+        ShapingChoice::One(default_position(class.budget()))
+    };
+    let rest = kept.unwrap_or(SetupChoices { announce: true, shaping, relay: true, anonymous: false });
+    let said: serde_json::Map<String, Value> = serde_json::from_slice(body)?;
+    let mut all = serde_json::to_value(rest)?;
+    for (k, v) in said {
+        all[k] = v;
+    }
+    serde_json::from_value(all)
+}
+
 fn options_path(home: &Path) -> PathBuf {
     home.join(OPTIONS_FILE)
 }
@@ -553,8 +575,16 @@ async fn get_options(
     if let Err(r) = gate(&st, req.extensions(), req.headers(), false).await {
         return r;
     }
-    let facts = st.facts().await;
-    (StatusCode::OK, Json(options_json(&facts))).into_response()
+    let mut body = options_json(&st.facts().await);
+    // What was chosen, beside the preset, so an app whose POST got no answer can
+    // tell. Before the claim anybody may read this, and a "no" is nobody's
+    // business: only for who could have posted it.
+    if gate(&st, req.extensions(), req.headers(), true).await.is_ok() {
+        if let Some(c) = load(&st.home) {
+            body["announce"]["kept"] = json!(c.announce);
+        }
+    }
+    (StatusCode::OK, Json(body)).into_response()
 }
 
 async fn post_options(
@@ -568,11 +598,11 @@ async fn post_options(
     let Ok(bytes) = axum::body::to_bytes(body, 64 * 1024).await else {
         return bad_request("body", "The request body could not be read");
     };
-    let choices: SetupChoices = match serde_json::from_slice(&bytes) {
+    let facts = st.facts().await;
+    let choices = match with_the_rest(&bytes, load(&st.home), facts.class) {
         Ok(c) => c,
         Err(e) => return bad_request("body", &format!("Not the setup options shape: {e}")),
     };
-    let facts = st.facts().await;
     if let Err(r) = check(&choices, facts.class, facts.seat, facts.tier) {
         return r.into_response();
     }
@@ -678,4 +708,27 @@ pub fn router(state: SetupOptionsState) -> Router {
     Router::new()
         .route("/v1/setup/options", get(get_options).post(post_options))
         .with_state(state)
+}
+
+#[cfg(test)]
+mod part_tests {
+    use super::*;
+
+    #[test]
+    fn a_no_alone_is_kept_and_the_rest_stays_as_it_is() {
+        let only_no = br#"{"announce": false}"#;
+        let c = with_the_rest(only_no, None, NodeClass::PhoneWifi).expect("a phone");
+        assert!(!c.announce && c.relay && !c.anonymous && matches!(c.shaping, ShapingChoice::Phone { .. }));
+        let c = with_the_rest(only_no, None, NodeClass::Home).expect("a desktop");
+        assert!(!c.announce && matches!(c.shaping, ShapingChoice::One(_)));
+        let kept = SetupChoices { relay: false, ..c };
+        let c = with_the_rest(br#"{"announce": true}"#, Some(kept), NodeClass::Home).expect("over the kept ones");
+        assert!(c.announce && !c.relay, "what was chosen before stays");
+        // As before: all four, and nothing the node has no word for.
+        let all = serde_json::to_vec(&kept).expect("json");
+        assert_eq!(with_the_rest(&all, None, NodeClass::Home).expect("all four"), kept);
+        for bad in [&br#"{"anounce": false}"#[..], br#"{"announce": "no"}"#, br#"[false]"#, b""] {
+            assert!(with_the_rest(bad, None, NodeClass::Home).is_err(), "{bad:?}");
+        }
+    }
 }

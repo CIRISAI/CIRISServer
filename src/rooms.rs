@@ -1335,6 +1335,16 @@ impl Voices {
         }
     }
 
+    /// The person's public owner binding of `node`, as the device that let it in
+    /// signed it: used when the owner announces this node, and not before.
+    async fn announcement(&self, node: &str) -> Result<Option<Vec<u8>>> {
+        self.kv.get(format!("announcement/{node}").as_bytes()).await.map_err(|e| anyhow!("{e}"))
+    }
+
+    async fn keep_announcement(&self, node: &str, statement: &[u8]) -> Result<()> {
+        self.kv.put(format!("announcement/{node}").as_bytes(), statement).await.map_err(|e| anyhow!("{e}"))
+    }
+
     /// A one-way local mark.
     async fn flag(&self, name: &str) -> Result<bool> {
         Ok(self.kv.get(format!("flag/{name}").as_bytes()).await.map_err(|e| anyhow!("{e}"))?.is_some())
@@ -3513,6 +3523,16 @@ impl RoomsHost {
         if let Some(m) = self.mesh() {
             m.unwant_peer(node).await;
         }
+    }
+
+    /// Keep the public owner binding of this node until its owner announces it.
+    pub(crate) async fn keep_announcement(&self, node: &str, statement: &[u8]) -> Result<(), Refusal> {
+        self.voices().await?.keep_announcement(node, statement).await.map_err(store)
+    }
+
+    /// The one kept by [`Self::keep_announcement`].
+    pub(crate) async fn kept_announcement(&self, node: &str) -> Result<Option<Vec<u8>>, Refusal> {
+        self.voices().await?.announcement(node).await.map_err(store)
     }
 
     async fn voices(&self) -> Result<&Voices, Refusal> {

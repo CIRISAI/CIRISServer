@@ -1698,6 +1698,42 @@ pub struct PromotedOwnerBinding {
     pub attestation_id: Option<String>,
 }
 
+/// Whether the owner binding `statement` is `owner`'s own word: a node that has
+/// got another owner since does not use one kept from before.
+#[must_use]
+pub fn binding_is_by(statement: &[u8], owner: &str) -> bool {
+    ciris_persist::ask::rows::decode_statement(statement).is_ok_and(|s| s.iss == owner)
+}
+
+/// Announce a node that was added to its owner by another device of theirs: with
+/// the public binding which that device signed at the join and this node kept
+/// ([`crate::rooms::RoomsHost::keep_announcement`]). This node adds its own voice.
+///
+/// # Errors
+/// The owner's key record is not held; the door's.
+pub async fn announce_by_kept_binding(engine: &Engine, node_key_id: &str, statement: &[u8]) -> Result<PromotedOwnerBinding, OwnershipError> {
+    let owner = ciris_persist::ask::rows::decode_statement(statement)
+        .map_err(|e| OwnershipError::Validation(format!("the kept binding does not read: {e}")))?
+        .iss;
+    let record = engine
+        .federation_directory()
+        .edition2_statements_about(ciris_verify_core::edition2::keys::KEY_RECORD_FAMILY, &owner)
+        .await
+        .map_err(|e| OwnershipError::Validation(format!("the owner's key record: {e}")))?
+        .into_iter()
+        .next()
+        .ok_or_else(|| OwnershipError::Validation("the owner's key record is not held here".into()))?;
+    let binding = SignedOwnerBinding {
+        attesting_key_id: owner.clone(),
+        key_record_statement_hex: hex::encode(record),
+        statement_hex: hex::encode(statement),
+    };
+    let applied = apply_signed_owner_binding(engine, node_key_id, cohort_scope::FEDERATION, HybridPolicy, &binding).await?;
+    tracing::info!(node_key_id, attestation_id = %applied.attestation_id, "announce: the public binding kept since this device was added is in force now");
+    crate::mesh_runtime::republish_own_route_after_announce(node_key_id).await;
+    Ok(PromotedOwnerBinding { responsible_user_key_id: owner, attestation_id: Some(applied.attestation_id) })
+}
+
 /// Is this node's owner-binding visible to the FEDERATION, or private?
 ///
 /// The answer decides what the node can do, and nothing else in the product says

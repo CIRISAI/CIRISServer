@@ -396,6 +396,9 @@ pub async fn claim_remote(
 #[derive(Clone)]
 struct ClaimRemoteState {
     engine: Arc<Engine>,
+    /// Keeps the public owner binding of a node that was added to a person
+    /// ([`crate::rooms::RoomsHost::kept_announcement`]).
+    rooms: crate::rooms::RoomsHost,
     /// THIS node's federation `key_id`. Authority for the claim is the operator
     /// session (not an owner-binding), but the key_id is also the CONFIG AUTHOR for
     /// the local `net.bootstrap_peers` update after a successful claim (0.5.73:
@@ -1758,6 +1761,18 @@ async fn apply_owner_requests_handler(
 
 
 
+/// Why a node was not announced.
+fn announce_refused(e: &ownership::OwnershipError) -> Response {
+    let (code, reason): (StatusCode, &str) = match e {
+        ownership::OwnershipError::Validation(_) => (StatusCode::CONFLICT, "federation.announce_refused"),
+        ownership::OwnershipError::Held { token, .. } => (StatusCode::CONFLICT, token),
+        ownership::OwnershipError::Verify(_) => (StatusCode::CONFLICT, "federation.announce_refused"),
+        _ => (StatusCode::INTERNAL_SERVER_ERROR, "federation.announce_failed"),
+    };
+    let body = serde_json::json!({ "error": format!("announce (promote owner-binding) failed: {e}"), "reason_id": reason });
+    (code, Json(body)).into_response()
+}
+
 /// `POST /v1/federation/announce` — **announce yourself to the federation**
 /// (CIRISServer#125, owner-gated, loopback-only). The OPT-IN that turns a
 /// self-scoped node into a federation participant. Two TIED effects:
@@ -1820,18 +1835,34 @@ async fn announce_self_handler(State(st): State<ClaimRemoteState>, headers: Head
     // Already announced ⇒ nothing to sign: answered before any signer is
     // looked for. A device joined by the add-device code holds no person key
     // (503 "no federation ID") or a key it held before the join (409 "not a
-    // key of that person"), and its binding was announced at the join.
-    let already = match ownership::node_owner(&st.engine, &st.node_key_id).await {
-        Ok(Some(owner)) => match ownership::owner_binding_is_announced(&st.engine, &st.node_key_id, &owner).await {
-            Ok(true) => Some(owner),
-            _ => None,
+    // key of that person"): the device that let it in has signed the public
+    // binding for it, and it is kept here until this moment. (Until 0.7.10 it
+    // was applied at the join, whatever the owner chose.)
+    let owner = ownership::node_owner(&st.engine, &st.node_key_id).await.ok().flatten();
+    let already = match &owner {
+        Some(owner) => matches!(ownership::owner_binding_is_announced(&st.engine, &st.node_key_id, owner).await, Ok(true)),
+        None => false,
+    };
+    let kept = match &owner {
+        Some(owner) if !already => match st.rooms.kept_announcement(&st.node_key_id).await {
+            Ok(kept) => kept.filter(|st| ownership::binding_is_by(st, owner)),
+            Err(e) => {
+                tracing::warn!(error = %e.detail, "announce-self: the kept public binding could not be read");
+                None
+            }
         },
         _ => None,
     };
+    let already = owner.filter(|_| already);
     let promoted = if let Some(owner) = already {
         tracing::info!(responsible_user = %owner, node_key_id = %st.node_key_id,
             "announce-self: the owner binding is already federation-scoped (no signer needed)");
         ownership::PromotedOwnerBinding { responsible_user_key_id: owner, attestation_id: None }
+    } else if let Some(kept) = kept {
+        match ownership::announce_by_kept_binding(&st.engine, &st.node_key_id, &kept).await {
+            Ok(p) => p,
+            Err(e) => return announce_refused(&e),
+        }
     } else {
     let owner_signer = match crate::compose::resolve_user_signer(
         &st.engine,
@@ -1865,22 +1896,7 @@ async fn announce_self_handler(State(st): State<ClaimRemoteState>, headers: Head
     .await
     {
         Ok(p) => p,
-        Err(e) => {
-            let (code, reason): (StatusCode, &str) = match &e {
-                ownership::OwnershipError::Validation(_) => (StatusCode::CONFLICT, "federation.announce_refused"),
-                ownership::OwnershipError::Held { token, .. } => (StatusCode::CONFLICT, token),
-                ownership::OwnershipError::Verify(_) => (StatusCode::CONFLICT, "federation.announce_refused"),
-                _ => (StatusCode::INTERNAL_SERVER_ERROR, "federation.announce_failed"),
-            };
-            return (
-                code,
-                Json(serde_json::json!({
-                    "error": format!("announce (promote owner-binding) failed: {e}"),
-                    "reason_id": reason,
-                })),
-            )
-                .into_response();
-        }
+        Err(e) => return announce_refused(&e),
     }
     };
 
@@ -1998,6 +2014,7 @@ pub fn router(
     // THIS node's self-signed key record as JSON (compose's
     // `self_key_record_json`), sent to every claimed target (CIRISServer#678).
     self_key_record_json: Option<String>,
+    rooms: crate::rooms::RoomsHost,
 ) -> Router {
     // 0.6: a node with no split serves no 0.5 record (compose passes "null"
     // on purpose, #938); only a record that is there and does not parse warns.
@@ -2018,6 +2035,7 @@ pub fn router(
         .unwrap_or_default();
     let state = ClaimRemoteState {
         engine,
+        rooms,
         node_key_id,
         user_key_id,
         user_seed_dir,

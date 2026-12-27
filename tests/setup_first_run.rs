@@ -287,6 +287,25 @@ async fn post_refuses_in_order_and_applies_nothing() {
     assert!(!kept.exists());
 }
 
+/// A "no" alone is enough, and the device itself can read that it was kept. A
+/// stranger, who may read the presets before the claim, can't.
+#[tokio::test]
+async fn a_no_alone_is_kept_and_only_the_device_itself_is_told() {
+    let home = temp_home("no-alone");
+    let r = options_router(&home, NodeClass::Home, None).await;
+    let (_, body) = call(&r, "GET", "/v1/setup/options", None, LOOPBACK).await;
+    assert_eq!(body["announce"], json!({"default": true}), "nothing chosen yet");
+    let (st, body) = call(&r, "POST", "/v1/setup/options", Some(json!({"announce": false})), LOOPBACK).await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    let c = setup_options::load(&home).expect("kept");
+    assert!(!c.announce && c.relay && !c.anonymous);
+    let (_, body) = call(&r, "GET", "/v1/setup/options", None, LOOPBACK).await;
+    assert_eq!(body["announce"], json!({"default": true, "kept": false}));
+    let (st, body) = call(&r, "GET", "/v1/setup/options", None, REMOTE).await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    assert_eq!(body["announce"], json!({"default": true}), "nobody else's business");
+}
+
 #[tokio::test]
 async fn post_applies_and_the_mesh_reads_it() {
     let home = temp_home("post-apply");

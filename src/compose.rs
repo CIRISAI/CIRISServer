@@ -992,12 +992,20 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
     let mesh = {
         // The first-run choices (GET/POST /v1/setup/options), kept in the home.
         let setup_choices = crate::setup_options::load(&cfg.home);
-        let owned = match crate::auth::ownership::node_owner(&engine, &mesh_key).await {
-            Ok(b) => b.is_some(),
-            Err(e) => {
-                tracing::warn!(error = %e, "mesh: owner binding read failed; starting as unowned");
-                false
+        let owner = crate::auth::ownership::node_owner(&engine, &mesh_key).await.unwrap_or_else(|e| {
+            tracing::warn!(error = %e, "mesh: owner binding read failed; starting as unowned");
+            None
+        });
+        let owned = owner.is_some();
+        // A node that was added to its owner and that they have not announced:
+        // it introduces itself to nobody, whatever the preset says.
+        let private = match &owner {
+            Some(owner) => {
+                let rooms = crate::rooms::RoomsHost::new(Arc::clone(&mesh_engine), cfg.data_dir.clone(), None, Arc::clone(&rooms_inbox));
+                matches!(rooms.kept_announcement(&mesh_key).await, Ok(Some(st)) if crate::auth::ownership::binding_is_by(&st, owner))
+                    && !matches!(crate::auth::ownership::owner_binding_is_announced(&engine, &mesh_key, owner).await, Ok(true))
             }
+            None => false,
         };
         // Whoever installs a server reads once per start that it asks for a
         // port, and how to say no: nobody was asked (0.7.7).
@@ -1041,7 +1049,7 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
             serve_nodes: serve_nodes.clone(),
             // The headless server serves its route to any dialler, unless
             // its owner chose an unannounced node at first run.
-            announced: setup_choices.map_or(true, |c| c.announce),
+            announced: setup_choices.map_or(true, |c| c.announce) && !private,
             owned,
             mail_host: Some(Arc::clone(&rooms_inbox) as Arc<dyn ciris_edge::mesh::wire::mailbox::MailHost>),
             call_ports: None,
@@ -1134,6 +1142,9 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
         mesh.clone(),
         Arc::clone(&rooms_inbox),
     );
+    // Where a node that was added to a person keeps its public owner binding
+    // until its owner announces it (`POST /v1/federation/announce`).
+    let rooms_for_announce = rooms_host.clone();
     // THE DEVICE KEYS THIS NODE KEEPS (persist 63.1): told at every start,
     // with or without an AI (this path serves both), before the room mail
     // loop handles a withdrawal. A node with no person's device tells the
@@ -1335,6 +1346,7 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
                             // The record every claimed target admits, so the
                             // device that claimed it is known there (#678).
                             Some(self_key_record_json.clone()),
+                            rooms_for_announce,
                         )
                         .layer(axum::middleware::from_fn_with_state(
                             Arc::clone(&engine),

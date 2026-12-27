@@ -274,8 +274,21 @@ struct Awaiting {
     /// 0.6 rev 20: the person's statement of the owner binding of the new
     /// device's node (signed with the pen the owner confirmed with), or why
     /// there is none.
-    owner_binding: Result<Vec<u8>, String>,
+    owner_binding: Result<NodeBindings, String>,
     at: Instant,
+}
+
+/// The person's two statements of the owner binding of a new device's node.
+/// Whether everybody may see that the device is the person's is its owner's
+/// choice, for each device by itself (owner, 2026-09-25), and the app asks it
+/// after the join. So the device is bound by the private one, and keeps the
+/// public one until its owner announces it: it holds no key that could sign it.
+#[derive(Debug, Clone)]
+struct NodeBindings {
+    /// At `self`.
+    private: Vec<u8>,
+    /// At `federation`.
+    public: Vec<u8>,
 }
 
 /// Where the new device's join stands (`GET /v1/setup/add-device`).
@@ -1006,19 +1019,21 @@ impl AddDevice {
                 // person's statement of the owner binding of the sending node,
                 // signed with the pen the owner confirmed with. The new device
                 // asks for it once it holds the person's rows.
-                let owner_binding = crate::auth::ownership::build_signed_owner_binding(
-                    &self.rooms.engine,
-                    pen.signer(),
-                    &req.sender_key_id,
-                    &crate::auth::ownership::OWNER_BINDING_INFRA_SCOPES
-                        .iter()
-                        .map(|s| (*s).to_owned())
-                        .collect::<Vec<_>>(),
-                    "federation",
-                )
-                .await
-                .map_err(|e| e.to_string())
-                .and_then(|b| hex::decode(&b.statement_hex).map_err(|e| e.to_string()));
+                let scopes: Vec<String> =
+                    crate::auth::ownership::OWNER_BINDING_INFRA_SCOPES.iter().map(|s| (*s).to_owned()).collect();
+                let bound_at = |scope: &'static str| {
+                    let (engine, scopes, pen, node) = (&self.rooms.engine, &scopes, &pen, &req.sender_key_id);
+                    async move {
+                        crate::auth::ownership::build_signed_owner_binding(engine, pen.signer(), node, scopes, scope)
+                            .await
+                            .map_err(|e| e.to_string())
+                            .and_then(|b| hex::decode(&b.statement_hex).map_err(|e| e.to_string()))
+                    }
+                };
+                let owner_binding = match (bound_at("self").await, bound_at("federation").await) {
+                    (Ok(private), Ok(public)) => Ok(NodeBindings { private, public }),
+                    (Err(e), _) | (_, Err(e)) => Err(e),
+                };
                 if let Err(e) = &owner_binding {
                     tracing::warn!(node = %req.sender_key_id, error = %e, "add-device: the owner binding of the new node was not made");
                 }
@@ -1126,9 +1141,15 @@ impl AddDevice {
             "rooms_changed" | "address_contact" | "end_contact" | "occurrence_for" | "binding_for" | "invites" | "invite_part" | "invite_claim" | "voice_proof" => self.on_own_node(&op, &device, &p, &req.sender_key_id).await,
             // 0.6 rev 20: the owner binding of the new device's node.
             "owner_binding" => match owner_binding {
+                // A device from before 0.7.10 does not ask for the private one:
+                // it takes one statement, and could not announce itself later.
+                Ok(st) if p.get_text("private_first").is_some() => (
+                    Status::Ok,
+                    cde::encode(&crate::rooms::map(vec![("statement", b(&st.private)), ("public", b(&st.public)), ("person", s(&person))])),
+                ),
                 Ok(st) => (
                     Status::Ok,
-                    cde::encode(&crate::rooms::map(vec![("statement", b(&st)), ("person", s(&person))])),
+                    cde::encode(&crate::rooms::map(vec![("statement", b(&st.public)), ("person", s(&person))])),
                 ),
                 Err(e) => said("add_device.owner_binding_unavailable", e),
             },
@@ -2281,7 +2302,7 @@ impl AddDevice {
                             target.destination,
                             &target.node_kid,
                             SEAT_KIND,
-                            cde::encode(&crate::rooms::map(vec![("op", s("owner_binding")), ("device", s(&device))])),
+                            cde::encode(&crate::rooms::map(vec![("op", s("owner_binding")), ("device", s(&device)), ("private_first", Value::Uint(1))])),
                             SEAT_TIMEOUT,
                         )
                         .await;
@@ -2743,8 +2764,10 @@ impl AddDevice {
         // Before the binding is here, and so before any contact is: until
         // another device has named the person's rooms, this one founds none.
         self.rooms.catch_up_began(person).await;
-        let statement = match answer {
-            Ok((Status::Ok, body)) => match cde::decode(&body).ok().and_then(|v| bytes_of(&v, "statement")) {
+        // Without the second one the other device is from before 0.7.10, and the
+        // first is public.
+        let (statement, public) = match answer {
+            Ok((Status::Ok, body)) => match cde::decode(&body).ok().and_then(|v| Some((bytes_of(&v, "statement")?, bytes_of(&v, "public")))) {
                 Some(st) => st,
                 None => return NodeOwner::refused("add_device.node_owner_refused", String::from("the owner binding answer does not decode")),
             },
@@ -2768,10 +2791,17 @@ impl AddDevice {
             key_record_statement_hex: hex::encode(record),
             statement_hex: hex::encode(statement),
         };
+        // Kept before this node is the person's: an announce that comes right
+        // after the join finds it.
+        if let Some(public) = &public {
+            if let Err(e) = self.rooms.keep_announcement(&node, public).await {
+                return NodeOwner::refused("add_device.node_owner_refused", format!("keep the public binding: {} {}", e.reason, e.detail));
+            }
+        }
         match crate::auth::ownership::apply_signed_owner_binding(
             engine,
             &node,
-            "federation",
+            if public.is_some() { "self" } else { "federation" },
             crate::gone::persist::prelude::HybridPolicy,
             &binding,
         )
