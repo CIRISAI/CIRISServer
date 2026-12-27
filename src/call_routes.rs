@@ -299,6 +299,8 @@ pub struct Joined {
     /// Nodes whose link was lost while they were in the call: still
     /// attendees; told `attendee_joined {back: true}` when a leg returns.
     lost: StdMutex<BTreeSet<String>>,
+    /// Attendees nothing has shown to be in the call yet.
+    unproven: StdMutex<crate::call_present::Unproven>,
     video_ok: AtomicBool,
     full: AtomicUsize,
     ring_notices: StdMutex<Vec<serde_json::Value>>,
@@ -399,6 +401,25 @@ impl Joined {
     /// The other devices in this call, by node.
     fn other_devices(&self) -> BTreeSet<String> {
         lock(&self.attendees).iter().filter(|n| **n != self.node).cloned().collect()
+    }
+
+    /// Those of them that are in the call, as far as anything shows it.
+    fn devices_in_it(&self) -> BTreeSet<String> {
+        let now = std::time::Instant::now();
+        let mut d = self.other_devices();
+        let u = lock(&self.unproven);
+        d.retain(|n| u.counts(n, now));
+        d
+    }
+
+    fn those_proven(&self, of: &BTreeSet<String>) -> BTreeSet<String> {
+        let u = lock(&self.unproven);
+        of.iter().filter(|n| u.proven(n)).cloned().collect()
+    }
+
+    /// `node` said, in a word about this call, that it is in it.
+    pub(crate) fn said_it_is_in(&self, node: &str) {
+        lock(&self.unproven).said(node);
     }
 
     /// Those of them that are there now. One whose link has been gone for
@@ -1424,6 +1445,14 @@ impl Calls {
     /// A node joined this node's call in `room` (an answer to its ring, or
     /// the call's own reach): put it on the roster and the attendees.
     pub(crate) async fn member_joined(&self, room: &str, node: &str) {
+        if let Some(j) = self.current(room) {
+            j.said_it_is_in(node);
+        }
+        self.take_for_attendee(room, node).await;
+    }
+
+    /// The same for one that nothing but a link speaks for.
+    async fn take_for_attendee(&self, room: &str, node: &str) {
         let Some(j) = self.current(room) else { return };
         lock(&j.left).remove(node);
         let Some(book) = self.book() else { return };
@@ -1841,6 +1870,7 @@ impl Calls {
             streams: StdMutex::new(HashMap::new()),
             linked: StdMutex::new(Vec::new()),
             told: StdMutex::default(),
+            unproven: StdMutex::new(crate::call_present::Unproven::named(attendees.iter().filter(|n| **n != self.node).cloned())),
             attendees: StdMutex::new(attendees),
             left: StdMutex::new(BTreeSet::new()),
             lost: StdMutex::new(BTreeSet::new()),
@@ -2098,6 +2128,7 @@ impl Calls {
             } => {
                 let p = publisher.0.to_string();
                 lock(&j.streams).insert(stream.0, (p.clone(), kind));
+                lock(&j.unproven).bound(&p, std::time::Instant::now());
                 let cap = lock(&j.caps).get(&p).copied();
                 if let Some(cap) = cap {
                     if let Some(w) = self.wire().await {
@@ -2194,7 +2225,10 @@ impl Calls {
                     // Edge links the members of the room, so a link to a node
                     // that left this call says nothing about the call.
                     if n != self.node && !lock(&j.left).contains(&n) {
-                        self.member_joined(room, &n).await;
+                        if !j.attendees().contains(&n) {
+                            lock(&j.unproven).linked(&n, std::time::Instant::now());
+                        }
+                        self.take_for_attendee(room, &n).await;
                     }
                 }
             }
@@ -2391,8 +2425,11 @@ impl Calls {
     /// Whether this device's app may send pictures now. Read at least once a
     /// second while the call runs.
     fn video_now(&self, j: &Joined) -> VideoNow {
-        let people = self.people_among(j, j.devices_here());
-        let others = lock(&j.limits).video_people();
+        let here: BTreeSet<String> = j.devices_in_it().intersection(&j.devices_here()).cloned().collect();
+        // Who is only named says nothing, and need not be an older one.
+        let proven = j.those_proven(&here);
+        let others = lock(&j.limits).video_people(&proven);
+        let people = self.people_among(j, here);
         let mut since = lock(&j.video_word_since);
         let v = video_among(people, j.app_video_people(), others, &mut since, std::time::Instant::now());
         j.video_ok.store(v.ok, Ordering::Relaxed);
@@ -2926,7 +2963,7 @@ async fn hold_to_call_size(calls: Arc<Calls>, room: String, mine: Arc<Joined>) {
             _ => return,
         }
         // One whose link is gone may come back and keeps the place.
-        let people = calls.people_among(&mine, mine.other_devices());
+        let people = calls.people_among(&mine, mine.devices_in_it());
         if !call_has_room(people) {
             mine.full.store(people, Ordering::Release);
             tokio::time::sleep(std::time::Duration::from_millis(800)).await;

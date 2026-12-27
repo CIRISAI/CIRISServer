@@ -900,6 +900,7 @@ impl Calls {
                     tracing::info!(room = %room, "call: a word on what a device can show, from none this one knows in its call");
                     return;
                 };
+                j.said_it_is_in(&node);
                 j.limits_changed(|l| {
                     l.heard_people(&node, at_ms, people);
                     if let Some(shows) = shows {

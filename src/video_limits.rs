@@ -201,11 +201,11 @@ impl VideoLimits {
         }
     }
 
-    /// The least number of people the others do video with, of those who have
-    /// said it, and whether all have. An older node says nothing, and neither
-    /// does an app from before 0.8.2.
-    pub(crate) fn video_people(&self) -> (usize, bool) {
-        self.others.iter().fold((usize::MAX, true), |(least, all), n| match self.people.get(n) {
+    /// The least number of people the apps of `others` do video with, of those
+    /// that have said it, and whether all have. An older node says nothing, and
+    /// neither does an app from before 0.8.2.
+    pub(crate) fn video_people(&self, others: &BTreeSet<String>) -> (usize, bool) {
+        others.iter().fold((usize::MAX, true), |(least, all), n| match self.people.get(n) {
             Some((_, Some(p))) => (least.min(*p), all),
             _ => (least, false),
         })
@@ -370,20 +370,18 @@ mod tests {
     #[test]
     fn an_app_says_with_how_many_people_it_does_video() {
         let mut l = VideoLimits::default();
-        assert_eq!(l.video_people(), (usize::MAX, true), "nobody else is there");
-        l.others(set(&["a", "b"]));
+        assert_eq!(l.video_people(&set(&[])), (usize::MAX, true), "nobody else is there");
+        let both = set(&["a", "b"]);
         l.heard_people("a", 5, Some(4));
-        assert_eq!(l.video_people(), (4, false), "nothing came from b");
+        assert_eq!(l.video_people(&both), (4, false), "nothing came from b");
         l.heard_people("b", 5, None);
-        assert_eq!(l.video_people(), (4, false), "its node spoke, its app did not");
+        assert_eq!(l.video_people(&both), (4, false), "its node spoke, its app did not");
         l.heard_people("b", 6, Some(3));
-        assert_eq!(l.video_people(), (3, true), "the least of them");
+        assert_eq!(l.video_people(&both), (3, true), "the least of them");
         l.heard_people("b", 4, None);
-        assert_eq!(l.video_people(), (3, true), "an older word that came later");
-        l.others(set(&["a", "old"]));
-        assert_eq!(l.video_people(), (4, false));
-        l.others(set(&["a"]));
-        assert_eq!(l.video_people(), (4, true), "it left");
+        assert_eq!(l.video_people(&both), (3, true), "an older word that came later");
+        assert_eq!(l.video_people(&set(&["a", "old"])), (4, false));
+        assert_eq!(l.video_people(&set(&["a"])), (4, true), "it left");
     }
 
     fn set(n: &[&str]) -> BTreeSet<String> {
