@@ -67,4 +67,78 @@ sub("av_clip.py", [
      '        k, d = (int(x) for x in name[3:].removesuffix("f15").split("x"))\n'),
     ('        return {"fps": 30, "frames": [blob[:k]] + [blob[:d]] * 59, "keys": {0}}\n',
      '        return {"fps": 15 if slow else 30, "frames": [blob[:k]] + [blob[:d]] * (29 if slow else 59), "keys": {0}}\n')])
+SHARE = """
+def _share(job, rec):
+    # TEST ONLY: a second stream beside the camera, as a shared screen: HARNESS_SHARE="key bytes,picture bytes,fps,a key every n"
+    import urllib.request
+    from ciris_harness.server.mesh import WebSocket
+    kb, pb, fps, every = (int(x) for x in os.environ["HARNESS_SHARE"].split(","))
+    rec["share_sent"], rec["share_ended"] = [], None
+    try:
+        q = urllib.request.Request(job["url"] + "/v1/chat/" + job["room"] + "/call/share", data=b"{}", method="POST",
+                                   headers={"Authorization": "Bearer " + os.environ["AV_TOKEN"], "Content-Type": "application/json"})
+        rec["share_opened"] = json.loads(urllib.request.urlopen(q, timeout=20).read()).get("kind")
+        sock = ms.MediaSocket.__new__(ms.MediaSocket)
+        ws = WebSocket(job["url"], "/v1/chat/" + job["room"] + "/call/share/frames", os.environ["AV_TOKEN"])
+        sock.sock, sock.buf, sock.send_lock, sock.closed = ws.sock, ws.buf, threading.Lock(), False
+        sock.sock.settimeout(None)
+    except Exception as e:
+        rec["share_ended"] = "open: " + repr(e)[:200] + " " + (e.read().decode(errors="replace")[:200] if hasattr(e, "read") else "")
+        return
+    def drain():
+        try:
+            while sock.sock.recv(65536):
+                pass
+        except OSError:
+            pass
+    threading.Thread(target=drain, daemon=True).start()
+    tag, t0 = (job["name"] + "+s").encode().ljust(8, bytes(1))[:8], job["start_ns"] / 1e9 + 0.06
+    blob, i = os.urandom(max(kb, pb)), 0
+    while True:
+        due = t0 + i / fps
+        if due * 1e9 >= job["stop_ns"]:
+            return
+        time.sleep(max(0.0, due - time.time()))
+        key, now = i % every == 0, time.time_ns()
+        body = ms.HDR.pack(ms.MAGIC, ms.VERSION, ms.KIND_KEY if key else ms.KIND_VIDEO, tag, i, now) + blob[:kb if key else pb]
+        try:
+            sock.send(0x2, ms.outgoing(ms.CODEC_VIDEO, body))
+        except (OSError, EOFError) as e:
+            rec["share_ended"] = "send: " + repr(e)[:160]
+            return
+        rec["share_sent"].append((i, now, len(body), int(key)))
+        i += 1
+
+
+def main(path: str) -> int:
+"""
+sub("av_member.py", [
+    ("\ndef main(path: str) -> int:\n", SHARE),
+    ("    rx.start()\n", "    rx.start()\n"
+     "    if os.environ.get('HARNESS_SHARE') and job['name'] == 'p00':\n"
+     "        threading.Thread(target=_share, args=(job, rec), daemon=True).start()\n"),
+    ('    names = {bytes.fromhex(t): n for t, n in job["tags"].items()}\n',
+     '    names = {bytes.fromhex(t): n for t, n in job["tags"].items()}\n'
+     '    names.update({(n + "+s").encode().ljust(8, bytes(1))[:8]: n + "+s" for n in job["tags"].values()})\n'),
+    ("                if c and zlib.crc32(body)", "                if c and not who.endswith('+s') and zlib.crc32(body)")])
+sub("ext/call_scale_scenarios.py", [
+    ('    row["targets"], row["by_5s"] = {}, {}\n',
+     '    row["targets"], row["by_5s"] = {}, {}\n'
+     '    for name, r in recs.items():\n'
+     '        if not r.get("share_sent"):\n'
+     '            if r.get("share_ended"):\n'
+     '                row["share"] = r["share_ended"]\n'
+     '            continue\n'
+     '        for rx in nodes:\n'
+     '            if rx.name == name:\n'
+     '                continue\n'
+     '            at = {q: (t - s) / 1e6 for m, q, s, t, _ in recs[rx.name]["got"].get(name + "+s", [])}\n'
+     '            whole, shown = False, 0\n'
+     '            for i, _, _, key in r["share_sent"]:\n'
+     '                whole = i in at and (bool(key) or whole)\n'
+     '                shown += whole\n'
+     '            n = len(r["share_sent"])\n'
+     '            row["share"] = {"sent": n, "arrived_pct": round(100 * len(at) / n), "shown_pct": round(100 * shown / n),\n'
+     '                            "p95_ms": _pct(list(at.values()), 95), "kbit": round(sum(x[2] for x in r["share_sent"]) * 8e6 / max(1, r["share_sent"][-1][1] - r["share_sent"][0][1])),\n'
+     '                            "ended": r.get("share_ended")}\n')])
 print("the harness obeys now")

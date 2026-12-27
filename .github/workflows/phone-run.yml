@@ -1,8 +1,8 @@
-name: phone-079-3
+name: share-079
 'on':
   push:
     branches:
-    - test/079-phone3
+    - test/079-share
 permissions:
   contents: read
   packages: read
@@ -16,75 +16,45 @@ jobs:
     timeout-minutes: 75
     strategy:
       fail-fast: false
-      max-parallel: 8
+      max-parallel: 4
       matrix:
         include:
-        - name: 0.7.9, 0.6 Mbit, 60
-          cells: 2:key2000x430f15,2:key2000x430f15,2:key2000x430f15,2:key2000x430f15
+        - name: 0.7.9, phone, camera 100 + share 50, 0.6 Mbit
+          cells: 2:key2500x770f15,2:key2500x770f15,2:key2500x770f15
           secs: 80
           uplink: rate 600kbit delay 30ms limit 40
+          share: 3000,1200,5,50
           obey: '0'
           nodes: '2'
           relay: '0'
           bin: old
-        - name: 0.7.9, 0.6 Mbit, 100
-          cells: 2:key4000x725f15,2:key4000x725f15,2:key4000x725f15,2:key4000x725f15
-          secs: 80
-          uplink: rate 600kbit delay 30ms limit 40
-          obey: '0'
-          nodes: '2'
-          relay: '0'
-          bin: old
-        - name: 0.7.9, 0.6 Mbit, 150
-          cells: 2:key6000x1080f15,2:key6000x1080f15,2:key6000x1080f15,2:key6000x1080f15
-          secs: 80
-          uplink: rate 600kbit delay 30ms limit 40
-          obey: '0'
-          nodes: '2'
-          relay: '0'
-          bin: old
-        - name: 0.7.9, 0.6 Mbit, small keyframes 100 150 200
-          cells: 2:key1500x810f15,2:key2500x1200f15,2:key3500x1610f15,2:key3500x1610f15
-          secs: 80
-          uplink: rate 600kbit delay 30ms limit 40
-          obey: '0'
-          nodes: '2'
-          relay: '0'
-          bin: old
-        - name: 0.7.9, 0.6 Mbit, one side only, 150 200
-          cells: 2:key6000x1080f15:1,2:key6000x1080f15:1,2:key8000x1450f15:1,2:key8000x1450f15:1
-          secs: 80
-          uplink: rate 600kbit delay 30ms limit 40
-          obey: '0'
-          nodes: '2'
-          relay: '0'
-          bin: old
-        - name: 0.7.9, 0.6 Mbit, large buffer, 150 200
-          cells: 2:key6000x1080f15,2:key6000x1080f15,2:key8000x1450f15,2:key8000x1450f15
-          secs: 80
-          uplink: rate 600kbit delay 30ms limit 300
-          obey: '0'
-          nodes: '2'
-          relay: '0'
-          bin: old
-        - name: 0.7.9, 0.6 Mbit, 200, pictures end after 40 s
-          cells: 2:key8000x1450f15,2:key8000x1450f15,2:key8000x1450f15
-          secs: 80
-          uplink: rate 600kbit delay 30ms limit 40
-          obey: '0'
-          nodes: '2'
-          relay: '0'
-          bin: old
-          quiet: '40'
-        - name: 0.7.9, 1 Mbit, 400, pictures end after 40 s
-          cells: 2:key16000x3000f15,2:key16000x3000f15,2:key16000x3000f15
+        - name: 0.7.9, phone, camera 100 + share 50, 1 Mbit
+          cells: 2:key2500x770f15,2:key2500x770f15,2:key2500x770f15
           secs: 80
           uplink: rate 1mbit delay 20ms limit 60
+          share: 3000,1200,5,50
           obey: '0'
           nodes: '2'
           relay: '0'
           bin: old
-          quiet: '40'
+        - name: 0.7.9, phone, camera 50 + share 50, 0.6 Mbit
+          cells: 2:key1500x370f15,2:key1500x370f15,2:key1500x370f15
+          secs: 80
+          uplink: rate 600kbit delay 30ms limit 40
+          share: 3000,1200,5,50
+          obey: '0'
+          nodes: '2'
+          relay: '0'
+          bin: old
+        - name: 0.7.9, phone, camera 100 + share 50, no limit
+          cells: 2:key2500x770f15
+          secs: 80
+          share: 3000,1200,5,50
+          obey: '0'
+          nodes: '2'
+          relay: '0'
+          bin: old
+          who: ooo
     name: ${{ matrix.name }}
     steps:
     - uses: actions/checkout@v4
@@ -115,6 +85,7 @@ jobs:
         '
     - env:
         HARNESS_PICTURES_END_AFTER: ${{ matrix.quiet || '0' }}
+        HARNESS_SHARE: ${{ matrix.share }}
       shell: bash
       run: 'export HARNESS_SCALE_RELAY="${{ matrix.relay || ''0'' }}"
 
