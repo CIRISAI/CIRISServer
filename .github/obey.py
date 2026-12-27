@@ -76,7 +76,23 @@ def _share(job, rec):
     nth = int(turn.read_text()) if turn.exists() else 0
     turn.write_text(str(nth + 1))
     each = os.environ["HARNESS_SHARE"].split(";")
-    kb, pb, fps, every = (int(x) for x in each[nth % len(each)].split(","))
+    what, fps = each[nth % len(each)], 5
+    rec["share_what"] = what
+    # Measured by the client with its real encoders over a minute, 1280x720, five a second (27 December).
+    def shape(i):
+        every = 9 if what.endswith("text") else 10
+        key = i % every == 0
+        if what == "computer-text":     # still for 11 s, then a second of scrolling
+            if i == 0: return 213000, True
+            if key: return 62000, True
+            at = i % 60
+            return (181000 if at == 55 else 85000) if at >= 55 else 43, False
+        if what == "computer-film":
+            if i == 0: return 201000, True
+            return (62000, True) if key else ({4: 43000, 7: 23500}.get(i % every, 2500), False)
+        if what == "phone-text":
+            return (16200, True) if key else (20300 if i % 60 == 56 else 7500, False)
+        return (13400, True) if key else (17100 if i % 60 == 56 else 5700, False)
     rec["share_sent"], rec["share_ended"] = [], None
     try:
         q = urllib.request.Request(job["url"] + "/v1/chat/" + job["room"] + "/call/share", data=b"{}", method="POST",
@@ -97,14 +113,14 @@ def _share(job, rec):
             pass
     threading.Thread(target=drain, daemon=True).start()
     tag, t0 = (job["name"] + "+s").encode().ljust(8, bytes(1))[:8], job["start_ns"] / 1e9 + 0.06
-    blob, i = os.urandom(max(kb, pb)), 0
+    blob, i = os.urandom(220000), 0
     while True:
         due = t0 + i / fps
         if due * 1e9 >= job["stop_ns"]:
             return
         time.sleep(max(0.0, due - time.time()))
-        key, now = i % every == 0, time.time_ns()
-        body = ms.HDR.pack(ms.MAGIC, ms.VERSION, ms.KIND_KEY if key else ms.KIND_VIDEO, tag, i, now) + blob[:kb if key else pb]
+        (size, key), now = shape(i), time.time_ns()
+        body = ms.HDR.pack(ms.MAGIC, ms.VERSION, ms.KIND_KEY if key else ms.KIND_VIDEO, tag, i, now) + blob[:size]
         try:
             sock.send(0x2, ms.outgoing(ms.CODEC_VIDEO, body))
         except (OSError, EOFError) as e:
@@ -142,7 +158,7 @@ sub("ext/call_scale_scenarios.py", [
      '                whole = i in at and (bool(key) or whole)\n'
      '                shown += whole\n'
      '            n = len(r["share_sent"])\n'
-     '            row["share"] = {"sent": n, "arrived_pct": round(100 * len(at) / n), "shown_pct": round(100 * shown / n),\n'
+     '            row["share"] = {"what": r.get("share_what"), "sent": n, "arrived_pct": round(100 * len(at) / n), "shown_pct": round(100 * shown / n),\n'
      '                            "p95_ms": _pct(list(at.values()), 95), "kbit": round(sum(x[2] for x in r["share_sent"]) * 8e6 / max(1, r["share_sent"][-1][1] - r["share_sent"][0][1])),\n'
      '                            "ended": r.get("share_ended")}\n')])
 print("the harness obeys now")
