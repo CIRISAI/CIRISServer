@@ -149,8 +149,10 @@ pub async fn get_trace_summary(
 /// notes and self files.
 ///
 /// Resolution, first match wins:
-/// 1. `CIRIS_DEVICE_CLASS`, when it names a class in persist's vocabulary (the
-///    desktop launcher sets `laptop`; an operator may set anything valid);
+/// 1. `CIRIS_DEVICE_CLASS`, when it names one of the classes a node can have
+///    (the desktop launcher sets `laptop`). `agent` is none of them: it stands
+///    only under an agent's own identity (CC 2.6.1.4), and a node's row that
+///    states it concludes nothing;
 /// 2. an Android or iOS build: `phone` (the mobile apps embed the node);
 /// 3. otherwise `server` (a headless install, the canonical).
 #[must_use]
@@ -158,12 +160,12 @@ pub fn host_device_class() -> &'static str {
     use crate::gone::persist::federation::types::device_class;
     if let Ok(v) = std::env::var("CIRIS_DEVICE_CLASS") {
         let v = v.trim().to_ascii_lowercase();
-        if let Some(known) = device_class::ALL.iter().find(|c| **c == v) {
+        if let Some(known) = device_class::ALL.iter().find(|c| **c == v && **c != device_class::AGENT) {
             return known;
         }
         tracing::warn!(
             value = %v,
-            "CIRIS_DEVICE_CLASS names no device class ({:?}) — ignored",
+            "CIRIS_DEVICE_CLASS names no class a node can have ({:?} without `agent`) — ignored",
             device_class::ALL
         );
     }
@@ -308,8 +310,11 @@ mod host_device_class_tests {
         assert_eq!(host_device_class(), "phone", "trimmed and case-folded");
         std::env::set_var("CIRIS_DEVICE_CLASS", "toaster");
         let fallback = host_device_class();
+        std::env::set_var("CIRIS_DEVICE_CLASS", "agent");
+        let agent = host_device_class();
         std::env::remove_var("CIRIS_DEVICE_CLASS");
         assert_eq!(fallback, host_device_class(), "an unknown class is ignored");
+        assert_eq!(agent, host_device_class(), "a node is no agent (CC 2.6.1.4)");
         let expected = if cfg!(any(target_os = "android", target_os = "ios")) {
             "phone"
         } else {
