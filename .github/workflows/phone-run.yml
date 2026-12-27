@@ -1,8 +1,8 @@
-name: phone-079-4
+name: mixed-079
 'on':
   push:
     branches:
-    - test/079-phone4
+    - test/079-mixed
 permissions:
   contents: read
   packages: read
@@ -16,33 +16,90 @@ jobs:
     timeout-minutes: 75
     strategy:
       fail-fast: false
-      max-parallel: 3
+      max-parallel: 4
       matrix:
         include:
-        - name: 0.7.9, 0.6 Mbit, 80
-          cells: 2:key2500x600f15,2:key2500x600f15,2:key2500x600f15
-          secs: 80
+        - name: new to 0.7.9, 1 Mbit, climbs
+          cells: 2:key60000x10000:1,2:key60000x10000:1
+          secs: 70
+          uplink: rate 1mbit delay 20ms limit 60
+          obey: '2'
+          nodes: '2'
+          relay: '0'
+          bin: new
+          second: old
+        - name: new to 0.7.9, 2 Mbit, climbs
+          cells: 2:key60000x10000:1,2:key60000x10000:1
+          secs: 70
+          uplink: rate 2mbit delay 15ms limit 120
+          obey: '2'
+          nodes: '2'
+          relay: '0'
+          bin: new
+          second: old
+        - name: new to 0.7.9, 3 Mbit, climbs
+          cells: 2:key60000x10000:1,2:key60000x10000:1
+          secs: 70
+          uplink: rate 3mbit delay 15ms limit 180
+          obey: '2'
+          nodes: '2'
+          relay: '0'
+          bin: new
+          second: old
+        - name: new to new, 1 Mbit, climbs
+          cells: 2:key60000x10000:1,2:key60000x10000:1
+          secs: 70
+          uplink: rate 1mbit delay 20ms limit 60
+          obey: '2'
+          nodes: '2'
+          relay: '0'
+          bin: new
+          second: new
+        - name: new to 0.7.9, 0.6 Mbit, 80 150 200
+          cells: 2:key2500x600f15:1,2:key6000x1080f15:1,2:key8000x1450f15:1
+          secs: 70
           uplink: rate 600kbit delay 30ms limit 40
           obey: '0'
           nodes: '2'
           relay: '0'
-          bin: old
-        - name: 0.7.9, 0.5 Mbit, 80
-          cells: 2:key2500x600f15,2:key2500x600f15,2:key2500x600f15
-          secs: 80
-          uplink: rate 500kbit delay 30ms limit 34
-          obey: '0'
-          nodes: '2'
-          relay: '0'
-          bin: old
-        - name: 0.7.9, 1 Mbit, sound alone
-          cells: 2:audio,2:audio,2:audio
-          secs: 80
+          bin: new
+          second: old
+        - name: new to 0.7.9, 1 Mbit, 200 300 400
+          cells: 2:key8000x1450f15:1,2:key12000x2170f15:1,2:key16000x3000f15:1
+          secs: 70
           uplink: rate 1mbit delay 20ms limit 60
           obey: '0'
           nodes: '2'
           relay: '0'
-          bin: old
+          bin: new
+          second: old
+        - name: new to 0.7.9, 2 Mbit, 400 800
+          cells: 2:key16000x3000f15:1,2:key20000x6200f15:1
+          secs: 70
+          uplink: rate 2mbit delay 15ms limit 120
+          obey: '0'
+          nodes: '2'
+          relay: '0'
+          bin: new
+          second: old
+        - name: new to 0.7.9, 3 Mbit, 800 1500
+          cells: 2:key20000x6200f15:1,2:key40000x11600f15:1
+          secs: 70
+          uplink: rate 3mbit delay 15ms limit 180
+          obey: '0'
+          nodes: '2'
+          relay: '0'
+          bin: new
+          second: old
+        - name: new to 0.7.9, 5 Mbit, 1500 1500
+          cells: 2:key40000x11600f15:1,2:key40000x11600f15:1
+          secs: 70
+          uplink: rate 5mbit delay 15ms limit 300
+          obey: '0'
+          nodes: '2'
+          relay: '0'
+          bin: new
+          second: old
     name: ${{ matrix.name }}
     steps:
     - uses: actions/checkout@v4
@@ -99,6 +156,8 @@ jobs:
         [ -n "\$port" ] && [ -n "\$node" ] && [ "\$node" != canonical ] && { "$PWD/.github/uplink.sh" "\$node" "${{ matrix.uplink }}" "\$port" \$\$ 2>> /tmp/uplink.log || echo "no line for \$node" >> /tmp/uplink.log; }
 
         [ "\$node" = "${{ matrix.ahead }}" ] && export LD_PRELOAD=\$(ls /usr/lib/x86_64-linux-gnu/faketime/libfaketime.so.1) FAKETIME=+2s FAKETIME_DONT_FAKE_MONOTONIC=1 && echo "\$node: its clock is 2 s ahead" >> /tmp/uplink.log
+
+        [ "\$node" = p01 ] && exec "$PWD/bin/${{ matrix.second || matrix.bin || ''new'' }}" "\$@"
 
         exec "$PWD/bin/${{ matrix.bin || ''new'' }}" "\$@"
 
