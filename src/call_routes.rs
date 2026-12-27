@@ -82,9 +82,24 @@ pub const CALL_DIMENSION: &str = "chat:call:v1";
 /// av_mesh matrix; edge 47 states no other size). Counted in people: in a
 /// private room, voices.
 pub const CALL_MAX_PEOPLE: usize = 4;
-/// Video is allowed in a call of at most this many people (0.5.246: video
-/// only between two; the release that raises it is the edge matrix's).
-pub const VIDEO_MAX_PEOPLE: usize = 2;
+/// Video is allowed in a call of at most this many people (Eric 2026-12-27;
+/// Edge 47.10.0), and between more than two only where the app of every device
+/// in it says that it does that (`JoinBody::video_people`). With an older
+/// device among them pictures get lost between the new ones too.
+pub const VIDEO_MAX_PEOPLE: usize = 4;
+/// How long a device in the call may leave that unsaid before the pictures of
+/// the others stop: its word comes a moment after it joins, and an app does not
+/// start a shared screen again by itself.
+const VIDEO_WORD_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+/// Why a call has no video. The first is the word an app before 0.8.2 knows and
+/// goes by; the second is the reason.
+const VIDEO_NOT_NOW: &str = "call.video_two_people_only";
+/// An app in the call has not said with how many people it does video: it is an
+/// older one.
+const VIDEO_ALL_MUST_UPDATE: &str = "call.video_all_must_update";
+/// All have said it, and one of the devices does it with fewer people than are
+/// in the call.
+const VIDEO_DEVICE_LIMIT: &str = "call.video_device_limit";
 /// How long after its own join a node checks that it did not make the call
 /// too big.
 pub const CALL_FULL_WINDOW: std::time::Duration = std::time::Duration::from_secs(30);
@@ -118,10 +133,45 @@ fn target_bitrate(bps: u64) -> serde_json::Value {
     json!({ "type": "target_bitrate", "bps": bps.min(NO_LIMIT_BPS), "limited": bps != u64::MAX })
 }
 
-/// Whether video may be published in a call of `people` people.
+/// In a call of how many people there may be video, where all apps in it do it
+/// with `said` people.
 #[must_use]
-pub const fn video_allowed(people: usize) -> bool {
-    people <= VIDEO_MAX_PEOPLE
+pub fn video_max_people(said: usize) -> usize {
+    said.clamp(crate::video_limits::VIDEO_PEOPLE_UNSAID, VIDEO_MAX_PEOPLE)
+}
+
+/// Whether there may be video among `people` people here at `now`, and in a call
+/// of how many at most. `own`, `others`: with how many this app does it and all
+/// the others do, `None` where that is not said. They have [`VIDEO_WORD_WAIT`]
+/// to say it, which `since` keeps; a number that is too small needs no waiting.
+fn video_among(
+    people: usize,
+    own: Option<usize>,
+    others: Option<usize>,
+    since: &mut Option<std::time::Instant>,
+    now: std::time::Instant,
+) -> VideoNow {
+    let own_most = video_max_people(own.unwrap_or(crate::video_limits::VIDEO_PEOPLE_UNSAID));
+    let most = own_most.min(video_max_people(others.unwrap_or(crate::video_limits::VIDEO_PEOPLE_UNSAID)));
+    let cause = if own.is_none() || others.is_none() { VIDEO_ALL_MUST_UPDATE } else { VIDEO_DEVICE_LIMIT };
+    if people <= most || others.is_some() {
+        *since = None;
+        return VideoNow { ok: people <= most, people, most, cause };
+    }
+    let waits = now.duration_since(*since.get_or_insert(now)) < VIDEO_WORD_WAIT;
+    VideoNow { ok: waits && people <= own_most, people, most, cause }
+}
+
+/// Whether there may be video in a call now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct VideoNow {
+    ok: bool,
+    /// How many people are in the call.
+    people: usize,
+    /// With how many there may be video.
+    most: usize,
+    /// Why not with more ([`VIDEO_ALL_MUST_UPDATE`], [`VIDEO_DEVICE_LIMIT`]).
+    cause: &'static str,
 }
 
 /// Whether a call of `people` (this device's person included) is within
@@ -250,6 +300,10 @@ pub struct Joined {
     bitrate: StdMutex<Option<u64>>,
     /// What the app may send, said as one message ([`crate::video_limits`]).
     limits: StdMutex<crate::video_limits::VideoLimits>,
+    /// With how many people this device's app does video; `None`: not said.
+    video_people: StdMutex<Option<usize>>,
+    /// Since when the others' words do not reach for video in this call.
+    video_word_since: StdMutex<Option<std::time::Instant>>,
     /// What this device's app can show (`None`: it has not said) and since when,
     /// and the nodes that were told this newest word.
     shows: StdMutex<((u64, Option<Vec<Show>>), BTreeSet<String>)>,
@@ -394,6 +448,23 @@ impl Joined {
         lock(&self.waiting).is_some()
     }
 
+    /// With how many people this device's app does video, if it has said it.
+    pub(crate) fn app_video_people(&self) -> Option<usize> {
+        *lock(&self.video_people)
+    }
+
+    /// The app says it in a call it is in already; true: it is another number
+    /// than before, and everybody is to hear it.
+    fn app_does_video_with(&self, people: usize, now_ms: u64) -> bool {
+        if lock(&self.video_people).replace(people) == Some(people) {
+            return false;
+        }
+        let mut s = lock(&self.shows);
+        s.0 .0 = now_ms.max(s.0 .0 + 1);
+        s.1.clear();
+        true
+    }
+
     /// How this device stands in its call, for the choice between two calls of
     /// the room: only one it was let into counts ([`crate::which_call`]).
     pub(crate) fn here(&self) -> crate::which_call::Here {
@@ -461,6 +532,7 @@ impl Joined {
                 relay: Some(self.relay),
                 alert: None,
                 shows: lock(&self.shows).0 .1.as_ref().map(|s| s.iter().map(|s| json!({ "codec": s.codec, "max_height": s.max_height })).collect()),
+                video_people: self.app_video_people(),
             },
         )
     }
@@ -587,6 +659,10 @@ pub struct JoinBody {
     /// What the app can show, `[{codec, max_height}]` ([`crate::video_limits`]).
     #[serde(default)]
     pub shows: Option<serde_json::Value>,
+    /// In a call of how many people the app does video: it shows that many at
+    /// once and goes by `target_bps`. Unsaid: between two.
+    #[serde(default)]
+    pub video_people: Option<usize>,
 }
 
 /// The calls of the node this process serves, and the runtime they run on
@@ -1570,6 +1646,9 @@ impl Calls {
             if let Some(said) = &body.shows {
                 self.app_shows_now(&j, said);
             }
+            if body.video_people.is_some_and(|n| j.app_does_video_with(n, now_ms())) {
+                self.say_what_this_shows(&j);
+            }
             return Ok((self.join_view(&j, true).await, None));
         }
         // From here until this returns the join is in flight: counted by
@@ -1756,6 +1835,8 @@ impl Calls {
             waiting: StdMutex::new(None),
             bitrate: StdMutex::new(None),
             limits: StdMutex::default(),
+            video_people: StdMutex::new(body.video_people),
+            video_word_since: StdMutex::default(),
             shows: StdMutex::new(((now_ms(), body.shows.as_ref().and_then(Show::list)), BTreeSet::new())),
             older: StdMutex::default(),
             media_refused_at_join,
@@ -2230,10 +2311,10 @@ impl Calls {
     }
 
     async fn join_view_raw(&self, j: &Joined, already: bool) -> serde_json::Value {
-        let people = self.people_in_call(j);
+        let video = self.video_now(j);
         json!({
-            "video_allowed": video_allowed(people),
-            "video_max_people": VIDEO_MAX_PEOPLE,
+            "video_allowed": video.ok,
+            "video_max_people": video.most,
             "room": j.room,
             "already_joined": already,
             "call_id": hex::encode(j.call_id),
@@ -2283,6 +2364,17 @@ impl Calls {
             Some(cause) => json!({ "state": "degraded", "epoch": serde_json::Value::Null, "reason": cause }),
             None => json!({ "state": "live" }),
         }
+    }
+
+    /// Whether this device's app may send pictures now. Read at least once a
+    /// second while the call runs.
+    fn video_now(&self, j: &Joined) -> VideoNow {
+        let people = self.people_in_call(j);
+        let others = lock(&j.limits).video_people();
+        let mut since = lock(&j.video_word_since);
+        let v = video_among(people, j.app_video_people(), others, &mut since, std::time::Instant::now());
+        j.video_ok.store(v.ok, Ordering::Relaxed);
+        v
     }
 
     fn people_in_call(&self, j: &Joined) -> usize {
@@ -2809,8 +2901,7 @@ async fn hold_to_call_size(calls: Arc<Calls>, room: String, mine: Arc<Joined>) {
             Some(j) if Arc::ptr_eq(&j, &mine) => {}
             _ => return,
         }
-        let people = calls.people_in_call(&mine);
-        mine.video_ok.store(video_allowed(people), Ordering::Relaxed);
+        let people = calls.video_now(&mine).people;
         if !call_has_room(people) {
             mine.full.store(people, Ordering::Release);
             tokio::time::sleep(std::time::Duration::from_millis(800)).await;
@@ -3240,7 +3331,7 @@ async fn pump(socket: WebSocket, calls: Arc<Calls>, room: String, j: Arc<Joined>
         let opened = std::time::Instant::now();
         let mut connecting_sent: u8 = 0;
         let mut ready_sent = false;
-        let mut last_video: Option<bool> = None;
+        let mut last_video = None;
         let mut last_in_call: Option<serde_json::Value> = None;
         let mut tick: u32 = 0;
         loop {
@@ -3263,13 +3354,14 @@ async fn pump(socket: WebSocket, calls: Arc<Calls>, room: String, j: Arc<Joined>
             }
             tokio::time::sleep(std::time::Duration::from_millis(250)).await;
             if tick % 4 == 0 {
-                let people = cw.people_in_call(&jw);
-                let ok = video_allowed(people);
-                jw.video_ok.store(ok, Ordering::Relaxed);
-                if last_video != Some(ok) {
-                    last_video = Some(ok);
-                    let m = json!({ "type": "video_allowed", "allowed": ok, "people": people,
-                                    "max_people": VIDEO_MAX_PEOPLE, "reason_id": "call.video_two_people_only" });
+                let v = cw.video_now(&jw);
+                // Said again where only the reason changed: the one who had to
+                // update has left, and there are still too many for a device.
+                let said = (v.ok, (!v.ok).then_some((v.cause, v.most)));
+                if last_video != Some(said) {
+                    last_video = Some(said);
+                    let m = json!({ "type": "video_allowed", "allowed": v.ok, "people": v.people,
+                                    "max_people": v.most, "reason_id": VIDEO_NOT_NOW, "cause": v.cause });
                     if out_w.send(Message::Text(m.to_string().into())).await.is_err() {
                         break;
                     }
@@ -3357,9 +3449,12 @@ async fn pump(socket: WebSocket, calls: Arc<Calls>, room: String, j: Arc<Joined>
                 // nowhere, and the client is told which refusal it is.
                 Err(r) if r == "call.not_joined" => Some(json!({
                     "type": "publish_refused", "reason": "call_over", "reason_id": "call.not_joined" })),
-                Err(r) if r == "video_two_people_only" => Some(json!({
-                    "type": "publish_refused", "reason": "video_two_people_only",
-                    "reason_id": "call.video_two_people_only", "max_people": VIDEO_MAX_PEOPLE })),
+                Err(r) if r == "video_two_people_only" => {
+                    let v = calls.video_now(&j);
+                    Some(json!({
+                        "type": "publish_refused", "reason": "video_two_people_only", "reason_id": VIDEO_NOT_NOW,
+                        "cause": v.cause, "max_people": v.most }))
+                }
                 Err(r) if r == "call_frame_too_large" || r.contains("too_large") => Some(json!({
                     "type": "publish_refused", "reason": "over_budget",
                     "budget": lock(&j.limits).frame_budget() })),
@@ -3397,12 +3492,17 @@ async fn share(State(st): State<ChatState>, headers: HeaderMap, Path(room): Path
     let Some(j) = calls.current(&room) else {
         return refuse_with(StatusCode::CONFLICT, "call.not_joined", "Join the call first.", json!({}));
     };
-    if !j.video_ok.load(Ordering::Relaxed) {
+    let video = calls.video_now(&j);
+    if !video.ok {
         return refuse_with(
             StatusCode::CONFLICT,
-            "call.video_two_people_only",
-            "Video and screen sharing work in calls between two people for now. This call has more, so it's voice only. If your camera is on, it starts sending again when the call is back to two.",
-            json!({ "max_people": VIDEO_MAX_PEOPLE }),
+            VIDEO_NOT_NOW,
+            if video.cause == VIDEO_DEVICE_LIMIT {
+                "There are more people in this call than one of the devices can show, so it's voice only."
+            } else {
+                "Somebody in this call needs to update CIRIS. Until then, it's voice only."
+            },
+            json!({ "max_people": video.most, "cause": video.cause }),
         );
     }
     if let Some(live) = *lock(&j.share) {
@@ -3832,10 +3932,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn video_is_two_people_and_audio_any() {
-        assert!(video_allowed(1));
-        assert!(video_allowed(2));
-        assert!(!video_allowed(3));
+    fn video_is_as_far_as_every_app_does_it_and_audio_any() {
+        assert_eq!([0, 2, 3, 4, 9, usize::MAX].map(video_max_people), [2, 2, 3, 4, 4, 4], "between two always, among more than four never");
+        let t = std::time::Instant::now();
+        let mut since = None;
+        let mut at = |people, own, others, now| {
+            let v = video_among(people, own, others, &mut since, now);
+            assert_eq!(v.people, people);
+            (v.ok, v.most, if v.cause == VIDEO_DEVICE_LIMIT { "device" } else { "update" })
+        };
+        let (all, wait) = (Some(usize::MAX), VIDEO_WORD_WAIT);
+        assert_eq!(at(1, None, all, t), (true, 2, "update"));
+        assert_eq!(at(2, Some(4), None, t), (true, 2, "update"), "two people, one with an older app");
+        assert_eq!(at(3, None, Some(4), t), (false, 2, "update"), "this app is the older one: at once");
+        // A third joins, whose word has not come yet.
+        assert_eq!(at(3, Some(4), None, t), (true, 2, "update"));
+        assert_eq!(at(3, Some(4), Some(4), t + wait / 2), (true, 4, "device"), "it came");
+        assert_eq!(at(4, Some(4), None, t + wait), (true, 2, "update"), "the time counts anew for the fourth");
+        assert_eq!(at(4, Some(4), None, t + wait * 2), (false, 2, "update"), "who stays silent is an older one");
+        assert_eq!(at(4, Some(4), Some(4), t + wait * 3), (true, 4, "device"));
+        assert_eq!(at(4, Some(4), Some(3), t + wait * 3), (false, 3, "device"), "said: no waiting");
+        assert_eq!(at(3, Some(4), Some(3), t + wait * 3), (true, 3, "device"));
+        assert!(!at(5, Some(4), Some(4), t).0);
     }
 
     #[test]

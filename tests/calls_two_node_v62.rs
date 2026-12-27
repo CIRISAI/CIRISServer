@@ -145,6 +145,7 @@ async fn a_call_across_two_nodes_below_the_owner_gate() {
                 relay: Some(false),
                 alert: Some("ring".into()),
                 shows: None,
+                video_people: None,
             },
             Vec::new(),
         )
@@ -198,6 +199,7 @@ async fn a_call_across_two_nodes_below_the_owner_gate() {
                 relay: Some(false),
                 alert: None,
                 shows: Some(serde_json::json!([{ "codec": "h264", "max_height": 2160 }, { "codec": "av1", "max_height": 720 }])),
+                video_people: Some(4),
             },
             Vec::new(),
         )
@@ -335,7 +337,7 @@ async fn a_call_across_two_nodes_below_the_owner_gate() {
     // (0.5's shape), and A's call events carry a `declined` naming B's person.
     let mut b_ring = cb.ring_events();
     let again = ca
-        .join(&room.group, &a.pen, &JoinBody { video: false, relay: Some(false), alert: Some("ring".into()), shows: None }, Vec::new())
+        .join(&room.group, &a.pen, &JoinBody { video: false, relay: Some(false), alert: Some("ring".into()), shows: None, video_people: None }, Vec::new())
         .await
         .unwrap_or_else(|e| panic!("step 7: A could not open the second call: {e}"));
     let rang = tokio::time::timeout(Duration::from_secs(60), async {

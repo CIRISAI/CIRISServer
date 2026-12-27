@@ -55,6 +55,11 @@ const OLDER_BPS: u64 = 130_000;
 /// else every picture would shrink for a moment whenever somebody joins.
 pub(crate) const UNSURE: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// With how many people an app does video that has not said a number. Until
+/// 0.7.10 the node allowed no more, so none of them was ever tried with more,
+/// and they do not go by `target_bps`, which a call of three needs.
+pub(crate) const VIDEO_PEOPLE_UNSAID: usize = 2;
+
 /// How a member is reached. The order is from best to worst.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Path {
@@ -128,6 +133,9 @@ pub(crate) struct VideoLimits {
     others: BTreeSet<String>,
     /// What each said it can show, and when it said so by its own clock.
     shows: BTreeMap<String, (u64, Vec<Show>)>,
+    /// With how many people the app of each does video ([`Self::video_people`]),
+    /// and when it said so.
+    people: BTreeMap<String, (u64, Option<usize>)>,
     /// The largest frame everybody in the call takes, as Edge says it.
     most: Option<u64>,
     bps: Option<u64>,
@@ -172,8 +180,8 @@ impl VideoLimits {
         self.legs.remove(node);
     }
 
-    /// Who else is in the call now. A link alone says nothing: there is one to
-    /// every device of the room.
+    /// Who else is in the call now. Its links come and go at other moments than
+    /// the word of who is in it, so only those that are both count.
     pub(crate) fn others(&mut self, others: BTreeSet<String>) {
         self.others = others;
     }
@@ -183,6 +191,21 @@ impl VideoLimits {
         if self.shows.get(node).is_none_or(|(t, _)| *t < at_ms) {
             self.shows.insert(node.to_owned(), (at_ms, shows));
         }
+    }
+
+    /// With how many people the app of `node` does video; `None`: it has not
+    /// said it.
+    pub(crate) fn heard_people(&mut self, node: &str, at_ms: u64, people: Option<usize>) {
+        if self.people.get(node).is_none_or(|(t, _)| *t < at_ms) {
+            self.people.insert(node.to_owned(), (at_ms, people));
+        }
+    }
+
+    /// In a call of how many people all the others do video; `None`: one of
+    /// them has not said it. An older node says nothing, and neither does an app
+    /// from before 0.8.2.
+    pub(crate) fn video_people(&self) -> Option<usize> {
+        self.others.iter().try_fold(usize::MAX, |least, n| Some(least.min(self.people.get(n)?.1?)))
     }
 
     /// Every device in the call takes large frames.
@@ -339,6 +362,25 @@ mod tests {
         assert_eq!(l.now()["target_bps"], OLDER_BPS, "c is an older one");
         assert!(l.frame(8 << 20).is_none(), "c left");
         assert!(l.now()["target_bps"].is_null());
+    }
+
+    #[test]
+    fn an_app_says_with_how_many_people_it_does_video() {
+        let mut l = VideoLimits::default();
+        assert_eq!(l.video_people(), Some(usize::MAX), "nobody else is there");
+        l.others(set(&["a", "b"]));
+        l.heard_people("a", 5, Some(4));
+        assert_eq!(l.video_people(), None, "nothing came from b");
+        l.heard_people("b", 5, None);
+        assert_eq!(l.video_people(), None, "its node spoke, its app did not");
+        l.heard_people("b", 6, Some(3));
+        assert_eq!(l.video_people(), Some(3), "the least of them");
+        l.heard_people("b", 4, None);
+        assert_eq!(l.video_people(), Some(3), "an older word that came later");
+        l.others(set(&["a", "old"]));
+        assert_eq!(l.video_people(), None);
+        l.others(set(&["a"]));
+        assert_eq!(l.video_people(), Some(4), "it left");
     }
 
     fn set(n: &[&str]) -> BTreeSet<String> {

@@ -222,6 +222,9 @@ pub enum Wire {
         /// `None`: the app has not said it. Sent all the same: the word itself
         /// says that this node is no older one ([`crate::call_older`]).
         shows: Option<Vec<Show>>,
+        /// With how many people this device's app does video; `None`: it has
+        /// not said it.
+        people: Option<usize>,
     },
 }
 
@@ -327,7 +330,7 @@ impl Wire {
                     m.push(("live_call", Value::Bytes(l.to_vec())));
                 }
             }
-            Self::Shows { room, call_id, at_ms, shows } => {
+            Self::Shows { room, call_id, at_ms, shows, people } => {
                 let each = |s: &Show| crate::rooms::map(vec![("codec", t(s.codec)), ("max_height", Value::Uint(s.max_height.into()))]);
                 m.extend([
                     ("op", t("shows")),
@@ -335,6 +338,7 @@ impl Wire {
                     ("call_id", Value::Bytes(call_id.to_vec())),
                     ("at_ms", Value::Uint(*at_ms)),
                     ("shows", shows.as_ref().map_or(Value::Null, |s| Value::Array(s.iter().map(each).collect()))),
+                    ("video_people", people.and_then(|n| u64::try_from(n).ok()).map_or(Value::Null, Value::Uint)),
                 ]);
             }
         }
@@ -399,6 +403,10 @@ impl Wire {
                     call_id,
                     at_ms: v.get_text("at_ms").and_then(Value::as_u64)?,
                     shows,
+                    people: v
+                        .get_text("video_people")
+                        .and_then(Value::as_u64)
+                        .and_then(|n| usize::try_from(n).ok()),
                 }
             }
             _ => return None,
@@ -886,15 +894,18 @@ impl Calls {
         // Which of this person's devices this is.
         let my_key = ciris_verify_core::edition2::identity_ref(&my_kid);
         match msg {
-            Wire::Shows { room, call_id, at_ms, shows } => {
+            Wire::Shows { room, call_id, at_ms, shows, people } => {
                 // Only from a device the room's own rows name, about this call.
                 let (Some(j), Some(node)) = (self.current(&room).filter(|j| j.call_id() == call_id), node) else {
                     tracing::info!(room = %room, "call: a word on what a device can show, from none this one knows in its call");
                     return;
                 };
-                if let Some(shows) = shows {
-                    j.limits_changed(|l| l.heard(&node, at_ms, shows));
-                }
+                j.limits_changed(|l| {
+                    l.heard_people(&node, at_ms, people);
+                    if let Some(shows) = shows {
+                        l.heard(&node, at_ms, shows);
+                    }
+                });
                 self.look_for_older(&j, |o| o.spoke(&node));
                 // Whoever says it wants to know it too.
                 self.say_what_this_shows(&j);
@@ -1538,7 +1549,7 @@ impl Calls {
                 for d in me.ring_targets(&room, j.me(), true).await {
                     let Some(node) = book.node_of_key(&room, &d.voice, &d.key) else { continue };
                     let Some((at_ms, shows)) = j.shows_for(&node) else { continue };
-                    let word = Wire::Shows { room: room.clone(), call_id: j.call_id(), at_ms, shows };
+                    let word = Wire::Shows { room: room.clone(), call_id: j.call_id(), at_ms, shows, people: j.app_video_people() };
                     if let Err(e) = me.send_word(&d.key, &d.kem, word, j.me(), Duration::ZERO).await {
                         tracing::info!(room = %room, error = %e, "call: could not tell a device what this one can show");
                         j.shows_not_told(&node);
@@ -2038,13 +2049,13 @@ mod tests {
     fn what_a_device_can_show_is_a_word_of_its_own() {
         let from = From { voice: "v".into(), key: Some("k".into()), kem: vec![1, 2] };
         let shows = Some(vec![Show { codec: "h264", max_height: 2160 }, Show { codec: "av1", max_height: 720 }]);
-        let w = Wire::Shows { room: "r".into(), call_id: [7; 32], at_ms: 9, shows };
+        let w = Wire::Shows { room: "r".into(), call_id: [7; 32], at_ms: 9, shows, people: Some(4) };
         let (back, f) = Wire::decode(&w.encode(&from)).unwrap();
         assert_eq!((&back, f.address(), back.room()), (&w, "k", "r"));
         assert!(still_true(&w, Some("k"), Some(&[7; 32]), false));
         assert!(!still_true(&w, Some("k"), Some(&[8; 32]), false) && !still_true(&w, Some("k"), None, true), "said again in no other call");
         for said in [Some(vec![]), None] {
-            let w = Wire::Shows { room: "r".into(), call_id: [7; 32], at_ms: 9, shows: said };
+            let w = Wire::Shows { room: "r".into(), call_id: [7; 32], at_ms: 9, shows: said, people: None };
             assert_eq!(Wire::decode(&w.encode(&from)).unwrap().0, w, "that it can show nothing is not the same as saying nothing");
         }
         // From somebody else: more than one node would send, and what this one
@@ -2056,7 +2067,8 @@ mod tests {
             ("v", Value::Uint(1)), ("op", t("shows")), ("room", t("r")), ("call_id", Value::Bytes(vec![7; 32])), ("at_ms", Value::Uint(1)),
             ("from_voice", t("v")), ("from_kem", Value::Bytes(vec![1])), ("shows", shows),
         ]));
-        let Some((Wire::Shows { shows, .. }, _)) = Wire::decode(&m(Value::Array(many))) else { panic!("it is read") };
+        let Some((Wire::Shows { shows, people, .. }, _)) = Wire::decode(&m(Value::Array(many))) else { panic!("it is read") };
+        assert_eq!(people, None, "a word without the number");
         assert_eq!(shows, Some(vec![Show { codec: "h264", max_height: 114 }]), "only the first ones are read");
         assert!(Wire::decode(&m(t("h264"))).is_none(), "no list");
     }

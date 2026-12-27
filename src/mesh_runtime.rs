@@ -504,8 +504,10 @@ pub async fn republish_own_route_after_announce(node_key_id: &str) {
 const SERVER_CLASS: &str = crate::gone::persist::federation::types::device_class::SERVER;
 
 /// Whether the entry of an ANNOUNCED node, which anybody reads, says that it is a
-/// phone or a laptop. Asked of the Constitution on 2026-12-27; until it answers
-/// such an entry says `server`, as every node's did, and gives nothing away.
+/// phone or a laptop. The Constitution, 2026-12-27: not now. Nobody at `federation`
+/// needs it (CC 3.3.9), and what is published can't be taken back. Such an entry
+/// says `server`, as every node's did, until an edition says where else the
+/// owner's own nodes read it.
 const CLASS_AT_FEDERATION: bool = false;
 
 /// What kind of device the node's own `identity:occurrence` states, on a host of
