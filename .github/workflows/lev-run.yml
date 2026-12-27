@@ -1,0 +1,287 @@
+name: lev-run
+'on':
+  push:
+    branches:
+    - test/0710-lev
+permissions:
+  contents: read
+  packages: read
+env:
+  EDGE: 634470c8
+  PERSIST: v63.6.0
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+    - uses: actions/checkout@v4
+    - uses: ./.github/actions/harness-build-setup
+    - run: 'cargo update -p ciris-edge 2>&1 | tail -6
+
+        cargo build --profile harness --bin ciris-server --message-format short
+
+        target/harness/ciris-server --version
+
+        mkdir -p out && cp target/harness/ciris-server out/new && strip --strip-debug out/new
+
+        '
+    - uses: actions/upload-artifact@v4
+      with:
+        name: server-new
+        path: out/new
+        retention-days: 14
+  groups:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        tool:
+        - main
+        who:
+        - non
+        - onn
+    name: groups ${{ matrix.who }}
+    steps:
+    - uses: actions/checkout@v4
+    - uses: actions/setup-python@v5
+      with:
+        python-version: '3.12'
+    - uses: actions/download-artifact@v4
+      with:
+        name: server-new
+        path: bin
+    - env:
+        GH_TOKEN: ${{ github.token }}
+      run: 'sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg libtss2-dev > /dev/null
+
+        pip install -q "ciris-harness[gpa] @ git+https://github.com/CIRISAI/CIRISHarness@${{ matrix.tool || ''test/call-scale'' }}"
+
+        curl -fsSL --retry 8 --retry-all-errors -o vtest.avi https://raw.githubusercontent.com/opencv/opencv/4.x/samples/data/vtest.avi
+
+        gh release download v0.7.9 -R "$GITHUB_REPOSITORY" -p ''ciris-server-v0.7.9-x86_64-unknown-linux-gnu.tar.gz'' -O - | tar xzf - -C bin && mv bin/ciris-server bin/old
+
+        chmod +x bin/new bin/old; bin/old --version; bin/new --version
+
+        '
+    - env: {}
+      shell: bash
+      run: "W=\"${{ matrix.who }}\"; o=old; n=new; A=${W:0:1}; B=${W:1:1}; C=${W:2:1}\nprintf '#!/bin/bash\\nD=%s\\ncase \"$*\" in */alice/*|*/p00/*) exec $D/%s \"$@\";; */bob/*|*/p01/*) exec $D/%s \"$@\";; */canonical/*) exec $D/%s \"$@\";; *) exec $D/new \"$@\";; esac\\n' \"$PWD/bin\" \"${!A}\" \"${!B}\" \"${!C}\" > bin/mix; chmod +x bin/mix\nfor round in 1 2 3; do echo \"ALICE $A BOB $B CANONICAL $C ROUND $round\"\n  CIRIS_HARNESS_TIMES=6 ciris-harness server groups_in_a_row --binary bin/mix --scenarios .github/scen0710 --work \"$RUNNER_TEMP/w/$round\" --arrive-wait 150 > out.txt 2>&1 || true\n  L=$(grep -E '\"step\": \"groups:in_a_row\"' out.txt | cut -c1-600); [ -n \"$L\" ] && echo \"$L\" || { echo \"NOT FINISHED\"; tail -3 out.txt | cut -c1-400; }\ndone\n"
+    - if: always()
+      run: mkdir -p logs; for f in "$RUNNER_TEMP"/w/*/node.log "$RUNNER_TEMP"/w/*/*/node.log; do [ -f "$f" ] && cp "$f" "logs/$(basename "$(dirname "$(dirname "$f")")")-$(basename "$(dirname "$f")").log"; done; ls logs | wc -l
+    - uses: actions/upload-artifact@v4
+      if: always()
+      with:
+        name: logs-${{ github.job }}-${{ strategy.job-index }}
+        path: logs
+        retention-days: 14
+  rooms:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+        - tool: main
+          name: rooms of 0.7.9 and own second device
+    name: ${{ matrix.name }}
+    steps:
+    - uses: actions/checkout@v4
+    - uses: actions/setup-python@v5
+      with:
+        python-version: '3.12'
+    - uses: actions/download-artifact@v4
+      with:
+        name: server-new
+        path: bin
+    - env:
+        GH_TOKEN: ${{ github.token }}
+      run: 'sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg libtss2-dev > /dev/null
+
+        pip install -q "ciris-harness[gpa] @ git+https://github.com/CIRISAI/CIRISHarness@${{ matrix.tool || ''test/call-scale'' }}"
+
+        curl -fsSL --retry 8 --retry-all-errors -o vtest.avi https://raw.githubusercontent.com/opencv/opencv/4.x/samples/data/vtest.avi
+
+        gh release download v0.7.9 -R "$GITHUB_REPOSITORY" -p ''ciris-server-v0.7.9-x86_64-unknown-linux-gnu.tar.gz'' -O - | tar xzf - -C bin && mv bin/ciris-server bin/old
+
+        chmod +x bin/new bin/old; bin/old --version; bin/new --version
+
+        '
+    - env: {}
+      shell: bash
+      run: 'set +e
+
+        bad=0
+
+        CIRIS_HARNESS_NEWER_BIN=$PWD/bin/new ciris-harness server rooms_from_before --binary bin/old --scenarios .github/scen0710 --work "$RUNNER_TEMP/w/before" > out.txt 2>&1 || { echo "RED: rooms_from_before"; bad=1; }; grep -E ''"step": "rooms:|Error|_NOT'' out.txt | cut -c1-700
+
+        ciris-harness server own_device_presses --binary bin/new --scenarios .github/scen0710 --work "$RUNNER_TEMP/w/own" > out.txt 2>&1 || { echo "RED: own_device_presses"; bad=1; }; grep -E ''own_device_presses:.*(said|_NOT)|Error'' out.txt | cut -c1-300
+
+        for s in call_second_device call_own_second_device call_decline_one_device; do ciris-harness server $s --binary bin/new --work "$RUNNER_TEMP/w/$s" > out.txt 2>&1; e=$?; echo "SCENARIO $s: exit $e"; [ $e = 0 ] || bad=1; grep -E ''_NOT|Error'' out.txt | cut -c1-400; done
+
+        exit $bad
+
+        '
+    - if: always()
+      run: mkdir -p logs; for f in "$RUNNER_TEMP"/w/*/node.log "$RUNNER_TEMP"/w/*/*/node.log; do [ -f "$f" ] && cp "$f" "logs/$(basename "$(dirname "$(dirname "$f")")")-$(basename "$(dirname "$f")").log"; done; ls logs | wc -l
+    - uses: actions/upload-artifact@v4
+      if: always()
+      with:
+        name: logs-${{ github.job }}-${{ strategy.job-index }}
+        path: logs
+        retention-days: 14
+  chats:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        who:
+        - non
+        - onn
+        - noo
+    name: chat, alice bob canonical = ${{ matrix.who }}
+    steps:
+    - uses: actions/checkout@v4
+    - uses: actions/setup-python@v5
+      with:
+        python-version: '3.12'
+    - uses: actions/download-artifact@v4
+      with:
+        name: server-new
+        path: bin
+    - env:
+        GH_TOKEN: ${{ github.token }}
+      run: 'sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg libtss2-dev > /dev/null
+
+        pip install -q "ciris-harness[gpa] @ git+https://github.com/CIRISAI/CIRISHarness@${{ matrix.tool || ''test/call-scale'' }}"
+
+        curl -fsSL --retry 8 --retry-all-errors -o vtest.avi https://raw.githubusercontent.com/opencv/opencv/4.x/samples/data/vtest.avi
+
+        gh release download v0.7.9 -R "$GITHUB_REPOSITORY" -p ''ciris-server-v0.7.9-x86_64-unknown-linux-gnu.tar.gz'' -O - | tar xzf - -C bin && mv bin/ciris-server bin/old
+
+        chmod +x bin/new bin/old; bin/old --version; bin/new --version
+
+        '
+    - env: {}
+      shell: bash
+      run: "W=\"${{ matrix.who }}\"; o=old; n=new; A=${W:0:1}; B=${W:1:1}; C=${W:2:1}\nprintf '#!/bin/bash\\nD=%s\\ncase \"$*\" in */alice/*|*/p00/*) exec $D/%s \"$@\";; */bob/*|*/p01/*) exec $D/%s \"$@\";; */canonical/*) exec $D/%s \"$@\";; *) exec $D/new \"$@\";; esac\\n' \"$PWD/bin\" \"${!A}\" \"${!B}\" \"${!C}\" > bin/mix; chmod +x bin/mix\nbad=0\nfor s in first_after_restart messages_through_the_move; do echo \"ALICE $A BOB $B CANONICAL $C $s\"\n  CIRIS_HARNESS_TIMES=4 CIRIS_HARNESS_FIRST_S=30 ciris-harness server $s --binary bin/mix --scenarios .github/scen0710 --work \"$RUNNER_TEMP/w/$s\" > out.txt 2>&1 || bad=1\n  grep -E '\"step\": \"first:(table|slow)|\"step\": \"through|_NOT|Error' out.txt | cut -c1-700 || true; tail -2 out.txt | cut -c1-300\ndone\nexit $bad\n"
+    - if: always()
+      run: mkdir -p logs; for f in "$RUNNER_TEMP"/w/*/node.log "$RUNNER_TEMP"/w/*/*/node.log; do [ -f "$f" ] && cp "$f" "logs/$(basename "$(dirname "$(dirname "$f")")")-$(basename "$(dirname "$f")").log"; done; ls logs | wc -l
+    - uses: actions/upload-artifact@v4
+      if: always()
+      with:
+        name: logs-${{ github.job }}-${{ strategy.job-index }}
+        path: logs
+        retention-days: 14
+  calls:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+        - name: 25 Mbit, 1 percent lost, begins small, 1
+          cells: 2:key350000x85000
+          secs: 55
+          line: rate 25mbit delay 10ms loss 1% limit 250
+          obey: '2'
+        - name: 25 Mbit, 1 percent lost, begins small, 2
+          cells: 2:key350000x85000
+          secs: 55
+          line: rate 25mbit delay 10ms loss 1% limit 250
+          obey: '2'
+        - name: 25 Mbit, 1 percent lost, begins small, 3
+          cells: 2:key350000x85000
+          secs: 55
+          line: rate 25mbit delay 10ms loss 1% limit 250
+          obey: '2'
+      max-parallel: 14
+    name: ${{ matrix.name }}
+    steps:
+    - uses: actions/checkout@v4
+    - uses: actions/setup-python@v5
+      with:
+        python-version: '3.12'
+    - uses: actions/download-artifact@v4
+      with:
+        name: server-new
+        path: bin
+    - env:
+        GH_TOKEN: ${{ github.token }}
+      run: 'sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg libtss2-dev faketime > /dev/null
+
+        pip install -q "ciris-harness[gpa] @ git+https://github.com/CIRISAI/CIRISHarness@${{ matrix.tool || ''test/call-scale'' }}"
+
+        curl -fsSL --retry 8 --retry-all-errors -o vtest.avi https://raw.githubusercontent.com/opencv/opencv/4.x/samples/data/vtest.avi
+
+        gh release download v0.7.9 -R "$GITHUB_REPOSITORY" -p ''ciris-server-v0.7.9-x86_64-unknown-linux-gnu.tar.gz'' -O - | tar xzf - -C bin && mv bin/ciris-server bin/old
+
+        chmod +x bin/new bin/old; bin/old --version; bin/new --version
+
+
+        python .github/obey.py
+
+        '
+    - env: {}
+      shell: bash
+      run: 'export HARNESS_SCALE_RELAY="${{ matrix.relay || ''0'' }}"
+
+
+        export HARNESS_OBEY="${{ matrix.obey || ''0'' }}"
+
+
+        export HARNESS_SCALE_CELLS="${{ matrix.cells }}" HARNESS_SCALE_SECS="${{ matrix.secs || 30 }}" HARNESS_SCALE_WARM=5 HARNESS_SCALE_PACED=1 HARNESS_SCALE_SETTLE=120 HARNESS_SCALE_IDLE=4 HARNESS_SCALE_SOURCE=$PWD/vtest.avi
+
+        [ -n "${{ matrix.nodes }}" ] && export HARNESS_SCALE_NODES="${{ matrix.nodes }}"
+
+        [ -n "${{ matrix.once }}" ] && export HARNESS_SCALE_TOGETHER=1
+
+        W="${{ matrix.who || ''nnn'' }}"; o=old; n=new; A=${W:0:1}; B=${W:1:1}; C=${W:2:1}
+
+        printf ''#!/bin/bash\nD=%s\ncase "$*" in */alice/*|*/p00/*) exec $D/%s "$@";; */bob/*|*/p01/*) exec $D/%s "$@";; */canonical/*) exec $D/%s "$@";; *) exec $D/new "$@";; esac\n'' "$PWD/bin" "${!A}" "${!B}" "${!C}" > bin/mix; if [ -n "${{ matrix.uplink }}" ]; then cat > bin/mix <<EOF
+
+        #!/bin/bash
+
+        port=\$(grep -oE -- ''--listen [0-9.]+:[0-9]+'' <<<"\$*" | grep -oE ''[0-9]+\$'')
+
+        node=\$(grep -oE ''/(p[0-9]+|alice|bob|canonical)/'' <<<"\$*" | head -1 | tr -d /)
+
+        [ -n "\$port" ] && [ -n "\$node" ] && [ "\$node" != canonical ] && { "$PWD/.github/uplink.sh" "\$node" "${{ matrix.uplink }}" "\$port" \$\$ 2>> /tmp/uplink.log || echo "no line for \$node" >> /tmp/uplink.log; }
+
+        [ "\$node" = "${{ matrix.ahead }}" ] && export LD_PRELOAD=\$(ls /usr/lib/x86_64-linux-gnu/faketime/libfaketime.so.1) FAKETIME=+2s FAKETIME_DONT_FAKE_MONOTONIC=1 && echo "\$node: its clock is 2 s ahead" >> /tmp/uplink.log
+
+        exec "$PWD/bin/${{ matrix.bin || ''new'' }}" "\$@"
+
+        EOF
+
+        fi
+
+
+        chmod +x bin/mix
+
+        if [ -n "${{ matrix.line }}" ]; then .github/lossy.sh "${{ matrix.line }}" "${{ matrix.then }}" "${{ matrix.after }}" > lossy.log 2>&1 & fi
+
+        ( while sleep 1; do echo "$(date +%s.%N) $(sudo tc -s qdisc show dev lo | awk ''/netem/{h=$3} /Sent/&&h{print h $2 "/" $7; h=""}'' | tr -d , | tr ''\n'' '' '')"; done > bytes.txt ) &
+
+
+        echo "VERSION ${{ matrix.bin || ''new'' }}"; ciris-harness server call_scale --binary bin/mix --work "$RUNNER_TEMP/w" --rust-log info || echo "RUN FAILED"
+
+        if [ -n "${{ matrix.line }}" ]; then cat lossy.log; sudo tc -s qdisc show dev lo; fi
+
+
+        if [ -n "${{ matrix.uplink }}" ]; then cat /tmp/uplink.log; sudo iptables -t mangle -L OUTPUT -v -n; sudo tc -s qdisc show dev lo; fi
+
+        '
+    - if: always()
+      run: mkdir -p logs; for f in "$RUNNER_TEMP"/w/*/node.log "$RUNNER_TEMP"/w/*/*/node.log; do [ -f "$f" ] && cp "$f" "logs/$(basename "$(dirname "$(dirname "$f")")")-$(basename "$(dirname "$f")").log"; done; cp bytes.txt logs/ 2>/dev/null || true; ls logs | wc -l
+    - uses: actions/upload-artifact@v4
+      if: always()
+      with:
+        name: logs-${{ github.job }}-${{ strategy.job-index }}
+        path: logs
+        retention-days: 14
+    needs: build
