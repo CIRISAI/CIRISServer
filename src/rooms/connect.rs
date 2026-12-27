@@ -21,6 +21,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Result};
+use ciris_edge::mesh::frame::Status;
 use ciris_edge::mesh::person_rows::{PersonFetch, PERSON_ROWS_REASK_MS};
 use ciris_persist::federation::edition2::verdict::{row_state, RowState};
 use ciris_verify_core::namespace_match::family_id;
@@ -394,6 +395,72 @@ impl RoomsHost {
             Ok(ciris_persist::Silence::Free) => None,
             Ok(_) => Some("a request to remove this device is open".to_owned()),
             Err(e) => Some(format!("may_sign_by_itself: {e}")),
+        }
+    }
+
+    // ─── Whose this node is, said to a contact's node ───────────────────────
+
+    /// Tell a contact's node, which their code named, that this node is its
+    /// owner's: this node's owner binding addressed to that contact, both voices.
+    ///
+    /// Two people who are not announced need it. Each one's keys are given only
+    /// to a node that is known to be a contact's, and what says so is a row
+    /// addressed to that contact, sealed to a key of theirs: each waited for the
+    /// other's, and nobody who had chosen "only people I add" could be added for
+    /// certain (2026-12-27: 2 of 12 on 0.7.9). The row is for this contact alone,
+    /// and goes to nobody but the node their own code names.
+    pub(super) async fn say_whose_node_this_is(&self, mesh: &crate::mesh_runtime::MeshRuntime, contact: &str, node: &str) -> Result<bool, FetchFailed> {
+        let rows = self.binding_addressed_to(mesh.key_id(), contact).await;
+        for st in &rows {
+            if let Status::Refused(why) = mesh.request_of_node(node, CONTACT_NODE_KIND, st.clone(), CONTACT_NODE_WAIT).await? {
+                // From before 0.7.10: it knows no such request.
+                tracing::debug!(node = %node, why = %why, "contacts: the contact's node takes no word on whose node this is");
+                return Ok(false);
+            }
+        }
+        Ok(!rows.is_empty())
+    }
+
+    /// The statements of `node`'s owner binding that are addressed to `contact`.
+    async fn binding_addressed_to(&self, node: &str, contact: &str) -> Vec<Vec<u8>> {
+        let dir = self.engine.federation_directory();
+        let own = family_id(crate::auth::ownership::OWNERSHIP_FAMILY);
+        let mut out = Vec::new();
+        for id in rows::rows_about_in_family(dir.as_ref(), &own, node).await.unwrap_or_default() {
+            let held = dir.edition2_voices(&id).await.unwrap_or_default();
+            out.extend(held.into_iter().filter(|st| addressed_binding_of(st).is_some_and(|b| b.contact == contact)));
+        }
+        out
+    }
+
+    /// A node says whose it is ([`Self::say_whose_node_this_is`]). Taken only
+    /// about the sending node itself, addressed to this node's owner, and from a
+    /// person the owner has added by a code that names that very node. The answer
+    /// is the same whatever became of it, so that nobody learns from it whether
+    /// they were added.
+    async fn on_contact_node(&self, me: &str, sender: &str, st: &[u8]) {
+        let Some(b) = addressed_binding_of(st) else { return };
+        if b.node != sender {
+            return;
+        }
+        let Ok(Some(owner)) = crate::auth::ownership::node_owner(&self.engine, me).await else { return };
+        if b.contact != owner || b.person == owner {
+            return;
+        }
+        let dir = self.engine.federation_directory();
+        let hints = ciris_persist::federation::edition2::contact::list_dial_hints(dir.as_ref()).await.unwrap_or_default();
+        let added = hints.iter().any(|h| h.identity.as_deref() == Some(b.person.as_str()) && h.node == sender);
+        let removed = match self.voices().await {
+            Ok(v) => v.contact_removed(&owner, &b.person).await.unwrap_or(true),
+            Err(_) => true,
+        };
+        if !added || removed {
+            tracing::debug!(node = %sender, "contacts: a node said whose it is, and its owner is nobody this node's owner has added by it");
+            return;
+        }
+        match self.take_node_row(st).await {
+            Ok(()) => tracing::info!(target: requests::LOG_TARGET, "contacts: the node {} says it is the contact's, as their code did", ten_of(sender)),
+            Err(r) => tracing::info!(target: requests::LOG_TARGET, "contacts: what the node {} said of its owner was not kept: {r}", ten_of(sender)),
         }
     }
 
@@ -1288,6 +1355,47 @@ async fn a_row_or(arriving: &mut Option<tokio::sync::watch::Receiver<u64>>, paus
     };
     if gone {
         *arriving = None;
+    }
+}
+
+/// The request by which a node tells a contact's node whose it is.
+pub(crate) const CONTACT_NODE_KIND: u32 = 0x0000_0A03;
+/// How long one waits for its answer.
+const CONTACT_NODE_WAIT: Duration = Duration::from_secs(10);
+
+/// An owner binding that is addressed to one contact.
+struct AddressedBinding {
+    node: String,
+    person: String,
+    contact: String,
+}
+
+/// `st` as such a binding, in the person's voice or the node's.
+fn addressed_binding_of(st: &[u8]) -> Option<AddressedBinding> {
+    let r = rows::decode_statement(st).ok()?;
+    if r.row_type != "delegates_to" || r.family != family_id(crate::auth::ownership::OWNERSHIP_FAMILY) || crate::room_binding::in_room_binding_of(st).is_some() {
+        return None;
+    }
+    let contact = super::text_of(&r.payload, "for_key_id")?;
+    let person = r.author.clone().unwrap_or_else(|| r.iss.clone());
+    (r.iss == person || r.iss == r.sub).then_some(AddressedBinding { node: r.sub, person, contact })
+}
+
+fn ten_of(node: &str) -> &str {
+    node.rsplit(':').next().and_then(|k| k.get(..6)).unwrap_or(node)
+}
+
+/// Edge's handler of [`CONTACT_NODE_KIND`].
+pub(crate) struct ContactNodeHandler {
+    pub(crate) rooms: RoomsHost,
+    pub(crate) me: String,
+}
+
+#[async_trait::async_trait]
+impl ciris_edge::mesh::node::RequestHandler for ContactNodeHandler {
+    async fn handle(&self, req: ciris_edge::mesh::node::IncomingRequest) -> (Status, Vec<u8>) {
+        self.rooms.on_contact_node(&self.me, &req.sender_key_id, &req.payload).await;
+        (Status::Ok, Vec::new())
     }
 }
 

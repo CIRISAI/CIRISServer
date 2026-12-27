@@ -997,16 +997,6 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
             None
         });
         let owned = owner.is_some();
-        // A node that was added to its owner and that they have not announced:
-        // it introduces itself to nobody, whatever the preset says.
-        let private = match &owner {
-            Some(owner) => {
-                let rooms = crate::rooms::RoomsHost::new(Arc::clone(&mesh_engine), cfg.data_dir.clone(), None, Arc::clone(&rooms_inbox));
-                matches!(rooms.kept_announcement(&mesh_key).await, Ok(Some(st)) if crate::auth::ownership::binding_is_by(&st, owner))
-                    && !matches!(crate::auth::ownership::owner_binding_is_announced(&engine, &mesh_key, owner).await, Ok(true))
-            }
-            None => false,
-        };
         // Whoever installs a server reads once per start that it asks for a
         // port, and how to say no: nobody was asked (0.7.7).
         if initial_config.port_mapping.is_none() && crate::host_kind::is_server_install() && !bootstrap_is_overridden() {
@@ -1047,9 +1037,11 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
                 bootstrap: crate::config::parse_bootstrap_ws(initial_config.bootstrap_ws.iter().cloned()),
             },
             serve_nodes: serve_nodes.clone(),
-            // The headless server serves its route to any dialler, unless
-            // its owner chose an unannounced node at first run.
-            announced: setup_choices.map_or(true, |c| c.announce) && !private,
+            // Every node takes a dial by its code. A private one is not listed
+            // and tells nobody whose it is; its owner's code is the one way to it
+            // (CC 5.4.6). Until 0.7.10 it answered no dial, and the code led
+            // nowhere. An anonymous one answers none.
+            announced: setup_choices.map_or(true, |c| !c.anonymous),
             owned,
             mail_host: Some(Arc::clone(&rooms_inbox) as Arc<dyn ciris_edge::mesh::wire::mailbox::MailHost>),
             call_ports: None,

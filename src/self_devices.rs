@@ -1246,17 +1246,19 @@ struct ContactCodeQuery {
 /// some of their announced nodes, each with its full Reticulum transport
 /// identity and its dial hints. This is the code `POST /v1/contacts` takes.
 ///
-/// **Only ANNOUNCED nodes may be named** (the maintainer's rulings on #655 /
-/// #673): on 0.6 a node is announced by its first-run choice (`announce`,
-/// default yes), which `POST /v1/federation/announce` also keeps, so the
-/// node is offered here from its mesh's next start (CIRISServer#1059; an
-/// unannounced mesh keys only a dialler that holds its route, so it cannot
-/// be reached through a code before then). `available_nodes` lists what the person may include,
-/// `included_nodes` what this code carries; naming any other node refuses
-/// `self.node_not_announced`. On 0.6 a node can embed only ITSELF: another of
-/// the person's nodes' 64-byte transport identities are not held here (the
-/// route row carries only the Ed25519 half), so a code made here names this
-/// node, and a code naming the person's other devices is made on each.
+/// **Which nodes a code names is the person's choice, a private one among them**
+/// (owner, 2026-12-27: "Which devices get added to the code is selected in the
+/// UI"). A person with no announced node is reached by their code and in no other
+/// way: "The code names the unannounced node and its route" (CC 5.4.6). Until
+/// 0.7.10 only announced nodes were offered (#655 / #673), so whoever had chosen
+/// "only people I add" had a code that led nowhere, from the next start on.
+/// `available_nodes` lists what the person may include, each with whether it is
+/// `announced` (listed for everybody); `included_nodes` what this code carries;
+/// naming any other node refuses `self.node_not_announced`. On 0.6 a node can
+/// embed only ITSELF: another of the person's nodes' 64-byte transport identities
+/// are not held here (the route row carries only the Ed25519 half), so a code made
+/// here names this node, and a code naming the person's other devices is made on
+/// each.
 ///
 /// 0.6 (#920): the 0.5 v3 code was built from the owner's key record read
 /// through the legacy directory, which a 0.6 claim never writes (the claim
@@ -1283,14 +1285,13 @@ async fn contact_code(
             format!("the owner {owner} is not an edition-2 identity ref"),
         );
     };
-    // The announced nodes this node can embed: itself, when its mesh runs and
-    // it started announced.
+    // The nodes this node can embed: itself, when its mesh runs and takes a
+    // dial by code.
     let mesh = crate::mesh_runtime::current();
-    let announced: Vec<std::sync::Arc<crate::mesh_runtime::MeshRuntime>> =
-        mesh.into_iter().filter(|m| m.announced()).collect();
-    let announced_ids: Vec<String> = announced.iter().map(|m| m.key_id().to_owned()).collect();
+    let offered: Vec<std::sync::Arc<crate::mesh_runtime::MeshRuntime>> = mesh.into_iter().filter(|m| m.takes_a_code()).collect();
+    let offered_ids: Vec<String> = offered.iter().map(|m| m.key_id().to_owned()).collect();
     let selected: Vec<String> = match q.nodes.as_deref().map(str::trim) {
-        None => announced_ids.clone(),
+        None => offered_ids.clone(),
         Some(none) if none.eq_ignore_ascii_case("none") => Vec::new(),
         Some(list) => {
             let mut chosen: Vec<String> = list
@@ -1303,11 +1304,11 @@ async fn contact_code(
             chosen.dedup();
             if chosen.is_empty() {
                 return bad_request(
-                    "nodes must be `none` or a comma-separated list of announced node key ids"
+                    "nodes must be `none` or a comma-separated list of the node key ids in available_nodes"
                         .to_owned(),
                 );
             }
-            let refused: Vec<&String> = chosen.iter().filter(|k| !announced_ids.contains(k)).collect();
+            let refused: Vec<&String> = chosen.iter().filter(|k| !offered_ids.contains(k)).collect();
             if !refused.is_empty() {
                 return refuse_with(
                     StatusCode::BAD_REQUEST,
@@ -1324,14 +1325,16 @@ async fn contact_code(
         }
     };
     let labels = labels_for(&st.engine, &owner).await;
-    let mut available: Vec<serde_json::Value> = Vec::with_capacity(announced.len());
+    let mut available: Vec<serde_json::Value> = Vec::with_capacity(offered.len());
     let mut embedded: Vec<EmbeddedNode> = Vec::new();
     let mut named: Vec<CodeNode> = Vec::new();
-    for m in &announced {
+    for m in &offered {
         let node = m.key_id();
+        let listed = matches!(crate::auth::ownership::owner_binding_is_announced(&st.engine, node, &owner).await, Ok(true));
         let mut entry = serde_json::json!({
             "node_key_id": node,
-            "announced": true,
+            // Listed for everybody, or reached by those only who hold a code.
+            "announced": listed,
             "has_transport": true,
             "this_node": true,
         });
@@ -1373,7 +1376,7 @@ async fn contact_code(
         // either. Render this into the QR symbol; show `code` as text.
         "qr_payload": qr_payload,
         "format": "fedcode-e2",
-        // What the person may choose from: their ANNOUNCED nodes held here.
+        // What the person may choose from: their nodes held here.
         "available_nodes": available,
         // What THIS code carries (each with the transport identity it embeds).
         "included_nodes": named,

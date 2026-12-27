@@ -118,7 +118,8 @@ pub struct MeshStart {
     /// The addresses of the trust root's serve nodes, this node's own left out:
     /// who may be asked to help with a direct link ([`direct_settings`]).
     pub serve_nodes: Vec<SocketAddr>,
-    /// An announced node hands its hello set to any dialler.
+    /// The node hands its hello set (its own key record and its route, never
+    /// whose it is) to any dialler. Without it a dial by its code cannot begin.
     pub announced: bool,
     /// The host holds an owner binding for this node.
     pub owned: bool,
@@ -174,8 +175,7 @@ pub struct MeshRuntime {
     >,
     /// 0.6 rev 19: the TCP listen address (a contact code's dial hint).
     listen: Option<SocketAddr>,
-    /// Whether this node started announced (its first-run choice; default
-    /// yes). Only an announced node rides a contact code (#655 / #673).
+    /// Whether it hands its hello set to any dialler ([`Self::takes_a_code`]).
     announced: bool,
 }
 
@@ -1452,9 +1452,11 @@ impl MeshRuntime {
         self.listen
     }
 
-    /// Whether this node started announced (CIRISServer#920).
+    /// Whether whoever holds this node's code reaches it: it hands its own key
+    /// record and route to whoever opens a link to it. Not whether it is listed
+    /// as its owner's, which the owner binding says.
     #[must_use]
-    pub fn announced(&self) -> bool {
+    pub fn takes_a_code(&self) -> bool {
         self.announced
     }
 
@@ -1733,6 +1735,26 @@ impl MeshRuntime {
         h.fetch_person(destination, &kid, person)
             .await
             .map_err(|e| FetchFailed::NoAnswer(format!("fetch_person: {e}")))
+    }
+
+    /// One request of `kind` to `node`, on the route in force.
+    ///
+    /// # Errors
+    /// [`FetchFailed`]: no way to the node is known, or it did not answer.
+    pub async fn request_of_node(&self, node: &str, kind: u32, body: Vec<u8>, wait: Duration) -> std::result::Result<ciris_edge::mesh::frame::Status, FetchFailed> {
+        let kid = ciris_verify_core::edition2::identity_ref_thumbprint(node)
+            .ok_or_else(|| FetchFailed::NoRoute(format!("{node} is not an identity reference")))?;
+        let destination = match self.route_of(node).await {
+            Ok(RouteAnswer::Usable { route, .. }) => route.destination_hash,
+            Ok(other) => return Err(FetchFailed::NoRoute(format!("no route in force to {node}: {other:?}"))),
+            Err(e) => return Err(FetchFailed::NoRoute(format!("{e:#}"))),
+        };
+        let g = self.handle().await;
+        let h = g.as_ref().ok_or_else(|| FetchFailed::NoAnswer("the mesh is stopped".to_owned()))?;
+        h.request(destination, &kid, kind, body, wait)
+            .await
+            .map(|(status, _)| status)
+            .map_err(|e| FetchFailed::NoAnswer(format!("request {kind:#x}: {e}")))
     }
 
     /// **Dial a contact code** (edge `MeshHandle::dial_contact_code`): open a

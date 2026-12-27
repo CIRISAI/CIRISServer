@@ -1918,12 +1918,9 @@ async fn announce_self_handler(State(st): State<ClaimRemoteState>, headers: Head
         );
     }
 
-    // (2b) The mesh reads whether it is announced from the first-run choices
-    // when it starts, and the contact code offers this node only once its
-    // mesh started announced (CIRISServer#1059): keep the choice, so the
-    // next start is announced.
+    // (2b) The first-run choice says so from now on, too (CIRISServer#1059).
     let kept = crate::setup_options::keep_announce();
-    let mesh_announced_now = crate::mesh_runtime::current().is_some_and(|m| m.announced());
+    let mesh_announced_now = crate::mesh_runtime::current().is_some_and(|m| m.takes_a_code());
     let next_start_announced = matches!(
         kept,
         crate::setup_options::AnnounceKept::Kept | crate::setup_options::AnnounceKept::Already
@@ -1985,9 +1982,8 @@ async fn announce_self_handler(State(st): State<ClaimRemoteState>, headers: Head
             "promoted_owner_binding_attestation_id": promoted.attestation_id,
             "announce_ownership": true,
             "announce_takes_effect": "next_boot",
-            // CIRISServer#1059: whether the running mesh is announced (a
-            // contact code offers this node only then), and whether the next
-            // start is, as the kept first-run choice now says.
+            // CIRISServer#1059: whether the running mesh takes a dial by this
+            // node's code, and whether the kept first-run choice says announced.
             "mesh_announced": mesh_announced_now,
             "next_start_announced": next_start_announced,
             "announce_choice_kept": matches!(kept, crate::setup_options::AnnounceKept::Kept),

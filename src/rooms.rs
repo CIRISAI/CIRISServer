@@ -300,6 +300,7 @@ mod leave;
 pub use leave::{LeftRoom, Leaving};
 // 0.7.7: what a connect request does in the rooms (`crate::connect_requests`).
 mod connect;
+pub(crate) use connect::{ContactNodeHandler, CONTACT_NODE_KIND};
 pub mod one_chat;
 mod pair;
 pub(crate) use pair::{Pair, Standing};
@@ -6653,7 +6654,14 @@ impl RoomsHost {
                 let dialled = self.dial_contact(&node, std::time::Duration::from_secs(20)).await;
                 let until = std::time::Instant::now() + std::time::Duration::from_secs(if dialled.is_some() { 15 } else { 0 });
                 let mut offer = connect::Offer::Nothing;
+                let mut told = false;
                 let line = loop {
+                    // First, or a person who is not announced is not given: it
+                    // must know that this node is a contact's. A node that can't
+                    // be reached yet is told with the next look.
+                    if is_theirs && !told {
+                        told = self.say_whose_node_this_is(mesh, person, &node).await.is_ok();
+                    }
                     match mesh.fetch_person_answer(&node, person).await {
                         Ok(a) => {
                             self.note_node_answer(person, &node, is_theirs, Ok(&a));
@@ -8237,7 +8245,7 @@ impl RoomsHost {
                 carried.push(p);
             }
             carried.push(acceptance.clone());
-            carried.push(wst);
+            carried.push(wst.clone());
             let others: Vec<String> = room.roster.iter().filter(|k| **k != w.iss() && **k != joiner).cloned().collect();
             self.carry_to(&room.group, &others, &carried).await;
             // And the joiner: the key records of the seated members other
@@ -8250,6 +8258,11 @@ impl RoomsHost {
                     records.extend(held);
                 }
             }
+            // And the row that seats it, last, for it rests on those. It came
+            // to the joiner only by the exchange with a member's node, and on a
+            // link that kept failing between two networks that took two minutes
+            // (2026-12-27): the joiner had said yes and could not call.
+            records.push(wst);
             self.carry_to(&room.group, std::slice::from_ref(&joiner), &records).await;
         }
         self.note(format!(
