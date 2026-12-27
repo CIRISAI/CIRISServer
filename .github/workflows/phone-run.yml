@@ -19,70 +19,70 @@ jobs:
       max-parallel: 8
       matrix:
         include:
-        - name: 0.7.9, two people, 0.6 Mbit
-          cells: 2:key2500x250f15,2:key16000x3000f15,2:key16000x3000f15,2:key16000x3000f15
+        - name: 0.7.9, 0.6 Mbit, 30 and 200 kbit
+          cells: 2:key2500x250f15,2:key8000x1450f15,2:key8000x1450f15,2:key8000x1450f15
           secs: 80
           uplink: rate 600kbit delay 30ms limit 40
           obey: '0'
           nodes: '2'
           relay: '0'
           bin: old
-        - name: 0.7.9, two people, 1 Mbit
-          cells: 2:key2500x250f15,2:key16000x3000f15,2:key16000x3000f15,2:key16000x3000f15
+        - name: 0.7.9, 0.6 Mbit, 300 and 400 kbit
+          cells: 2:key12000x2170f15,2:key12000x2170f15,2:key16000x3000f15,2:key16000x3000f15
           secs: 80
-          uplink: rate 1mbit delay 20ms limit 60
+          uplink: rate 600kbit delay 30ms limit 40
           obey: '0'
           nodes: '2'
           relay: '0'
           bin: old
-        - name: 0.7.9, two people, 2 Mbit
-          cells: 2:key2500x250f15,2:key16000x3000f15,2:key16000x3000f15,2:key16000x3000f15
-          secs: 80
-          uplink: rate 2mbit delay 15ms limit 80
-          obey: '0'
-          nodes: '2'
-          relay: '0'
-          bin: old
-        - name: 0.7.9, two people, 4G, 1 % lost
-          cells: 2:key2500x250f15,2:key16000x3000f15,2:key16000x3000f15,2:key16000x3000f15
-          secs: 80
-          uplink: rate 8mbit delay 35ms 10ms loss 1% limit 200
-          obey: '0'
-          nodes: '2'
-          relay: '0'
-          bin: old
-        - name: 0.7.10, two people, 0.6 Mbit
-          cells: 2:key2500x250f15,2:key16000x3000f15,2:key16000x3000f15,2:key16000x3000f15
+        - name: 0.7.10, 0.6 Mbit, 200 to 400 kbit
+          cells: 2:key8000x1450f15,2:key12000x2170f15,2:key16000x3000f15,2:key16000x3000f15
           secs: 80
           uplink: rate 600kbit delay 30ms limit 40
           obey: '0'
           nodes: '2'
           relay: '0'
           bin: new
-        - name: 0.7.10, two people, 1 Mbit
-          cells: 2:key2500x250f15,2:key16000x3000f15,2:key16000x3000f15,2:key16000x3000f15
+        - name: 0.7.9, 1 Mbit, 30 and 200 kbit
+          cells: 2:key2500x250f15,2:key8000x1450f15,2:key8000x1450f15,2:key8000x1450f15
+          secs: 80
+          uplink: rate 1mbit delay 20ms limit 60
+          obey: '0'
+          nodes: '2'
+          relay: '0'
+          bin: old
+        - name: 0.7.9, 1 Mbit, 300 and 400 kbit
+          cells: 2:key12000x2170f15,2:key12000x2170f15,2:key16000x3000f15,2:key16000x3000f15
+          secs: 80
+          uplink: rate 1mbit delay 20ms limit 60
+          obey: '0'
+          nodes: '2'
+          relay: '0'
+          bin: old
+        - name: 0.7.10, 1 Mbit, 200 to 400 kbit
+          cells: 2:key8000x1450f15,2:key12000x2170f15,2:key16000x3000f15,2:key16000x3000f15
           secs: 80
           uplink: rate 1mbit delay 20ms limit 60
           obey: '0'
           nodes: '2'
           relay: '0'
           bin: new
-        - name: 0.7.10, two people, 2 Mbit
-          cells: 2:key2500x250f15,2:key16000x3000f15,2:key16000x3000f15,2:key16000x3000f15
+        - name: 0.7.9, 2 Mbit, 400 kbit
+          cells: 2:key16000x3000f15,2:key16000x3000f15,2:key16000x3000f15
           secs: 80
           uplink: rate 2mbit delay 15ms limit 80
           obey: '0'
           nodes: '2'
           relay: '0'
-          bin: new
-        - name: 0.7.10, two people, 4G, 1 % lost
-          cells: 2:key2500x250f15,2:key16000x3000f15,2:key16000x3000f15,2:key16000x3000f15
+          bin: old
+        - name: 0.7.9, mobile, 8 Mbit, 1 % lost, 400 kbit
+          cells: 2:key16000x3000f15,2:key16000x3000f15,2:key16000x3000f15
           secs: 80
           uplink: rate 8mbit delay 35ms 10ms loss 1% limit 200
           obey: '0'
           nodes: '2'
           relay: '0'
-          bin: new
+          bin: old
     name: ${{ matrix.name }}
     steps:
     - uses: actions/checkout@v4
