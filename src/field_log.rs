@@ -249,8 +249,7 @@ impl CallLog {
                 let due = match self.bitrate_logged {
                     None => true,
                     Some((last, at)) => {
-                        let moved = last.abs_diff(*bps) * 5 >= last.max(1);
-                        moved || at.elapsed() >= WINDOW
+                        moved_a_fifth(last, *bps) || at.elapsed() >= WINDOW
                     }
                 };
                 if due {
@@ -394,9 +393,26 @@ pub fn client_facts(room: &str, f: &ClientFacts) {
     );
 }
 
+/// Whether a bitrate moved by a fifth or more, `u64::MAX` (no limit) included.
+fn moved_a_fifth(last: u64, now: u64) -> bool {
+    last.abs_diff(now) >= last.div_ceil(5).max(1)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// "No limit" is `u64::MAX`: the call's reader once died of it here, in a
+    /// build that checks for overflow.
+    #[test]
+    fn no_limit_is_a_number_too() {
+        assert!(moved_a_fifth(u64::MAX, 130_000));
+        assert!(moved_a_fifth(130_000, u64::MAX));
+        assert!(!moved_a_fifth(u64::MAX, u64::MAX));
+        assert!(moved_a_fifth(100, 80));
+        assert!(!moved_a_fifth(100, 81));
+        assert!(moved_a_fifth(0, 1));
+    }
 
     #[test]
     fn a_short_thumbprint_is_the_tail() {

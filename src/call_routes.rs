@@ -1934,7 +1934,12 @@ impl Calls {
                 };
                 let Some(ev) = ev else { break };
                 let Some(c) = weak.upgrade() else { break };
-                c.on_wire_event(&wire, ev).await;
+                // This reader is the only one, for this call and every later
+                // one: an event that panics is lost, the ones after it are not.
+                let one = std::panic::AssertUnwindSafe(c.on_wire_event(&wire, ev));
+                if futures_util::FutureExt::catch_unwind(one).await.is_err() {
+                    tracing::error!("call: reading an event of the call panicked; going on with the next");
+                }
             }
             if let Some(c) = weak.upgrade() {
                 c.pump.store(false, Ordering::Release);
