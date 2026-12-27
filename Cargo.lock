@@ -492,7 +492,7 @@ dependencies = [
  "bitflags 2.13.1",
  "cexpr",
  "clang-sys",
- "itertools 0.10.5",
+ "itertools 0.12.1",
  "log",
  "prettyplease",
  "proc-macro2",
@@ -945,8 +945,8 @@ dependencies = [
 
 [[package]]
 name = "ciris-edge"
-version = "47.9.1"
-source = "git+https://github.com/CIRISAI/CIRISEdge?tag=v47.9.1#c8cd858dabf15434842ae2fa8856aaad424dcad7"
+version = "47.10.0"
+source = "git+https://github.com/CIRISAI/CIRISEdge?tag=v47.10.0#b80a3d7ad891fe3d9a19d34b244aebaab2dc4acc"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -1025,8 +1025,8 @@ dependencies = [
 
 [[package]]
 name = "ciris-persist"
-version = "63.6.1"
-source = "git+https://github.com/CIRISAI/CIRISPersist?tag=v63.6.1#55c38ca2a6d5df199414af06cd9d0120a0ce64e4"
+version = "63.6.2"
+source = "git+https://github.com/CIRISAI/CIRISPersist?tag=v63.6.2#ff89e5313cf8b53ee596c84814454e47bf5c9756"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1494,12 +1494,6 @@ dependencies = [
  "cast",
  "itertools 0.10.5",
 ]
-
-[[package]]
-name = "critical-section"
-version = "1.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "790eea4361631c5e7d22598ecd5723ff611904e3344ce8720784c93e3d83d40b"
 
 [[package]]
 name = "crossbeam-channel"
@@ -2112,35 +2106,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e079f19b08ca6239f47f8ba8509c11cf3ea30095831f7fed61441475edd8c449"
 dependencies = [
  "serde",
-]
-
-[[package]]
-name = "embassy-sync"
-version = "0.7.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "73974a3edbd0bd286759b3d483540f0ebef705919a5f56f4fc7709066f71689b"
-dependencies = [
- "cfg-if",
- "critical-section",
- "embedded-io-async",
- "futures-core",
- "futures-sink",
- "heapless",
-]
-
-[[package]]
-name = "embedded-io"
-version = "0.6.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "edd0f118536f44f5ccd48bcb8b111bdc3de888b58c74639dfb034a357d0f206d"
-
-[[package]]
-name = "embedded-io-async"
-version = "0.6.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3ff09972d4073aa8c299395be75161d582e7629cd663171d62af73c8d50dba3f"
-dependencies = [
- "embedded-io",
 ]
 
 [[package]]
@@ -2994,9 +2959,9 @@ dependencies = [
 
 [[package]]
 name = "heapless"
-version = "0.8.0"
+version = "0.9.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0bfb9eb618601c89945a70e254898da93b13be0388091d42117462b265bb3fad"
+checksum = "411fdef4df93751117bd9ef8caa0e7f99c65dafec5bd84313eb8e2fdd75e32f2"
 dependencies = [
  "hash32",
  "stable_deref_trait",
@@ -3794,7 +3759,7 @@ checksum = "bbd2bcb4c963f2ddae06a2efc7e9f3591312473c50c6685e1f298068316e66fe"
 [[package]]
 name = "leviculum-announce-policy"
 version = "0.1.0"
-source = "git+https://github.com/CIRISAI/leviculum?tag=v0.35.0%2Bciris.7#efb18ddd660a19cc55a21b0e7f21b27ec130726c"
+source = "git+https://github.com/CIRISAI/leviculum?tag=v0.35.0%2Bciris.8#8f0d31fedc5663e50291dbb1c4ee34f02be44c44"
 dependencies = [
  "leviculum-telemetry-policy",
 ]
@@ -3802,32 +3767,33 @@ dependencies = [
 [[package]]
 name = "leviculum-ble-tx"
 version = "0.1.0"
-source = "git+https://github.com/CIRISAI/leviculum?tag=v0.35.0%2Bciris.7#efb18ddd660a19cc55a21b0e7f21b27ec130726c"
+source = "git+https://github.com/CIRISAI/leviculum?tag=v0.35.0%2Bciris.8#8f0d31fedc5663e50291dbb1c4ee34f02be44c44"
 dependencies = [
- "embassy-sync",
  "leviculum-core",
 ]
 
 [[package]]
 name = "leviculum-channel-access"
 version = "0.1.0"
-source = "git+https://github.com/CIRISAI/leviculum?tag=v0.35.0%2Bciris.7#efb18ddd660a19cc55a21b0e7f21b27ec130726c"
+source = "git+https://github.com/CIRISAI/leviculum?tag=v0.35.0%2Bciris.8#8f0d31fedc5663e50291dbb1c4ee34f02be44c44"
 dependencies = [
  "leviculum-core",
 ]
 
 [[package]]
 name = "leviculum-core"
-version = "0.35.0+ciris.7"
-source = "git+https://github.com/CIRISAI/leviculum?tag=v0.35.0%2Bciris.7#efb18ddd660a19cc55a21b0e7f21b27ec130726c"
+version = "0.35.0+ciris.8"
+source = "git+https://github.com/CIRISAI/leviculum?tag=v0.35.0%2Bciris.8#8f0d31fedc5663e50291dbb1c4ee34f02be44c44"
 dependencies = [
  "aes 0.8.4",
  "cbc",
  "ed25519-dalek",
+ "hashbrown 0.17.1",
  "heapless",
  "hkdf 0.12.4",
  "hmac 0.12.1",
  "libbz2-rs-sys",
+ "memchr",
  "rand_core 0.6.4",
  "sha2 0.10.9",
  "tracing",
@@ -3836,8 +3802,8 @@ dependencies = [
 
 [[package]]
 name = "leviculum-lxmf"
-version = "0.35.0+ciris.7"
-source = "git+https://github.com/CIRISAI/leviculum?tag=v0.35.0%2Bciris.7#efb18ddd660a19cc55a21b0e7f21b27ec130726c"
+version = "0.35.0+ciris.8"
+source = "git+https://github.com/CIRISAI/leviculum?tag=v0.35.0%2Bciris.8#8f0d31fedc5663e50291dbb1c4ee34f02be44c44"
 dependencies = [
  "leviculum-core",
  "rand_core 0.6.4",
@@ -3849,28 +3815,29 @@ dependencies = [
 [[package]]
 name = "leviculum-queue-budget"
 version = "0.1.0"
-source = "git+https://github.com/CIRISAI/leviculum?tag=v0.35.0%2Bciris.7#efb18ddd660a19cc55a21b0e7f21b27ec130726c"
+source = "git+https://github.com/CIRISAI/leviculum?tag=v0.35.0%2Bciris.8#8f0d31fedc5663e50291dbb1c4ee34f02be44c44"
 
 [[package]]
 name = "leviculum-serial-mux"
 version = "0.1.0"
-source = "git+https://github.com/CIRISAI/leviculum?tag=v0.35.0%2Bciris.7#efb18ddd660a19cc55a21b0e7f21b27ec130726c"
+source = "git+https://github.com/CIRISAI/leviculum?tag=v0.35.0%2Bciris.8#8f0d31fedc5663e50291dbb1c4ee34f02be44c44"
 dependencies = [
  "leviculum-core",
 ]
 
 [[package]]
 name = "leviculum-std"
-version = "0.35.0+ciris.7"
-source = "git+https://github.com/CIRISAI/leviculum?tag=v0.35.0%2Bciris.7#efb18ddd660a19cc55a21b0e7f21b27ec130726c"
+version = "0.35.0+ciris.8"
+source = "git+https://github.com/CIRISAI/leviculum?tag=v0.35.0%2Bciris.8#8f0d31fedc5663e50291dbb1c4ee34f02be44c44"
 dependencies = [
  "bluer",
  "clap",
  "crab_nat",
- "critical-section",
  "dbus",
  "futures",
  "hmac 0.12.1",
+ "http-body-util",
+ "hyper-util",
  "if-addrs",
  "igd-next",
  "leviculum-announce-policy",
@@ -3900,13 +3867,14 @@ dependencies = [
  "toml",
  "tracing",
  "tracing-subscriber",
+ "url",
  "webpki-roots 1.0.10",
 ]
 
 [[package]]
 name = "leviculum-telemetry-policy"
 version = "0.1.0"
-source = "git+https://github.com/CIRISAI/leviculum?tag=v0.35.0%2Bciris.7#efb18ddd660a19cc55a21b0e7f21b27ec130726c"
+source = "git+https://github.com/CIRISAI/leviculum?tag=v0.35.0%2Bciris.8#8f0d31fedc5663e50291dbb1c4ee34f02be44c44"
 
 [[package]]
 name = "libbz2-rs-sys"

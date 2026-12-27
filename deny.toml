@@ -273,6 +273,13 @@ ignore = [
     "RUSTSEC-2026-0548",  # ZipStreamReader names entries by local header
     "RUSTSEC-2024-0449",  # unsafe-libyaml unmaintained; via serde_yaml 0.9 (deprecated)
                           # in our own ciris-lens-core. Replace serde_yaml: 0.5.246.
+    # ── SERVER (0.7.10): published 2026-12-27 ──
+    # zbus 3.15.2, via ciris-keyring → secret-service 3.1 (the desktop's key
+    # storage on Linux). A message with an unknown header field makes it stop
+    # reading: another program on the same machine can cut the node off from
+    # that storage; it reads and changes nothing. Every release has it. Fixed in
+    # zbus 6.9: ciris-keyring's to lift, with secret-service.
+    "RUSTSEC-2026-0724",
 ]
 
 [sources]
