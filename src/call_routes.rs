@@ -401,6 +401,15 @@ impl Joined {
         lock(&self.attendees).iter().filter(|n| **n != self.node).cloned().collect()
     }
 
+    /// Those of them that are there now. One whose link has been gone for
+    /// seconds (a flat battery says no goodbye) stays an attendee and may come
+    /// back, but what it can show, and that it is one more, holds nobody back
+    /// meanwhile.
+    fn devices_here(&self) -> BTreeSet<String> {
+        let lost = lock(&self.lost).clone();
+        self.other_devices().into_iter().filter(|n| !lost.contains(n)).collect()
+    }
+
     pub(crate) fn room(&self) -> &str {
         &self.room
     }
@@ -440,7 +449,7 @@ impl Joined {
     pub(crate) fn limits_changed(&self, change: impl FnOnce(&mut crate::video_limits::VideoLimits)) {
         let news = {
             let mut l = lock(&self.limits);
-            l.others(self.other_devices());
+            l.others(self.devices_here());
             change(&mut l);
             l.news()
         };
@@ -2194,6 +2203,7 @@ impl Calls {
                 // Not final: the node stays an attendee until it leaves or
                 // the call ends, and a leg that returns says so.
                 lock(&j.lost).insert(p.clone());
+                j.limits_changed(|_| ());
                 let voice = self.voice_of(room, &p);
                 j.events.put(
                     Some(format!("att:{p}")),
@@ -2381,7 +2391,7 @@ impl Calls {
     /// Whether this device's app may send pictures now. Read at least once a
     /// second while the call runs.
     fn video_now(&self, j: &Joined) -> VideoNow {
-        let people = self.people_in_call(j);
+        let people = self.people_among(j, j.devices_here());
         let others = lock(&j.limits).video_people();
         let mut since = lock(&j.video_word_since);
         let v = video_among(people, j.app_video_people(), others, &mut since, std::time::Instant::now());
@@ -2389,10 +2399,12 @@ impl Calls {
         v
     }
 
-    fn people_in_call(&self, j: &Joined) -> usize {
+    /// How many people `devices` are in `j`'s call, this device's person
+    /// included.
+    fn people_among(&self, j: &Joined, devices: BTreeSet<String>) -> usize {
         let mut people: BTreeSet<String> = BTreeSet::new();
         people.insert(j.me.voice.clone());
-        for n in j.attendees() {
+        for n in devices {
             people.insert(self.voice_of(&j.room, &n).unwrap_or(n));
         }
         people.len()
@@ -2913,7 +2925,8 @@ async fn hold_to_call_size(calls: Arc<Calls>, room: String, mine: Arc<Joined>) {
             Some(j) if Arc::ptr_eq(&j, &mine) => {}
             _ => return,
         }
-        let people = calls.video_now(&mine).people;
+        // One whose link is gone may come back and keeps the place.
+        let people = calls.people_among(&mine, mine.other_devices());
         if !call_has_room(people) {
             mine.full.store(people, Ordering::Release);
             tokio::time::sleep(std::time::Duration::from_millis(800)).await;
