@@ -1,0 +1,171 @@
+name: phone-079
+'on':
+  push:
+    branches:
+    - test/079-phone
+permissions:
+  contents: read
+  packages: read
+  actions: read
+env:
+  EDGE: 634470c8
+  PERSIST: v63.6.0
+jobs:
+  calls:
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      max-parallel: 8
+      matrix:
+        include:
+        - name: 0.7.9, two people, 0.6 Mbit
+          cells: 2:key2500x250f15,2:key16000x3000f15,2:key16000x3000f15,2:key16000x3000f15
+          secs: 80
+          uplink: rate 600kbit delay 30ms limit 40
+          obey: '0'
+          nodes: '2'
+          relay: '0'
+          bin: old
+        - name: 0.7.9, two people, 1 Mbit
+          cells: 2:key2500x250f15,2:key16000x3000f15,2:key16000x3000f15,2:key16000x3000f15
+          secs: 80
+          uplink: rate 1mbit delay 20ms limit 60
+          obey: '0'
+          nodes: '2'
+          relay: '0'
+          bin: old
+        - name: 0.7.9, two people, 2 Mbit
+          cells: 2:key2500x250f15,2:key16000x3000f15,2:key16000x3000f15,2:key16000x3000f15
+          secs: 80
+          uplink: rate 2mbit delay 15ms limit 80
+          obey: '0'
+          nodes: '2'
+          relay: '0'
+          bin: old
+        - name: 0.7.9, two people, 4G, 1 % lost
+          cells: 2:key2500x250f15,2:key16000x3000f15,2:key16000x3000f15,2:key16000x3000f15
+          secs: 80
+          uplink: rate 8mbit delay 35ms 10ms loss 1% limit 200
+          obey: '0'
+          nodes: '2'
+          relay: '0'
+          bin: old
+        - name: 0.7.10, two people, 0.6 Mbit
+          cells: 2:key2500x250f15,2:key16000x3000f15,2:key16000x3000f15,2:key16000x3000f15
+          secs: 80
+          uplink: rate 600kbit delay 30ms limit 40
+          obey: '0'
+          nodes: '2'
+          relay: '0'
+          bin: new
+        - name: 0.7.10, two people, 1 Mbit
+          cells: 2:key2500x250f15,2:key16000x3000f15,2:key16000x3000f15,2:key16000x3000f15
+          secs: 80
+          uplink: rate 1mbit delay 20ms limit 60
+          obey: '0'
+          nodes: '2'
+          relay: '0'
+          bin: new
+        - name: 0.7.10, two people, 2 Mbit
+          cells: 2:key2500x250f15,2:key16000x3000f15,2:key16000x3000f15,2:key16000x3000f15
+          secs: 80
+          uplink: rate 2mbit delay 15ms limit 80
+          obey: '0'
+          nodes: '2'
+          relay: '0'
+          bin: new
+        - name: 0.7.10, two people, 4G, 1 % lost
+          cells: 2:key2500x250f15,2:key16000x3000f15,2:key16000x3000f15,2:key16000x3000f15
+          secs: 80
+          uplink: rate 8mbit delay 35ms 10ms loss 1% limit 200
+          obey: '0'
+          nodes: '2'
+          relay: '0'
+          bin: new
+    name: ${{ matrix.name }}
+    steps:
+    - uses: actions/checkout@v4
+    - uses: actions/setup-python@v5
+      with:
+        python-version: '3.12'
+    - uses: actions/download-artifact@v4
+      with:
+        name: server-new
+        path: bin
+        run-id: '52015526962'
+        github-token: ${{ github.token }}
+    - env:
+        GH_TOKEN: ${{ github.token }}
+      run: 'sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg libtss2-dev faketime > /dev/null
+
+        pip install -q "ciris-harness[gpa] @ git+https://github.com/CIRISAI/CIRISHarness@${{ matrix.tool || ''test/call-scale'' }}"
+
+        curl -fsSL --retry 8 --retry-all-errors -o vtest.avi https://raw.githubusercontent.com/opencv/opencv/4.x/samples/data/vtest.avi
+
+        gh release download v0.7.9 -R "$GITHUB_REPOSITORY" -p ''ciris-server-v0.7.9-x86_64-unknown-linux-gnu.tar.gz'' -O - | tar xzf - -C bin && mv bin/ciris-server bin/old
+
+        chmod +x bin/new bin/old; bin/old --version; bin/new --version
+
+
+        python .github/obey.py
+
+        '
+    - env: {}
+      shell: bash
+      run: 'export HARNESS_SCALE_RELAY="${{ matrix.relay || ''0'' }}"
+
+
+        export HARNESS_OBEY="${{ matrix.obey || ''0'' }}"
+
+
+        export HARNESS_SCALE_CELLS="${{ matrix.cells }}" HARNESS_SCALE_SECS="${{ matrix.secs || 30 }}" HARNESS_SCALE_WARM=5 HARNESS_SCALE_PACED=1 HARNESS_SCALE_SETTLE=120 HARNESS_SCALE_IDLE=4 HARNESS_SCALE_SOURCE=$PWD/vtest.avi
+
+        [ -n "${{ matrix.nodes }}" ] && export HARNESS_SCALE_NODES="${{ matrix.nodes }}"
+
+        [ -n "${{ matrix.once }}" ] && export HARNESS_SCALE_TOGETHER=1
+
+        W="${{ matrix.who || ''nnn'' }}"; o=old; n=new; A=${W:0:1}; B=${W:1:1}; C=${W:2:1}
+
+        printf ''#!/bin/bash\nD=%s\ncase "$*" in */alice/*|*/p00/*) exec $D/%s "$@";; */bob/*|*/p01/*) exec $D/%s "$@";; */canonical/*) exec $D/%s "$@";; *) exec $D/new "$@";; esac\n'' "$PWD/bin" "${!A}" "${!B}" "${!C}" > bin/mix; if [ -n "${{ matrix.uplink }}" ]; then cat > bin/mix <<EOF
+
+        #!/bin/bash
+
+        port=\$(grep -oE -- ''--listen [0-9.]+:[0-9]+'' <<<"\$*" | grep -oE ''[0-9]+\$'')
+
+        node=\$(grep -oE ''/(p[0-9]+|alice|bob|canonical)/'' <<<"\$*" | head -1 | tr -d /)
+
+        [ -n "\$port" ] && [ -n "\$node" ] && [ "\$node" != canonical ] && { "$PWD/.github/uplink.sh" "\$node" "${{ matrix.uplink }}" "\$port" \$\$ 2>> /tmp/uplink.log || echo "no line for \$node" >> /tmp/uplink.log; }
+
+        [ "\$node" = "${{ matrix.ahead }}" ] && export LD_PRELOAD=\$(ls /usr/lib/x86_64-linux-gnu/faketime/libfaketime.so.1) FAKETIME=+2s FAKETIME_DONT_FAKE_MONOTONIC=1 && echo "\$node: its clock is 2 s ahead" >> /tmp/uplink.log
+
+        exec "$PWD/bin/${{ matrix.bin || ''new'' }}" "\$@"
+
+        EOF
+
+        fi
+
+
+        chmod +x bin/mix
+
+        if [ -n "${{ matrix.line }}" ]; then .github/lossy.sh "${{ matrix.line }}" "${{ matrix.then }}" "${{ matrix.after }}" > lossy.log 2>&1 & fi
+
+        ( while sleep 1; do echo "$(date +%s.%N) $(sudo tc -s qdisc show dev lo | awk ''/netem/{h=$3} /Sent/&&h{print h $2 "/" $7; h=""}'' | tr -d , | tr ''\n'' '' '')"; done > bytes.txt ) &
+
+
+        echo "VERSION ${{ matrix.bin || ''new'' }}"; ciris-harness server call_scale --binary bin/mix --work "$RUNNER_TEMP/w" --rust-log info || echo "RUN FAILED"
+
+        if [ -n "${{ matrix.line }}" ]; then cat lossy.log; sudo tc -s qdisc show dev lo; fi
+
+
+        if [ -n "${{ matrix.uplink }}" ]; then cat /tmp/uplink.log; sudo iptables -t mangle -L OUTPUT -v -n; sudo tc -s qdisc show dev lo; fi
+
+        '
+    - if: always()
+      run: mkdir -p logs; for f in "$RUNNER_TEMP"/w/*/node.log "$RUNNER_TEMP"/w/*/*/node.log; do [ -f "$f" ] && cp "$f" "logs/$(basename "$(dirname "$(dirname "$f")")")-$(basename "$(dirname "$f")").log"; done; cp bytes.txt logs/ 2>/dev/null || true; ls logs | wc -l
+    - uses: actions/upload-artifact@v4
+      if: always()
+      with:
+        name: logs-${{ github.job }}-${{ strategy.job-index }}
+        path: logs
+        retention-days: 14
