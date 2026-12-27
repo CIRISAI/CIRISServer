@@ -2068,7 +2068,15 @@ impl Calls {
                 j.limits_changed(|l| l.bitrate(limit));
             }
             CallEvent::FrameLimit { most_bytes } => {
-                j.limits_changed(|l| l.frame(u64::try_from(most_bytes).unwrap_or(u64::MAX)));
+                let mut asked = None;
+                j.limits_changed(|l| asked = l.frame(u64::try_from(most_bytes).unwrap_or(u64::MAX)));
+                if let Some(asked) = asked {
+                    let j = j.clone();
+                    tokio::spawn(async move {
+                        tokio::time::sleep(crate::video_limits::UNSURE).await;
+                        j.limits_changed(|l| l.settle(asked));
+                    });
+                }
                 // It can say that everybody is on a new node.
                 self.look_for_older(j, |_| ());
             }

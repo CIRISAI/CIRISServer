@@ -10,7 +10,7 @@
 //! |---|---|
 //! | `large_frames` | every device in the call takes them; false until that is known |
 //! | `frame_budget_bytes` | the largest single frame, a keyframe included, that everybody can take |
-//! | `target_bps` | what to send at most: the line's limit, and with somebody on an older wire in the call no more than arrives there; null: no limit |
+//! | `target_bps` | what the app may encode at most, sound and pictures together, in its own bits (sealed and signed it is more on the line): the line's limit, and with somebody on an older wire in the call no more than is safe there; null: no limit |
 //! | `path` | the worst among those in the call: `local` (nothing in between), `direct` (a direct link between two networks), `relayed`, `unknown` (the link does not tell; the two ends of one link can differ in it); null: nobody is linked |
 //! | `shows` | what all the OTHER devices in the call can show, `[{codec, max_height}]`, each codec with the smallest height among them; null: nobody else is there |
 //! | `silent` | how many of them have not said what they can show |
@@ -39,8 +39,21 @@ const LARGE_FROM: u64 = 4 << 20;
 /// own rule (1 MiB) says. Measured with one node on 0.7.9, 2026-12-25: frames of
 /// 60 and 100 KB all, of 150 KB nine in ten, of 200 KB few.
 const SMALL: u64 = 100_000;
-/// And how much of it: 1.5 Mbit/s all, 3 Mbit/s 87 %, 20 Mbit/s 6 %.
-const SMALL_BPS: u64 = 1_500_000;
+/// What to send, sound and pictures together, with one on 0.7.9 in the call.
+/// That node drops sound that comes 400 ms later than
+/// the quickest did, and goes on doing so (CIRISEdge#1244): a line that is too
+/// full makes the call silent there. And it does not say what arrives, so
+/// nothing here would notice. These are the app's own bits, as everywhere in
+/// `target_bps`: 50 kbit/s for the voice and 80 for the picture. On the line it
+/// is 455 kbit/s then. Measured (CIRISServer#1147): safe from 0.5 Mbit/s up;
+/// with 1.5 Mbit/s allowed it was silent there on a line of 3. It holds on every
+/// path: a device dialled at its address over the internet is `local` too.
+const OLDER_BPS: u64 = 130_000;
+/// Somebody whose link has just come up has not said yet what their device
+/// takes, and until then Edge gives the limit of an older one. In a call in
+/// which all were new, only one that stays silent this long counts as older:
+/// else every picture would shrink for a moment whenever somebody joins.
+pub(crate) const UNSURE: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// How a member is reached. The order is from best to worst.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -118,14 +131,35 @@ pub(crate) struct VideoLimits {
     /// The largest frame everybody in the call takes, as Edge says it.
     most: Option<u64>,
     bps: Option<u64>,
+    /// It may only be that somebody has not spoken yet ([`UNSURE`]).
+    unsure: bool,
+    /// How often that began.
+    asked: u64,
     legs: BTreeMap<String, Path>,
     said: Option<Value>,
 }
 
 impl VideoLimits {
     /// Edge's `FrameLimit`: it comes when it is known and at every change.
-    pub(crate) fn frame(&mut self, most_bytes: u64) {
+    /// `Some`: large no more, for [`Self::settle`] after [`UNSURE`].
+    #[must_use]
+    pub(crate) fn frame(&mut self, most_bytes: u64) -> Option<u64> {
+        let before = self.large();
         self.most = Some(most_bytes);
+        if self.large() {
+            self.unsure = false;
+        } else if before {
+            self.unsure = true;
+            self.asked += 1;
+            return Some(self.asked);
+        }
+        None
+    }
+    /// [`UNSURE`] is over since `asked` began: whoever is silent now is older.
+    pub(crate) fn settle(&mut self, asked: u64) {
+        if self.asked == asked {
+            self.unsure = false;
+        }
     }
     /// The line's limit; `None`: there is none.
     pub(crate) fn bitrate(&mut self, bps: Option<u64>) {
@@ -164,11 +198,16 @@ impl VideoLimits {
     /// What to send at most, bits a second. While nobody else is linked there is
     /// nothing to say about anybody's wire.
     fn target_bps(&self) -> Option<u64> {
-        let old = (!self.large() && self.others.iter().any(|n| self.legs.contains_key(n))).then_some(SMALL_BPS);
+        let old = (!self.large() && !self.unsure && self.path().is_some()).then_some(OLDER_BPS);
         match (self.bps, old) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
         }
+    }
+
+    /// The worst path to one of the others; `None`: nobody is linked yet.
+    fn path(&self) -> Option<Path> {
+        self.legs.iter().filter(|(n, _)| self.others.contains(*n)).map(|(_, p)| *p).max()
     }
 
     /// How many others are silent, and what all of them can show.
@@ -200,7 +239,7 @@ impl VideoLimits {
             "large_frames": self.large(),
             "frame_budget_bytes": self.frame_budget(),
             "target_bps": self.target_bps(),
-            "path": self.legs.iter().filter(|(n, _)| self.others.contains(*n)).map(|(_, p)| *p).max().map(Path::as_str),
+            "path": self.path().map(Path::as_str),
             "shows": shows,
             "silent": silent,
         })
@@ -246,16 +285,18 @@ mod tests {
         assert_eq!(l.now()["path"], "unknown", "no claim that a server is in between");
         l.leg_down("b");
         assert_eq!(l.news().expect("gone")["path"], "local");
-        assert_eq!(l.now()["target_bps"], SMALL_BPS, "linked, and nobody says that all are new");
-        l.frame(8 << 20);
+        assert_eq!(l.now()["target_bps"], OLDER_BPS, "linked, and nobody says that all are new");
+        assert!(l.frame(8 << 20).is_none());
         assert!(l.news().expect("all are new")["target_bps"].is_null());
         l.bitrate(Some(12_000_000));
         assert_eq!(l.news().expect("a limit")["target_bps"], 12_000_000);
-        l.frame(970_752);
-        assert_eq!(l.news().expect("an older one came")["target_bps"], SMALL_BPS, "the lower of the two");
-        l.bitrate(Some(900_000));
-        assert_eq!(l.news().expect("a line slower still")["target_bps"], 900_000);
-        l.frame(8 << 20);
+        let asked = l.frame(970_752).expect("somebody came who may be an older one");
+        assert_eq!(l.news().expect("no large frames at once")["target_bps"], 12_000_000, "and no smaller picture before it is known");
+        l.settle(asked);
+        assert_eq!(l.news().expect("an older one came")["target_bps"], OLDER_BPS, "the lower of the two");
+        l.bitrate(Some(100_000));
+        assert_eq!(l.news().expect("a line slower still")["target_bps"], 100_000);
+        assert!(l.frame(8 << 20).is_none());
         l.bitrate(None);
         assert!(l.news().expect("no limit")["target_bps"].is_null());
     }
@@ -265,14 +306,39 @@ mod tests {
     #[test]
     fn large_frames_come_and_go_with_who_is_in_the_call() {
         let mut l = VideoLimits::default();
-        l.frame(8 << 20);
+        assert!(l.frame(8 << 20).is_none());
         let v = l.news().expect("all are new");
         assert_eq!((v["large_frames"].as_bool(), v["frame_budget_bytes"].as_u64()), (Some(true), Some(8 << 20)), "{v}");
-        l.frame(970_752);
+        assert!(l.frame(970_752).is_some());
         let v = l.news().expect("an older one joined");
         assert_eq!((v["large_frames"].as_bool(), v["frame_budget_bytes"].as_u64()), (Some(false), Some(SMALL)), "{v}");
-        l.frame(50_000);
+        assert!(l.frame(50_000).is_none(), "asked already");
         assert_eq!(l.news().expect("smaller still")["frame_budget_bytes"], 50_000);
+    }
+
+    /// Whoever joins has not spoken yet when the link comes up. Everybody's
+    /// picture stays as it is, unless they stay silent.
+    #[test]
+    fn a_newcomer_shrinks_nobodys_picture() {
+        let mut l = VideoLimits::default();
+        l.others(set(&["a"]));
+        l.leg_up("a", "direct");
+        assert_eq!(l.now()["target_bps"], OLDER_BPS, "at the beginning of a call the small one holds at once");
+        assert!(l.frame(8 << 20).is_none());
+        l.others(set(&["a", "b"]));
+        l.leg_up("b", "forwarded");
+        let first = l.frame(970_752).expect("b has not spoken");
+        assert!(l.now()["target_bps"].is_null());
+        assert!(l.frame(8 << 20).is_none(), "b is new");
+        l.others(set(&["a", "b", "c"]));
+        l.leg_up("c", "forwarded");
+        let second = l.frame(970_752).expect("c has not spoken");
+        l.settle(first);
+        assert!(l.now()["target_bps"].is_null(), "that was about b");
+        l.settle(second);
+        assert_eq!(l.now()["target_bps"], OLDER_BPS, "c is an older one");
+        assert!(l.frame(8 << 20).is_none(), "c left");
+        assert!(l.now()["target_bps"].is_null());
     }
 
     fn set(n: &[&str]) -> BTreeSet<String> {
