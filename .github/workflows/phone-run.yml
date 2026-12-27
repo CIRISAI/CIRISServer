@@ -1,8 +1,8 @@
-name: phone-079
+name: phone-079-3
 'on':
   push:
     branches:
-    - test/079-phone
+    - test/079-phone3
 permissions:
   contents: read
   packages: read
@@ -19,62 +19,72 @@ jobs:
       max-parallel: 8
       matrix:
         include:
-        - name: 0.7.9, no limit, 200 300 400
-          cells: 2:key8000x1450f15,2:key12000x2170f15,2:key16000x3000f15
-          secs: 70
-          obey: '0'
-          nodes: '2'
-          relay: '0'
-          bin: old
-          who: ooo
-        - name: 0.7.9, mobile, 8 Mbit, no loss, 200 300 400
-          cells: 2:key8000x1450f15,2:key12000x2170f15,2:key16000x3000f15
-          secs: 70
-          uplink: rate 8mbit delay 35ms 10ms limit 600
-          obey: '0'
-          nodes: '2'
-          relay: '0'
-          bin: old
-        - name: 0.7.9, 2 Mbit, large buffer, 200 300 400
-          cells: 2:key8000x1450f15,2:key12000x2170f15,2:key16000x3000f15
-          secs: 70
-          uplink: rate 2mbit delay 15ms limit 600
-          obey: '0'
-          nodes: '2'
-          relay: '0'
-          bin: old
-        - name: 0.7.9, 1 Mbit, large buffer, 200 300 400
-          cells: 2:key8000x1450f15,2:key12000x2170f15,2:key16000x3000f15
-          secs: 70
-          uplink: rate 1mbit delay 20ms limit 400
-          obey: '0'
-          nodes: '2'
-          relay: '0'
-          bin: old
-        - name: 0.7.9, 0.6 Mbit, large buffer, 100 200 300
-          cells: 2:key5000x690f15,2:key8000x1450f15,2:key12000x2170f15
-          secs: 70
-          uplink: rate 600kbit delay 30ms limit 300
-          obey: '0'
-          nodes: '2'
-          relay: '0'
-          bin: old
-        - name: 0.7.9, 1 Mbit, 100 100 200
-          cells: 2:key5000x690f15,2:key5000x690f15,2:key8000x1450f15
-          secs: 70
-          uplink: rate 1mbit delay 20ms limit 60
-          obey: '0'
-          nodes: '2'
-          relay: '0'
-          bin: old
-        - name: 0.7.9, 0.6 Mbit, 100
-          cells: 2:key5000x690f15,2:key5000x690f15,2:key5000x690f15
-          secs: 70
+        - name: 0.7.9, 0.6 Mbit, 60
+          cells: 2:key2000x430f15,2:key2000x430f15,2:key2000x430f15,2:key2000x430f15
+          secs: 80
           uplink: rate 600kbit delay 30ms limit 40
           obey: '0'
           nodes: '2'
           relay: '0'
           bin: old
+        - name: 0.7.9, 0.6 Mbit, 100
+          cells: 2:key4000x725f15,2:key4000x725f15,2:key4000x725f15,2:key4000x725f15
+          secs: 80
+          uplink: rate 600kbit delay 30ms limit 40
+          obey: '0'
+          nodes: '2'
+          relay: '0'
+          bin: old
+        - name: 0.7.9, 0.6 Mbit, 150
+          cells: 2:key6000x1080f15,2:key6000x1080f15,2:key6000x1080f15,2:key6000x1080f15
+          secs: 80
+          uplink: rate 600kbit delay 30ms limit 40
+          obey: '0'
+          nodes: '2'
+          relay: '0'
+          bin: old
+        - name: 0.7.9, 0.6 Mbit, small keyframes 100 150 200
+          cells: 2:key1500x810f15,2:key2500x1200f15,2:key3500x1610f15,2:key3500x1610f15
+          secs: 80
+          uplink: rate 600kbit delay 30ms limit 40
+          obey: '0'
+          nodes: '2'
+          relay: '0'
+          bin: old
+        - name: 0.7.9, 0.6 Mbit, one side only, 150 200
+          cells: 2:key6000x1080f15:1,2:key6000x1080f15:1,2:key8000x1450f15:1,2:key8000x1450f15:1
+          secs: 80
+          uplink: rate 600kbit delay 30ms limit 40
+          obey: '0'
+          nodes: '2'
+          relay: '0'
+          bin: old
+        - name: 0.7.9, 0.6 Mbit, large buffer, 150 200
+          cells: 2:key6000x1080f15,2:key6000x1080f15,2:key8000x1450f15,2:key8000x1450f15
+          secs: 80
+          uplink: rate 600kbit delay 30ms limit 300
+          obey: '0'
+          nodes: '2'
+          relay: '0'
+          bin: old
+        - name: 0.7.9, 0.6 Mbit, 200, pictures end after 40 s
+          cells: 2:key8000x1450f15,2:key8000x1450f15,2:key8000x1450f15
+          secs: 80
+          uplink: rate 600kbit delay 30ms limit 40
+          obey: '0'
+          nodes: '2'
+          relay: '0'
+          bin: old
+          quiet: '40'
+        - name: 0.7.9, 1 Mbit, 400, pictures end after 40 s
+          cells: 2:key16000x3000f15,2:key16000x3000f15,2:key16000x3000f15
+          secs: 80
+          uplink: rate 1mbit delay 20ms limit 60
+          obey: '0'
+          nodes: '2'
+          relay: '0'
+          bin: old
+          quiet: '40'
     name: ${{ matrix.name }}
     steps:
     - uses: actions/checkout@v4
@@ -103,7 +113,8 @@ jobs:
         python .github/obey.py
 
         '
-    - env: {}
+    - env:
+        HARNESS_PICTURES_END_AFTER: ${{ matrix.quiet || '0' }}
       shell: bash
       run: 'export HARNESS_SCALE_RELAY="${{ matrix.relay || ''0'' }}"
 

@@ -24,6 +24,9 @@ sub("av_member.py", [
      '        if media != "audio" and told and obey in ("1", "2"):\n'
      '            per = max(400, int((told - 80000) / 8 / c["fps"]))\n'
      '            frame = frame[:per * 4 if key else per]\n'
+     '        quiet = float(os.environ.get("HARNESS_PICTURES_END_AFTER") or 0)\n'
+     '        if media != "audio" and quiet and now - rec.setdefault("first", now) > quiet * 1e9:\n'
+     '            frame = frame[:30]\n'
      '        body = ms.HDR.pack(ms.MAGIC, ms.VERSION, kind, tag, i, now) + frame\n'),
     ('                rec["events"].append((t, ev))\n',
      '                rec["events"].append((t, ev))\n'
