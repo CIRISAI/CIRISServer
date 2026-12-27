@@ -72,7 +72,11 @@ def _share(job, rec):
     # TEST ONLY: a second stream beside the camera, as a shared screen: HARNESS_SHARE="key bytes,picture bytes,fps,a key every n"
     import urllib.request
     from ciris_harness.server.mesh import WebSocket
-    kb, pb, fps, every = (int(x) for x in os.environ["HARNESS_SHARE"].split(","))
+    turn = Path("/tmp/share_turn")
+    nth = int(turn.read_text()) if turn.exists() else 0
+    turn.write_text(str(nth + 1))
+    each = os.environ["HARNESS_SHARE"].split(";")
+    kb, pb, fps, every = (int(x) for x in each[nth % len(each)].split(","))
     rec["share_sent"], rec["share_ended"] = [], None
     try:
         q = urllib.request.Request(job["url"] + "/v1/chat/" + job["room"] + "/call/share", data=b"{}", method="POST",

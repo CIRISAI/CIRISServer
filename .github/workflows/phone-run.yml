@@ -1,8 +1,8 @@
-name: share-079
+name: share-079-2
 'on':
   push:
     branches:
-    - test/079-share
+    - test/079-share2
 permissions:
   contents: read
   packages: read
@@ -19,42 +19,78 @@ jobs:
       max-parallel: 4
       matrix:
         include:
-        - name: 0.7.9, phone, camera 100 + share 50, 0.6 Mbit
-          cells: 2:key2500x770f15,2:key2500x770f15,2:key2500x770f15
-          secs: 80
+        - name: 0.7.9, phone share 330 330 240 240 alone, 0.6 Mbit
+          cells: 2:audio,2:audio,2:audio,2:audio
+          secs: 70
           uplink: rate 600kbit delay 30ms limit 40
-          share: 3000,1200,5,50
+          share: 8250,8250,5,50;40000,7602,5,50;6000,6000,5,50;30000,5510,5,50
           obey: '0'
           nodes: '2'
           relay: '0'
           bin: old
-        - name: 0.7.9, phone, camera 100 + share 50, 1 Mbit
-          cells: 2:key2500x770f15,2:key2500x770f15,2:key2500x770f15
-          secs: 80
+        - name: 0.7.9, phone share 330 330 240 240 with camera 100, 0.6 Mbit
+          cells: 2:key2500x770f15,2:key2500x770f15,2:key2500x770f15,2:key2500x770f15
+          secs: 70
+          uplink: rate 600kbit delay 30ms limit 40
+          share: 8250,8250,5,50;40000,7602,5,50;6000,6000,5,50;30000,5510,5,50
+          obey: '0'
+          nodes: '2'
+          relay: '0'
+          bin: old
+        - name: 0.7.9, phone share 330 330 240 240 alone, 1 Mbit
+          cells: 2:audio,2:audio,2:audio,2:audio
+          secs: 70
           uplink: rate 1mbit delay 20ms limit 60
-          share: 3000,1200,5,50
+          share: 8250,8250,5,50;40000,7602,5,50;6000,6000,5,50;30000,5510,5,50
           obey: '0'
           nodes: '2'
           relay: '0'
           bin: old
-        - name: 0.7.9, phone, camera 50 + share 50, 0.6 Mbit
-          cells: 2:key1500x370f15,2:key1500x370f15,2:key1500x370f15
-          secs: 80
-          uplink: rate 600kbit delay 30ms limit 40
-          share: 3000,1200,5,50
+        - name: 0.7.9, phone share 330 330 240 240 with camera 100, 1 Mbit
+          cells: 2:key2500x770f15,2:key2500x770f15,2:key2500x770f15,2:key2500x770f15
+          secs: 70
+          uplink: rate 1mbit delay 20ms limit 60
+          share: 8250,8250,5,50;40000,7602,5,50;6000,6000,5,50;30000,5510,5,50
           obey: '0'
           nodes: '2'
           relay: '0'
           bin: old
-        - name: 0.7.9, phone, camera 100 + share 50, no limit
-          cells: 2:key2500x770f15
-          secs: 80
-          share: 3000,1200,5,50
+        - name: 0.7.9, phone share 330 330 240 240 alone, 1.5 Mbit
+          cells: 2:audio,2:audio,2:audio,2:audio
+          secs: 70
+          uplink: rate 1500kbit delay 20ms limit 90
+          share: 8250,8250,5,50;40000,7602,5,50;6000,6000,5,50;30000,5510,5,50
           obey: '0'
           nodes: '2'
           relay: '0'
           bin: old
-          who: ooo
+        - name: 0.7.9, phone share 330 330 240 240 with camera 100, 1.5 Mbit
+          cells: 2:key2500x770f15,2:key2500x770f15,2:key2500x770f15,2:key2500x770f15
+          secs: 70
+          uplink: rate 1500kbit delay 20ms limit 90
+          share: 8250,8250,5,50;40000,7602,5,50;6000,6000,5,50;30000,5510,5,50
+          obey: '0'
+          nodes: '2'
+          relay: '0'
+          bin: old
+        - name: 0.7.9, phone share 330 330 240 240 alone, 2 Mbit
+          cells: 2:audio,2:audio,2:audio,2:audio
+          secs: 70
+          uplink: rate 2mbit delay 15ms limit 120
+          share: 8250,8250,5,50;40000,7602,5,50;6000,6000,5,50;30000,5510,5,50
+          obey: '0'
+          nodes: '2'
+          relay: '0'
+          bin: old
+        - name: 0.7.9, phone share 330 330 240 240 with camera 100, 2 Mbit
+          cells: 2:key2500x770f15,2:key2500x770f15,2:key2500x770f15,2:key2500x770f15
+          secs: 70
+          uplink: rate 2mbit delay 15ms limit 120
+          share: 8250,8250,5,50;40000,7602,5,50;6000,6000,5,50;30000,5510,5,50
+          obey: '0'
+          nodes: '2'
+          relay: '0'
+          bin: old
     name: ${{ matrix.name }}
     steps:
     - uses: actions/checkout@v4
