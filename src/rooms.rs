@@ -5900,16 +5900,17 @@ impl RoomsHost {
         // listed (they are ends on a node the person owns), and without this
         // every other device of theirs would drop every contact. A reset
         // signs all its rows at one instant (`owner_binding_ends`), so an end
-        // on node N that states the instant of the person's own
-        // `key:revocation` about N is the reset's and is left out.
+        // on node N that states the instant at which the person ended a binding
+        // of N itself is the reset's and is left out.
         let dir = self.engine.federation_directory();
+        let ownership = ciris_verify_core::namespace_match::family_id(crate::auth::ownership::OWNERSHIP_FAMILY);
         let mut reset_at: BTreeMap<String, BTreeSet<u64>> = BTreeMap::new();
         for node in r.ends.iter().map(|e| e.node.clone()).collect::<BTreeSet<_>>() {
             let mut at = BTreeSet::new();
-            for st in dir.edition2_statements_about("key:revocation", &node).await.unwrap_or_default() {
-                if let Ok(row) = rows::decode_statement(&st) {
-                    if row.author.as_deref() == Some(person) {
-                        at.insert(row.asserted_at_ms);
+            for family in ["key:revocation", ownership.as_str()] {
+                for st in dir.edition2_statements_about(family, &node).await.unwrap_or_default() {
+                    if let Ok(row) = rows::decode_statement(&st) {
+                        at.extend(crate::owner_binding_ends::instant_of_node_end(&row, person));
                     }
                 }
             }

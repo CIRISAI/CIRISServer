@@ -18,12 +18,15 @@
 //! this node by that owner, before anything is removed, and node key stays
 //! live and unowned, so a later claim makes a new binding that stands.
 //!
-//! **Each end has the audience of the binding it ends** (round 5). A binding
-//! at `self` is ended by persist's `revoke_owner_binding` placed at `self`; at
-//! `federation` (an announced node has both) at `federation`. A binding
-//! addressed to one contact (`for_key_id`) cannot be ended by a revocation,
-//! which cannot be addressed: it is withdrawn (`claim_withdraw`, as
-//! `RoomsHost::end_contact` withdraws a contact's binding), and from persist
+//! **Each end has the audience of the binding it ends** (round 5). Only a
+//! public binding is ended by persist's `revoke_owner_binding`: that row is a
+//! revocation of the node's KEY, and it goes wherever the key's record is held,
+//! whatever its placement says. A binding at `self` was ended by it too until
+//! 0.7.10, and so told every node on the hub whose device an unannounced one
+//! had been, at the moment its person erased it. It is WITHDRAWN now
+//! (`claim_withdraw`, signed as the owner), which stays with the person's own
+//! devices. So is one addressed to one contact (`for_key_id`, as
+//! `RoomsHost::end_contact` withdraws a contact's binding): from persist
 //! 63.3.1 the withdrawal carries the binding's `for_key_id`, so the contact
 //! learns it and nobody else does. An end placed wider than its binding
 //! reached nodes that never held the binding, and they could no longer read
@@ -43,8 +46,11 @@
 //!
 //! **One instant.** Every row one reset signs states the same `asserted_at`
 //! ([`Ends::at_ms`]). `RoomsHost::contact_ends` relies on it: a withdrawal of
-//! an addressed binding on node N that states the instant of the person's
-//! own `key:revocation` about N is a reset's, not a contact removed.
+//! an addressed binding on node N that states the instant of another end by
+//! the person of N itself ([`instant_of_node_end`]: a `key:revocation` about N,
+//! or the withdrawal of a binding of N that is addressed to nobody) is a
+//! reset's, not a contact removed. A device on 0.7.7 to 0.7.10 knows only the
+//! first of the two.
 //!
 //! The signed rows are put in the store at once, and kept in [`FILE`] in the
 //! home. At the next start they are put in the (cleared) store before
@@ -201,6 +207,26 @@ pub fn contact_ends_latest<'a>(
     (latest, complete)
 }
 
+/// Whether a binding was told to everybody, so that its end may be too. One at
+/// `self`, or addressed to a contact, was not. A binding that states no scope is
+/// one of the first bundle's and public.
+fn told_to_everybody(cohort_scope: Option<&str>, for_key_id: Option<&str>) -> bool {
+    for_key_id.is_none() && cohort_scope != Some("self")
+}
+
+/// The instant at which `person` ended a binding of a node ITSELF, if `row`
+/// (held about that node) is such an end: a revocation of its key, or the
+/// withdrawal of a binding of it that is addressed to nobody. The withdrawal of
+/// one addressed to a contact says nothing about the node.
+#[must_use]
+pub fn instant_of_node_end(row: &ciris_persist::federation::edition2::door::AdmittedRow, person: &str) -> Option<u64> {
+    if row.author.as_deref() != Some(person) {
+        return None;
+    }
+    let addressed = row.payload.get_text("for_key_id").is_some();
+    (row.family == "key:revocation" || (row.row_type == "withdraws" && !addressed)).then_some(row.asserted_at_ms)
+}
+
 /// The most rows kept as an end's past (the binding and what it names).
 const PAST_MAX: usize = 256;
 
@@ -210,7 +236,7 @@ const PAST_MAX: usize = 256;
 ///
 /// The pen is persist's (`signer_pen`): a key bound under the person (a
 /// joined device) signs as the person. A binding at `self` or `federation` is
-/// ended by `revoke_owner_binding` at that placement; one addressed to a
+/// ended by `revoke_owner_binding` at that placement; one at `self` or addressed to a
 /// contact by a withdrawal of the person's statement of it
 /// (`claim_withdraw`; `claim_withdraw_voiced` naming the device's voice head
 /// where the pen's key is not the person's own identity key). Rows the
@@ -288,7 +314,7 @@ pub async fn sign_ends(engine: &Engine, owner_signer: &LocalSigner, node: &str) 
     let mut statements = Vec::with_capacity(bindings.len());
     for (id, (owner_statement, row)) in &bindings {
         let text = |k: &str| row.payload.get_text(k).and_then(ciris_verify_core::cde::Value::as_text).map(str::to_owned);
-        let draft = if text("for_key_id").is_some() {
+        let draft = if !told_to_everybody(text("cohort_scope").as_deref(), text("for_key_id").as_deref()) {
             match &voice {
                 // `refs.head` names the binding itself, as persist's own test of
                 // ending a contact does (`tests/owner_ends_contacts.rs`).
@@ -300,7 +326,6 @@ pub async fn sign_ends(engine: &Engine, owner_signer: &LocalSigner, node: &str) 
             }
         } else {
             let placement = match text("cohort_scope").as_deref() {
-                Some("self") => GrantPlacement::SelfScope,
                 Some("species") => GrantPlacement::Species,
                 Some("biosphere") => GrantPlacement::Biosphere,
                 _ => GrantPlacement::Federation,
@@ -598,6 +623,15 @@ mod tests {
             contact_ends_latest([("bob", "n1", t), ("bob", "n2", t)], &BTreeMap::new(), &[], t + 1);
         assert_eq!(latest.get("bob"), Some(&t));
         assert!(complete);
+    }
+
+    #[test]
+    fn only_a_public_binding_is_ended_in_public() {
+        assert!(told_to_everybody(Some("federation"), None));
+        assert!(told_to_everybody(None, None), "the first bundle's bindings state no scope");
+        assert!(!told_to_everybody(Some("self"), None), "an unannounced device's end told strangers whose it was");
+        assert!(!told_to_everybody(Some("self"), Some("bob")));
+        assert!(!told_to_everybody(Some("federation"), Some("bob")));
     }
 
     #[test]
