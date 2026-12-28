@@ -1898,7 +1898,7 @@ impl Calls {
             if body.video_people.is_some_and(|n| j.app_does_video_with(n, now_ms())) {
                 self.say_what_this_shows(&j);
             }
-            return Ok((self.join_view(&j, true).await, None));
+            return Ok((self.join_view(&j, true).await, JoinedBy::Ring));
         }
         // From here until this returns the join is in flight: counted by
         // `calls_joined_now`, so a host does not sleep between the accept

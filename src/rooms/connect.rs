@@ -294,7 +294,11 @@ impl RoomsHost {
     /// as "there is none", which would found a second room.
     pub(crate) async fn pair_state(&self, owner: &str, other: &str) -> Result<PairState, Refusal> {
         let pair = self.pair(owner, other).await?;
+        // Nobody moderates the room of the two any more: whoever opens the chat
+        // to write goes on in a new one (CIRISServer#1126).
+        let locked = pair.is_locked();
         match (&pair.choice, pair.write_room()) {
+            _ if locked && pair.unproven.is_none() => {}
             (Choice::Chat { .. }, Some(room)) => return Ok(PairState::Seated(room.clone())),
             // An own device sits in it with them; the rows are on their way.
             (Choice::Chat { id, .. }, None) => return Ok(PairState::Seating(id.clone())),
@@ -309,12 +313,12 @@ impl RoomsHost {
         // Theirs, accepted here: this person's seat is on its way. Before a
         // half-open room of this person's own, or the request went on inviting
         // them into that one.
-        for r in &pair.rooms {
+        for r in pair.rooms.iter().filter(|r| !r.facts.locked) {
             if self.seating(&r.facts.id, owner).await.unwrap_or(false) {
                 return Ok(PairState::Seating(r.facts.id.clone()));
             }
         }
-        if let (Choice::Half { .. }, Some(room)) = (&pair.choice, pair.write_room()) {
+        if let (Choice::Half { .. }, Some(room), false) = (&pair.choice, pair.write_room(), locked) {
             return Ok(PairState::Open(room.clone()));
         }
         if pair.undecided {

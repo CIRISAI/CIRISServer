@@ -1176,6 +1176,83 @@ async fn a_member_of_three_leaves_and_is_invited_back() {
     let _ = (std::fs::remove_dir_all(&a.home), std::fs::remove_dir_all(&b.home), std::fs::remove_dir_all(&c.home));
 }
 
+async fn moderating(n: &rooms_support::Node, room: &str) -> Value {
+    let (st, v) = n.get(&format!("/v1/communities/{room}/moderators")).await;
+    assert_eq!(st.as_u16(), 200, "{}: {v}", n.name);
+    v
+}
+
+/// **A group has a second moderator, and says when it has none** (CIRISServer#1111,
+/// CC 4.5.13). Nobody is kept from leaving; the one who moderates alone can read
+/// beforehand that the group is locked then, and name another first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn a_group_goes_on_with_its_second_moderator_and_is_locked_without_one() {
+    let ([a, b, c], id, [a_voice, b_voice, c_voice]) = three_seated(["ma", "mb", "mc"], 0x7c).await;
+    let m = moderating(&a, &id).await;
+    assert_eq!((&m["moderators"], &m["i_moderate"], &m["locks_when_i_leave"]), (&json!([a_voice]), &json!(true), &json!(true)), "{m}");
+    let offers = format!("/v1/communities/{id}/moderators");
+    let (st, v) = b.post(&offers, json!({ "key_id": c_voice })).await;
+    assert_eq!((st.as_u16(), &v["reason_id"]), (403, &json!("community.not_a_moderator")), "{v}");
+    let (st, v) = a.post(&offers, json!({ "key_id": b.person })).await;
+    assert_eq!((st.as_u16(), &v["reason_id"]), (404, &json!("community.not_a_member")), "a member is named by their key in the room: {v}");
+    let (st, offer) = a.post(&offers, json!({ "key_id": b_voice })).await;
+    assert_eq!(st.as_u16(), 200, "{offer}");
+    let (st, v) = a.post(&offers, json!({ "key_id": b_voice })).await;
+    assert_eq!((st.as_u16(), &v["reason_id"]), (409, &json!("community.offered_already")), "{v}");
+
+    // An offer is no seat before it is accepted, and only by whom it is for.
+    let seen = rooms_support::until(120, || async {
+        moderating(&b, &id).await["offers"].as_array()?.iter().find(|o| o["to_me"] == json!(true)).cloned()
+    })
+    .await
+    .expect("B hears of it");
+    assert_eq!((&seen["accepted"], &seen["offered_by"]), (&json!(false), &json!([a_voice])), "{seen}");
+    let accept = format!("{offers}/{}/accept", seen["attestation_id"].as_str().unwrap());
+    let (st, v) = c.post(&accept, json!({})).await;
+    assert_eq!((st.as_u16(), &v["reason_id"]), (404, &json!("community.no_such_offer")), "{v}");
+    assert_eq!(moderating(&b, &id).await["i_moderate"], json!(false));
+    let (st, v) = b.post(&accept, json!({})).await;
+    assert_eq!((st.as_u16(), &v["i_moderate"]), (200, &json!(true)), "one moderator's offer is enough: {v}");
+    for n in [&a, &c] {
+        let two = rooms_support::until(120, || async { (moderating(n, &id).await["moderators"].as_array()?.len() == 2).then_some(()) }).await;
+        assert!(two.is_some(), "{} never read the second moderator: {}", n.name, moderating(n, &id).await);
+    }
+    assert_eq!(moderating(&a, &id).await["locks_when_i_leave"], json!(false));
+
+    // The founder leaves, and the group goes on.
+    let (st, l) = a.post(&format!("/v1/communities/{id}/leave"), json!({})).await;
+    assert_eq!(st.as_u16(), 200, "{l}");
+    for n in [&b, &c] {
+        let gone = rooms_support::until(120, || async { (roster_on(n, &id).await.len() == 2).then_some(()) }).await;
+        assert!(gone.is_some(), "{} never read A gone", n.name);
+        let (_, row) = n.get(&format!("/v1/communities/{id}")).await;
+        assert_eq!((&row["locked"], &row["duty_holders"]["moderate"]), (&json!(false), &json!([b_voice])), "{}: {row}", n.name);
+    }
+    let (st, v) = c.post(&format!("/v1/chat/{id}/messages"), json!({ "body": "still here" })).await;
+    assert_eq!(st.as_u16(), 200, "{v}");
+    assert!(reads(&b, &id, "still here", 120).await);
+
+    // The last moderator leaves all the same: what is there stays readable, and
+    // nothing new is taken.
+    assert_eq!(moderating(&b, &id).await["locks_when_i_leave"], json!(true));
+    let (st, l) = b.post(&format!("/v1/communities/{id}/leave"), json!({})).await;
+    assert_eq!(st.as_u16(), 200, "nobody is kept from leaving: {l}");
+    let locked = rooms_support::until(120, || async {
+        let (_, row) = c.get(&format!("/v1/communities/{id}")).await;
+        (row["locked"] == json!(true)).then_some(())
+    })
+    .await;
+    assert!(locked.is_some(), "C never read that nobody moderates: {}", moderating(&c, &id).await);
+    let (st, v) = c.post(&format!("/v1/chat/{id}/messages"), json!({ "body": "hello?" })).await;
+    assert_eq!((st.as_u16(), &v["reason_id"]), (409, &json!("community.locked")), "{v}");
+    let (st, v) = c.post(&format!("/v1/communities/{id}/members"), json!({ "key_id": b.person })).await;
+    assert_eq!((st.as_u16(), &v["reason_id"]), (409, &json!("community.locked")), "{v}");
+    assert!(reads(&c, &id, "still here", 5).await, "it stays readable");
+    let (st, l) = c.post(&format!("/v1/communities/{id}/leave"), json!({})).await;
+    assert_eq!(st.as_u16(), 200, "{l}");
+    let _ = (std::fs::remove_dir_all(&a.home), std::fs::remove_dir_all(&b.home), std::fs::remove_dir_all(&c.home));
+}
+
 /// A opens a chat of two with B's person (POST /v1/chat, introduced).
 async fn open_chat(a: &rooms_support::Node, b: &rooms_support::Node) -> (axum::http::StatusCode, Value) {
     let (_, k) = b.get("/v1/self/device-rows").await;

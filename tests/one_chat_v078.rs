@@ -164,6 +164,108 @@ async fn finding_founds_nothing_and_a_room_of_two_says_so() {
     assert!(read.is_some(), "what he wrote before she came in never reached her");
 }
 
+/// Both sit in one chat, by the answer of either node; its id.
+async fn in_one_chat(a: &rooms_support::Node, b: &rooms_support::Node, not: &[&str]) -> String {
+    let mut last = (json!(null), json!(null));
+    for _ in 0..240 {
+        for n in [a, b] {
+            let _ = n.get("/v1/self/invites").await;
+        }
+        last = (find(a, &b.person).await, find(b, &a.person).await);
+        let id = last.0["community_id"].as_str().unwrap_or_default().to_owned();
+        if last.0["state"] == json!("chat") && last.1["state"] == json!("chat") && last.1["community_id"] == json!(id) && !not.contains(&id.as_str()) {
+            return id;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
+    panic!("they never sat in one chat: {last:?}");
+}
+
+async fn said_in(n: &rooms_support::Node, room: &str, words: &str) -> bool {
+    rooms_support::until(120, || async {
+        let (_, m) = n.get(&format!("/v1/chat/{room}/messages")).await;
+        m["messages"].as_array()?.iter().any(|x| x["body"] == json!(words)).then_some(())
+    })
+    .await
+    .is_some()
+}
+
+/// **A chat of two goes on when its founder has left** (CIRISServer#1126). Nobody
+/// moderates the old room any more and nobody can come into it: whoever writes, or
+/// opens the chat, goes on in a new one, and what was said stays above it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_chat_of_two_goes_on_when_its_founder_has_left() {
+    let _serial = ONE_AT_A_TIME.lock().await;
+    let (a, b) = two(("a1126", "b1126"), (0x7a, 0x7b)).await;
+    let (_, kb) = b.get("/v1/self/device-rows").await;
+    let (st, first) = a.post("/v1/chat", json!({ "key_id": b.person, "introduction": kb["rows_hex"] })).await;
+    assert_eq!(st.as_u16(), 200, "{first}");
+    let old = first["community_id"].as_str().expect("a room").to_owned();
+    rooms_support::until(120, || async {
+        let _ = b.get("/v1/self/invites").await;
+        (find(&b, &a.person).await["state"] == json!("invited_by_them")).then_some(())
+    })
+    .await
+    .expect("the invitation arrives");
+    let (st, open) = b.post("/v1/chat", json!({ "key_id": a.person })).await;
+    assert!(st.is_success(), "{open}");
+    assert_eq!(in_one_chat(&a, &b, &[]).await, old);
+    let (st, v) = a.post(&format!("/v1/chat/{old}/messages"), json!({ "body": "in the first room" })).await;
+    assert!(st.is_success(), "{v}");
+    assert!(said_in(&b, &old, "in the first room").await);
+
+    // Its founder leaves. A look tells the other so and founds nothing.
+    let (st, left) = a.post(&format!("/v1/communities/{old}/leave"), json!({})).await;
+    assert!(st.is_success(), "{left}");
+    let alone = rooms_support::until(120, || async {
+        let _ = b.get("/v1/self/invites").await;
+        let v = find(&b, &a.person).await;
+        (v["state"] == json!("waiting_for_them")).then_some(v)
+    })
+    .await
+    .expect("the one who stayed learns that the founder left");
+    assert_eq!((alone["community_id"].as_str(), &alone["invitation_stands"]), (Some(old.as_str()), &json!(false)), "{alone}");
+    assert_eq!(rows_with(&b, &a.person).await, [old.clone()], "the chat is still in the list");
+
+    // The one who stayed writes on: that begins the new room, and asks the other.
+    let (st, sent) = b.post(&format!("/v1/chat/{old}/messages"), json!({ "body": "are you still there?" })).await;
+    assert!(st.is_success(), "{sent}");
+    let second = sent["community_id"].as_str().expect("a room").to_owned();
+    assert_ne!(second, old, "nobody can come into the old one");
+    assert_eq!(rows_with(&b, &a.person).await, [second.clone()], "one chat with one person");
+    assert!(said_in(&b, &second, "in the first room").await, "what was said before stays above it");
+    let asked = rooms_support::until(120, || async {
+        let _ = a.get("/v1/self/invites").await;
+        (find(&a, &b.person).await["state"] == json!("invited_by_them")).then_some(())
+    })
+    .await;
+    assert!(asked.is_some(), "who left is asked, and not put back: {}", find(&a, &b.person).await);
+    let (st, open) = a.post("/v1/chat", json!({ "key_id": b.person })).await;
+    assert!(st.is_success(), "{open}");
+    assert_eq!(in_one_chat(&a, &b, &[old.as_str()]).await, second);
+    assert!(said_in(&a, &second, "are you still there?").await, "what was written before they came reaches them");
+
+    // The other way round: the founder of this one leaves and opens the chat again.
+    let (st, left) = b.post(&format!("/v1/communities/{second}/leave"), json!({})).await;
+    assert!(st.is_success(), "{left}");
+    rooms_support::until(120, || async {
+        let _ = a.get("/v1/self/invites").await;
+        (find(&a, &b.person).await["state"] == json!("waiting_for_them")).then_some(())
+    })
+    .await
+    .expect("the one who stayed learns that the founder left");
+    let (st, again) = b.post("/v1/chat", json!({ "key_id": a.person })).await;
+    assert!(st.is_success(), "{again}");
+    let third = again["community_id"].as_str().expect("a room").to_owned();
+    assert!(third != second && third != old, "{again}");
+    assert_eq!(in_one_chat(&a, &b, &[old.as_str(), second.as_str()]).await, third, "the other goes over by itself");
+    let (st, v) = a.post(&format!("/v1/chat/{second}/messages"), json!({ "body": "here I am" })).await;
+    assert!(st.is_success(), "{v}");
+    assert_eq!(v["community_id"], json!(third), "an old id is the one chat");
+    assert!(said_in(&b, &third, "here I am").await);
+    let _ = (std::fs::remove_dir_all(&a.home), std::fs::remove_dir_all(&b.home));
+}
+
 /// The chat list grows with the number of people, never with its square
 /// (2026-12-24: every row read the whole list of pairs again: 20 people 206 ms,
 /// 40 people 742 ms, where 0.7.7 took 10 and 20). Judged by the slope, not by a

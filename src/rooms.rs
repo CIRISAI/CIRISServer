@@ -302,6 +302,8 @@ pub use leave::{LeftRoom, Leaving};
 mod connect;
 pub(crate) use connect::{ContactNodeHandler, CONTACT_NODE_KIND};
 pub mod one_chat;
+/// Who moderates a room, and a room nobody moderates (CC 4.5.13).
+pub mod moderators;
 mod pair;
 pub(crate) use pair::{Pair, Standing};
 // 0.7.7: somebody blocked here who says yes to an older invitation.

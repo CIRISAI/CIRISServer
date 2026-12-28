@@ -126,6 +126,9 @@ POST	/v1/communities/{community_id}/join
 POST	/v1/communities/{community_id}/leave
 POST	/v1/communities/{community_id}/members
 DELETE	/v1/communities/{community_id}/members/{key_id}
+GET	/v1/communities/{community_id}/moderators
+POST	/v1/communities/{community_id}/moderators
+POST	/v1/communities/{community_id}/moderators/{attestation_id}/accept
 PUT	/v1/communities/{community_id}/name
 POST	/v1/communities/{id}/changes/assemble
 POST	/v1/communities/{id}/changes/cosign

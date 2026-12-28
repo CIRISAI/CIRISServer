@@ -57,6 +57,10 @@ pub struct Room {
     /// person cannot come in. A room another own device founded is never this:
     /// this device cannot know what that one sent (the fault of 2026-12-23).
     pub gives_way: bool,
+    /// Nobody in it moderates it any more (its founder left): nobody can come
+    /// into it, and the two go on in a new one ([`super::moderators`],
+    /// CIRISServer#1126). It stays the chat until there is one.
+    pub locked: bool,
 }
 
 impl Room {
@@ -141,13 +145,13 @@ fn rank(r: &Room) -> (u64, &str, &str) {
 /// order.
 #[must_use]
 pub fn choose(rooms: &[Room]) -> Choice {
-    if let Some(r) = rooms.iter().filter(|r| r.both()).max_by_key(|r| rank(r)) {
-        let write = rooms.iter().filter(|r| r.usable()).max_by_key(|r| rank(r)).map(|r| r.id.clone());
+    if let Some(r) = rooms.iter().filter(|r| r.both()).max_by_key(|r| (!r.locked, rank(r))) {
+        let write = rooms.iter().filter(|r| r.usable()).max_by_key(|r| (!r.locked, rank(r))).map(|r| r.id.clone());
         return Choice::Chat { id: r.id.clone(), write };
     }
     // Two own devices apart may each have founded one: the lowest id, as the
-    // race with the other person is settled.
-    match rooms.iter().filter(|r| r.mine).min_by_key(|r| r.id.as_str()) {
+    // race with the other person is settled. Nobody can come into a locked one.
+    match rooms.iter().filter(|r| r.mine).min_by_key(|r| (r.locked, r.id.as_str())) {
         Some(r) => Choice::Half { id: r.id.clone() },
         None => Choice::None,
     }
@@ -193,21 +197,23 @@ impl Accept {
 /// - This person's own room waits for them: the LOWER id is kept on both sides,
 ///   the rule of 0.7.7, because a contact on an older release hides the other
 ///   one on their side. Only a room they cannot come into gives way
-///   ([`Room::gives_way`]), or the two would wait for each other for ever.
+///   ([`Room::gives_way`], [`Room::locked`]), or the two would wait for each
+///   other for ever.
 /// - Otherwise: yes.
 #[must_use]
 pub fn may_accept(id: &str, founded_at_ms: Option<u64>, sat_together_at_ms: Option<u64>, rooms: &[Room]) -> Accept {
     let others = || rooms.iter().filter(|r| r.id != id);
-    if others().any(Room::both) {
+    if others().any(|r| r.both() && !r.locked) {
         return match (founded_at_ms, sat_together_at_ms) {
             (Some(founded), Some(sat)) if founded > sat => Accept::Yes,
             (Some(_), Some(_)) => Accept::LostTheRace,
             _ => Accept::NotYet,
         };
     }
-    let own = others().filter(|r| r.mine).min_by_key(|r| (r.gives_way, r.id.as_str()));
+    let shut = |r: &Room| r.gives_way || r.locked;
+    let own = others().filter(|r| r.mine).min_by_key(|r| (shut(r), r.id.as_str()));
     match own {
-        Some(r) if !r.gives_way && r.id.as_str() < id => Accept::OursIsKept,
+        Some(r) if !shut(r) && r.id.as_str() < id => Accept::OursIsKept,
         _ => Accept::Yes,
     }
 }
@@ -220,12 +226,13 @@ pub fn said(rooms: &[Room]) -> String {
     v.iter()
         .map(|r| {
             format!(
-                "{}[{}{}{}{}]",
+                "{}[{}{}{}{}{}]",
                 crate::connect_requests::short(&r.id),
                 if r.mine { "me" } else { "-" },
                 if r.theirs { "+them" } else { "" },
                 if r.own_device_says_both { "+own-device-says-both" } else { "" },
                 if r.gives_way { " no-invitation-of-ours-stands" } else { "" },
+                if r.locked { " no-moderator" } else { "" },
             )
         })
         .collect::<Vec<_>>()
@@ -237,7 +244,7 @@ mod tests {
     use super::*;
 
     fn room(id: &str, at: u64) -> Room {
-        Room { id: id.into(), founded_at_ms: Some(at), founding: format!("row-{id}"), mine: true, theirs: true, own_device_says_both: false, gives_way: false }
+        Room { id: id.into(), founded_at_ms: Some(at), founding: format!("row-{id}"), mine: true, theirs: true, own_device_says_both: false, gives_way: false, locked: false }
     }
     fn half(id: &str, at: u64) -> Room {
         Room { theirs: false, ..room(id, at) }
@@ -354,6 +361,30 @@ mod tests {
 
     /// A room this person is no longer in is not the chat, and does not stand
     /// in the way of a new one.
+    /// The founder left, and the one who stayed sits in a room nobody can come
+    /// into any more (CIRISServer#1126), whichever id is the lower.
+    #[test]
+    fn a_room_without_a_moderator_gives_way_to_a_new_one() {
+        for (old, new) in [("a", "b"), ("b", "a")] {
+            let locked = Room { locked: true, ..half(old, 10) };
+            assert_eq!(choose(std::slice::from_ref(&locked)), Choice::Half { id: old.into() }, "it stays the chat until there is another");
+            // Whoever left opens the chat: their new room is accepted.
+            assert_eq!(may_accept(new, Some(20), None, std::slice::from_ref(&locked)), Accept::Yes);
+            // Whoever stayed did: the new one waits for the other.
+            assert_eq!(choose(&[locked.clone(), half(new, 20)]), Choice::Half { id: new.into() });
+            assert_eq!(choose(&[locked.clone(), room(new, 20)]), chat(new));
+            // Both still sit in it and nobody moderates: the same.
+            let both = Room { locked: true, ..room(old, 10) };
+            assert_eq!(choose(std::slice::from_ref(&both)), chat(old));
+            assert_eq!(may_accept(new, Some(20), Some(30), std::slice::from_ref(&both)), Accept::Yes);
+            assert_eq!(choose(&[both, room(new, 5)]), chat(new), "whatever the clocks say");
+        }
+        // Both opened one at the same moment: the lower is kept, on both sides.
+        let locked = Room { locked: true, ..half("a", 10) };
+        assert_eq!(may_accept("c", Some(21), None, &[locked.clone(), half("b", 20)]), Accept::OursIsKept);
+        assert_eq!(may_accept("b", Some(20), None, &[half("c", 21)]), Accept::Yes);
+    }
+
     #[test]
     fn a_room_left_is_nothing() {
         let left = Room { mine: false, ..room("a", 100) };

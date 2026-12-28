@@ -92,6 +92,13 @@ impl Pair {
         }
     }
 
+    /// The chat is a room nobody moderates ([`Room::locked`]): whoever wants to
+    /// write goes on in a new one.
+    #[must_use]
+    pub(crate) fn is_locked(&self) -> bool {
+        self.id().is_some_and(|id| self.rooms.iter().any(|r| r.facts.id == id && r.facts.locked))
+    }
+
     /// Both sit in the chat and this device can use a room of it.
     #[must_use]
     pub(crate) fn usable(&self) -> bool {
@@ -414,6 +421,7 @@ impl RoomsHost {
             theirs: false,
             own_device_says_both: false,
             gives_way: false,
+            locked: false,
         };
         // A room left on this device is nothing here, whatever its rows say
         // and whatever another device said before.
@@ -443,6 +451,7 @@ impl RoomsHost {
             // later device's key is a further key of the voice).
             let here = voice.as_ref().is_some_and(|k| k.of_voice.is_none()) && me.as_ref().is_some_and(|k| v.founders.contains(k));
             facts.gives_way = weigh && here && facts.mine && !facts.theirs && !self.an_invitation_of_ours_stands(group).await?;
+            facts.locked = v.private && self.is_locked(v).await;
         }
         if facts.mine && facts.theirs {
             // The rows are here: no word is needed any more. Read before it is

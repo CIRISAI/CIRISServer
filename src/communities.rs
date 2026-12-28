@@ -198,6 +198,51 @@ pub(crate) async fn room_as_chat_member(st: &ChatState, owner: &Owner, id: &str)
     member_of(st, owner, id, true).await
 }
 
+/// [`room_as_chat_member`] for something new to be written into it. A room nobody
+/// moderates any more takes nothing (CC 4.5.13): a chat of two goes on in a new
+/// room, begun here and now with an invitation to the other (CIRISServer#1126), a
+/// group says why.
+async fn room_to_write_in(st: &ChatState, owner: &Owner, pen: &Writer, id: &str) -> Result<RoomView, Response> {
+    let room = room_as_chat_member(st, owner, id).await?;
+    if !st.rooms.is_locked(&room).await {
+        return Ok(room);
+    }
+    let Some(other) = st.rooms.pair_with(&room.group).await else { return Err(locked(&room)) };
+    let ask = crate::connect_requests::Ask {
+        owner: owner.key_id.clone(),
+        person: other,
+        request_id: format!("write-{}", crate::connect_requests::short(&room.group)),
+        introduction: Vec::new(),
+        pen: Some(pen.clone()),
+    };
+    let mut joined = crate::connect_requests::start_apart(&st.rooms, ask).await.map_err(answer)?;
+    let until = tokio::time::Instant::now() + crate::connect_requests::ROOM_WAIT;
+    let old = room.group.as_str();
+    let new_room = |p: &crate::connect_requests::Progress| p.rec.stage.over() || p.rec.community_id.as_deref().is_some_and(|c| c != old);
+    let p = crate::connect_requests::wait(&mut joined, until, new_room).await;
+    if let Some(new) = p.rec.community_id.as_deref().filter(|n| *n != old) {
+        if let Some(new) = st.rooms.view(new).await.map_err(answer)? {
+            return Ok(new);
+        }
+    }
+    // Asked again: the app keeps the message and sends it once more.
+    Err(refuse(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "connect.still_preparing",
+        "This chat is still being prepared on this device. Try again in a moment.",
+    ))
+}
+
+/// 409 `community.locked`: final, there is nothing to wait for.
+fn locked(room: &RoomView) -> Response {
+    tracing::info!(room = %crate::connect_requests::short(&room.group), "a group without a moderator takes nothing new");
+    refuse(
+        StatusCode::CONFLICT,
+        rooms::moderators::LOCKED,
+        "Nobody can write here right now, because this group has no moderator. You can still read everything.",
+    )
+}
+
 /// 403 `chat.not_a_member`, in the client's words.
 fn not_a_chat_member(id: &str) -> Response {
     crate::auth::refusal::refuse_detail(
@@ -389,6 +434,10 @@ async fn room_json_as(st: &ChatState, room: &RoomView, owner: &Owner, me: Option
     let mut lies_in: Vec<&str> = vec![room.group.as_str()];
     lies_in.extend(pair.iter().flat_map(|p| &p.rooms).map(|r| r.facts.id.as_str()).filter(|id| *id != room.group));
     let last_message_at = st.rooms.last_message_at(&lies_in).await.map(rfc3339);
+    // A chat of two is never locked for its reader: it goes on in a new room.
+    let group = pair.is_none() && room.name.as_deref() != Some(SELF_ROOM_NAME);
+    let duties = if group { st.rooms.duties_now(room).await } else { room.duty_holders.clone() };
+    let locked = group && st.rooms.is_locked(room).await;
     serde_json::json!({
         "community_id": room.group,
         // When the last message or file came in, for a list with the newest
@@ -452,7 +501,10 @@ async fn room_json_as(st: &ChatState, room: &RoomView, owner: &Owner, me: Option
             m
         }).collect::<Vec<_>>(),
         "roles": roles,
-        "duty_holders": room.duty_holders,
+        // Who holds a duty now, and not who the founding names.
+        "duty_holders": duties,
+        // Nobody moderates it: it is read only until somebody does (CC 4.5.13).
+        "locked": locked,
         // How many members must sign to remove one member, asked of the
         // kernel's own count (never re-derived here); null when no removal
         // can conclude (fewer than two other members).
@@ -717,6 +769,9 @@ async fn invite(
     if room.name.as_deref() == Some(SELF_ROOM_NAME) {
         return refuse(StatusCode::CONFLICT, "community.self_room_private", "Your notes and files stay yours: nobody can be invited to them.");
     }
+    if st.rooms.is_locked(&room).await {
+        return refuse(StatusCode::CONFLICT, rooms::moderators::LOCKED, "Nobody can be invited right now, because this group has no moderator.");
+    }
     // CIRISServer#1072 (CSD-103, CSD-106 R3): the two refusals the app's
     // cards key on. Someone already in the room is not invited again; a
     // person is added only from the adder's contacts (CC 2.6.8: a contact is
@@ -933,6 +988,94 @@ async fn leave_community(State(st): State<ChatState>, headers: HeaderMap, Path(i
         Err(r) => return r,
     };
     leave_as(&st, &headers, &owner, &id).await
+}
+
+/// `GET /v1/communities/{id}/moderators`: who moderates the group, what is
+/// offered, and whether it is locked once the reader leaves (CIRISServer#1111).
+/// The app says so before a last moderator goes, and offers to name another; it
+/// never keeps anybody from leaving (CC 4.5.13).
+async fn read_moderators(State(st): State<ChatState>, headers: HeaderMap, Path(id): Path<String>) -> Response {
+    let owner = match reader(&st, &headers).await {
+        Ok(o) => o,
+        Err(r) => return r,
+    };
+    let room = match room_as_member(&st, &owner, &id).await {
+        Ok(r) => r,
+        Err(r) => return r,
+    };
+    let me = match st.rooms.speaker(&room, &owner.key_id).await {
+        Ok(m) => m,
+        Err(r) => return answer(r),
+    };
+    match st.rooms.moderators(&room).await {
+        Ok(m) => {
+            let mine = |k: &String| Some(k) == me.as_ref();
+            Json(serde_json::json!({
+                "community_id": room.group,
+                "moderators": m.now,
+                "i_moderate": m.now.iter().any(mine),
+                "locked": m.locked,
+                "locks_when_i_leave": m.now.len() == 1 && m.now.iter().any(mine) && room.roster.len() > 1,
+                "offers": m.offers.iter().map(|o| serde_json::json!({
+                    "attestation_id": rooms::hex_of(&o.row),
+                    "key_id": o.to,
+                    "to_me": mine(&o.to),
+                    "offered_by": o.by,
+                    "accepted": o.accepted,
+                })).collect::<Vec<_>>(),
+            }))
+            .into_response()
+        }
+        Err(r) => answer(r),
+    }
+}
+
+/// `POST /v1/communities/{id}/moderators` `{"key_id": …}`: a moderator asks a
+/// member (their key in the group) to moderate it, too. Theirs once they accept.
+async fn offer_moderating(State(st): State<ChatState>, headers: HeaderMap, Path(id): Path<String>, body: axum::body::Bytes) -> Response {
+    #[derive(Deserialize)]
+    struct Offer {
+        key_id: String,
+    }
+    let (owner, pen) = match writer(&st, &headers).await {
+        Ok(x) => x,
+        Err(r) => return r,
+    };
+    let req: Offer = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(e) => return malformed(format!("expected {{\"key_id\": \"…\"}}: {e}")),
+    };
+    let room = match room_as_member(&st, &owner, &id).await {
+        Ok(r) => r,
+        Err(r) => return r,
+    };
+    if st.rooms.pair_with(&room.group).await.is_some() {
+        return refuse(StatusCode::CONFLICT, "community.pair_room_fixed", "A chat of two needs no second moderator.");
+    }
+    match st.rooms.offer_duty(&room, &pen, req.key_id.trim()).await {
+        Ok(row) => Json(serde_json::json!({ "community_id": room.group, "attestation_id": rooms::hex_of(&row), "key_id": req.key_id.trim() })).into_response(),
+        Err(r) => answer(r),
+    }
+}
+
+/// `POST /v1/communities/{id}/moderators/{attestation_id}/accept`: the reader
+/// accepts. `i_moderate` is false while more moderators have to agree.
+async fn accept_moderating(State(st): State<ChatState>, headers: HeaderMap, Path((id, row)): Path<(String, String)>) -> Response {
+    let (owner, pen) = match writer(&st, &headers).await {
+        Ok(x) => x,
+        Err(r) => return r,
+    };
+    let room = match room_as_member(&st, &owner, &id).await {
+        Ok(r) => r,
+        Err(r) => return r,
+    };
+    let Some(rid) = rooms::row_of_hex(&row) else {
+        return refuse(StatusCode::NOT_FOUND, "community.no_such_offer", "That offer isn't there any more.");
+    };
+    match st.rooms.accept_duty(&room, &pen, &rid).await {
+        Ok(now) => Json(serde_json::json!({ "community_id": room.group, "attestation_id": row, "i_moderate": now })).into_response(),
+        Err(r) => answer(r),
+    }
 }
 
 /// A public room's open door: the caller asks a founder's node to seat them
@@ -1237,7 +1380,7 @@ async fn find_chat(st: &ChatState, owner: &Owner, other: &str) -> Response {
         }
         if let rooms::one_chat::Choice::Half { id } = &pair.choice {
             let mut v = found("waiting_for_them", Some(id));
-            let gives_way = pair.rooms.iter().any(|r| r.facts.id == *id && r.facts.gives_way);
+            let gives_way = pair.rooms.iter().any(|r| r.facts.id == *id && (r.facts.gives_way || r.facts.locked));
             v["invitation_stands"] = serde_json::json!(!gives_way);
             return Json(v).into_response();
         }
@@ -1425,7 +1568,7 @@ async fn send_message(
             "Only plain text messages are supported. That content type was refused.",
         );
     }
-    let room = match room_as_chat_member(&st, &owner, &id).await {
+    let room = match room_to_write_in(&st, &owner, &pen, &id).await {
         Ok(r) => r,
         Err(r) => return r,
     };
@@ -1852,7 +1995,7 @@ async fn upload_file(
             ),
         );
     }
-    let room = match room_as_chat_member(&st, &owner, &id).await {
+    let room = match room_to_write_in(&st, &owner, &pen, &id).await {
         Ok(r) => r,
         Err(r) => return r,
     };
@@ -2533,6 +2676,8 @@ pub(crate) fn routes() -> Router<ChatState> {
             delete(remove_member),
         )
         .route("/v1/communities/{community_id}/leave", post(leave_community))
+        .route("/v1/communities/{community_id}/moderators", get(read_moderators).post(offer_moderating))
+        .route("/v1/communities/{community_id}/moderators/{attestation_id}/accept", post(accept_moderating))
         .route("/v1/communities/{community_id}/join", post(join_community))
         .route("/v1/chat", post(start_chat))
         .route(
