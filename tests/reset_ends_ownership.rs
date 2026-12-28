@@ -457,13 +457,13 @@ async fn the_contacts_node_given_the_withdrawal_lets_the_binding_go() {
 
     let signed = ends::sign_ends(&t, &alice, &node).await.expect("sign").expect("owned");
     assert!(signed.bindings.contains(&addressed.hex()), "the addressed binding is ended too");
-    // Bob's node receives the withdrawal (and nothing at `self` of alice's
-    // own: the revocation of her self binding is not addressed to him).
+    // Bob's node receives the withdrawal addressed to him, and not the one of
+    // her binding at `self`, which goes to her own nodes alone (0.7.11).
     let withdrawal = signed
         .statements
         .iter()
         .filter_map(|h| hex::decode(h).ok())
-        .find(|st| ciris_persist::ask::rows::decode_statement(st).is_ok_and(|r| r.row_type == "withdraws"))
+        .find(|st| ciris_persist::ask::rows::decode_statement(st).is_ok_and(|r| r.row_type == "withdraws" && r.payload.get_text("for_key_id").is_some()))
         .expect("the addressed binding is withdrawn, not revoked");
     bob_node.put_edition2_statement(&withdrawal, None).await.expect("bob's node takes the withdrawal");
     assert_eq!(contacts_count(&bob_node, &a).await, 0, "bob's node no longer counts the binding as alice's");
