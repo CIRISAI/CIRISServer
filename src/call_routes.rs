@@ -339,6 +339,11 @@ pub struct Joined {
     inside: AtomicBool,
     /// What the socket was told about being stranded ([`stranded_step`]).
     stranded: StdMutex<StrandedState>,
+    /// This device answered a ring for the call: somebody was in it.
+    rung: bool,
+    /// It waited, and is in the call's group now, by somebody in it or by its own
+    /// place there from before.
+    in_group: AtomicBool,
     /// The last sign of anybody else in this call: they joined, answered, or a leg
     /// to them came up. Kept over a "Rejoin".
     heard: StdMutex<std::time::Instant>,
@@ -1809,6 +1814,12 @@ impl Calls {
                 // two people in two calls).
                 Some(j) if j.call_id != probed => return Some(self.join_view(&j, true).await),
                 Some(j) if j.was_answered() => break Some(j),
+                // In its group, and with a leg to somebody in it: an older member
+                // says nothing.
+                Some(j) if j.in_group.load(Ordering::Acquire) && !j.others_present().is_empty() => {
+                    j.mark_answered();
+                    break Some(j);
+                }
                 // They said that they are in no call (`call_ring::NOT_IN`):
                 // nobody is in this one.
                 Some(j) if j.nobody_in_it(&others, &own) => {
@@ -2098,6 +2109,8 @@ impl Calls {
             not_in: StdMutex::default(),
             inside: AtomicBool::new(false),
             stranded: StdMutex::new(StrandedState::new(std::time::Instant::now())),
+            rung: answering.is_some(),
+            in_group: AtomicBool::new(false),
             heard: StdMutex::new(back.as_ref().map_or_else(std::time::Instant::now, |l| l.heard)),
         });
         j.limits_changed(|_| ());
@@ -2288,11 +2301,18 @@ impl Calls {
                 j.events.put(Some("waiting".into()), json!({ "type": "call_waiting", "cause": cause }));
             }
             WireEvent::Started { .. } => {
-                // Whoever waited was let in, and only somebody in the call does
-                // that.
+                // Whoever answered a ring and waited was let in, and only somebody
+                // in the call does that. A device that comes into a call it was in
+                // before finds its own old place in the group, with nobody there:
+                // after a restart, "call" led into the last call, long empty, and
+                // rang nobody (Agent, 2026-12-28). There a leg says it, or a word.
                 if lock(&j.waiting).take().is_some() {
-                    j.mark_answered();
-                    j.heard_inside();
+                    if j.rung {
+                        j.mark_answered();
+                        j.heard_inside();
+                    } else {
+                        j.in_group.store(true, Ordering::Release);
+                    }
                 }
                 j.events.put(Some("waiting".into()), json!({ "type": "call_started" }));
                 // Let into the call's group: this join is complete.
