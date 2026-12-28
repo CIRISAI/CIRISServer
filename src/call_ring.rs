@@ -1162,7 +1162,7 @@ impl Calls {
                 if why == "answered" {
                     match self.current(&room) {
                         Some(j) if j.call_id() == call_id => {
-                            j.mark_answered();
+                            j.answered_from(from.address());
                             j.heard_inside();
                         }
                         // They came to a call this node has given up: they hear
@@ -1423,6 +1423,10 @@ impl Calls {
         ring: Wire,
     ) {
         let started = Instant::now();
+        // The stay in the call that rang. Whoever leaves and comes back ("Rejoin")
+        // asks anew who is in it: an answer to this ring is an old word there.
+        let stay = self.current(&room);
+        let same_stay = |j: &Arc<crate::call_routes::Joined>| stay.as_ref().is_some_and(|s| Arc::ptr_eq(s, j));
         // When each target's latest ring envelope was sent, and the targets
         // whose ring was delivered at least once.
         let mut sent_at: HashMap<String, Instant> = to.iter().map(|d| (d.key.clone(), started)).collect();
@@ -1449,7 +1453,9 @@ impl Calls {
                 break ("cancelled", None);
             }
             if let Some(a) = answered {
-                j.mark_answered();
+                if same_stay(&j) {
+                    j.mark_answered();
+                }
                 break ("answered", Some(a));
             }
             // A member that joined without hearing the ring (it pressed call
@@ -1472,7 +1478,9 @@ impl Calls {
             if let Some(voice) = leg {
                 // `joined_by` is a room key: the voice the book holds for the
                 // linked node (seated only through an opened binding).
-                j.mark_answered();
+                if same_stay(&j) {
+                    j.mark_answered();
+                }
                 break ("answered", voice.map(|v| (v, None)));
             }
             self.read_outcomes(&room);

@@ -328,6 +328,8 @@ pub struct Joined {
     /// the answer). A call somebody answered does not give way to the
     /// room's other live call.
     answered: AtomicBool,
+    /// The device that said so last, by its room key.
+    answered_by: StdMutex<Option<String>>,
     /// Joined from the room's call row and still asking who is in it
     /// ([`Calls::join`]): until a member answers, nobody is known to be in it.
     probing: AtomicBool,
@@ -402,6 +404,14 @@ impl Joined {
 
     fn heard_somebody(&self) {
         *lock(&self.heard) = std::time::Instant::now();
+    }
+
+    /// A member said that they are in this call, from the device with the room key
+    /// `key`.
+    pub(crate) fn answered_from(&self, key: &str) {
+        lock(&self.not_in).1.remove(key);
+        *lock(&self.answered_by) = Some(key.to_owned());
+        self.mark_answered();
     }
 
     /// Whether a member answered this call.
@@ -551,8 +561,15 @@ impl Joined {
         self.inside.swap(false, Ordering::AcqRel)
     }
 
-    /// A device (by its room key) said that it is not in this call.
+    /// A device (by its room key) said that it is not in this call: any more, where
+    /// it had said that it is.
     pub(crate) fn said_not_in(&self, key: &str) {
+        let mut by = lock(&self.answered_by);
+        if by.as_deref() == Some(key) {
+            *by = None;
+            self.answered.store(false, Ordering::Release);
+        }
+        drop(by);
         let mut n = lock(&self.not_in);
         n.0.get_or_insert_with(std::time::Instant::now);
         n.1.insert(key.to_owned());
@@ -1727,8 +1744,11 @@ impl Calls {
         let (others, own) = self.who_could_be_in(room, &j).await;
         let deadline = tokio::time::Instant::now() + if linked { ROW_JOIN_PROBE } else { std::time::Duration::from_secs(1) };
         loop {
-            if self.give_ways.in_flight(room) || !self.serves(&j) || j.was_answered() {
+            if self.give_ways.in_flight(room) || !self.serves(&j) {
                 return true;
+            }
+            if j.was_answered() {
+                break;
             }
             if j.nobody_in_it(&others, &own) {
                 return false;
@@ -1739,7 +1759,7 @@ impl Calls {
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
         let pair = matches!(self.rooms.view(room).await, Ok(Some(v)) if v.roster.len() <= 2);
-        if linked && !pair {
+        if linked && !pair && !j.was_answered() {
             return false;
         }
         if let Some(me) = self.self_arc() {
@@ -1752,8 +1772,8 @@ impl Calls {
     /// are taken off the call, and the next press calls them.
     async fn gone_after_all(self: Arc<Self>, j: Arc<Joined>, others: BTreeSet<String>, own: BTreeSet<String>) {
         let until = tokio::time::Instant::now() + HEARD_WITHIN;
-        while tokio::time::Instant::now() < until && self.serves(&j) && !j.was_answered() && j.others_present().is_empty() {
-            if j.nobody_in_it(&others, &own) {
+        while tokio::time::Instant::now() < until && self.serves(&j) && j.others_present().is_empty() {
+            if !j.was_answered() && j.nobody_in_it(&others, &own) {
                 tracing::info!(room = %j.room, "call: the others say that they are not in the call this device came back into");
                 for n in j.other_devices() {
                     self.attendee_gone(&j.room, &j, &n).await;
@@ -2111,6 +2131,7 @@ impl Calls {
             stranded: StdMutex::new(StrandedState::new(std::time::Instant::now())),
             rung: answering.is_some(),
             in_group: AtomicBool::new(false),
+            answered_by: StdMutex::new(None),
             heard: StdMutex::new(back.as_ref().map_or_else(std::time::Instant::now, |l| l.heard)),
         });
         j.limits_changed(|_| ());
