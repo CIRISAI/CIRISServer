@@ -86,6 +86,7 @@ pub(crate) struct OwnDevices {
     /// Every live key of the list, the person's first key among them.
     pub live: BTreeSet<String>,
     /// Keys that were on the list and are not any more.
+    #[allow(dead_code)] // read by the removal of a device, which waits for persist 63.9.0
     pub ended: BTreeSet<String>,
     /// Node to device key ([`pair`]).
     pub on: BTreeMap<String, String>,
