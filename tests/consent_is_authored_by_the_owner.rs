@@ -38,7 +38,7 @@ fn seed(label: &str, n: u8) -> [u8; 32] {
 /// v59 (CIRISPersist#1103) refuses any other shape at registration.
 fn derived_id(alias: &str) -> String {
     let ed = SigningKey::from_bytes(&seed(alias, 1));
-    ciris_verify_core::fedcode::derive_key_id(alias, ed.verifying_key().as_bytes())
+    ciris_persist::federation::key_id::derive_key_id(alias, ed.verifying_key().as_bytes())
 }
 
 fn signer_for(alias: &str) -> LocalSigner {

@@ -29,6 +29,10 @@ on:
         description: "Publish to PyPI (true) or build+conformance only (false)"
         type: boolean
         default: false
+      platforms:
+        description: "Platform legs to build: all, or a comma list of linux,macos,windows,android,sdist (a preview for one platform). Publishing needs all."
+        type: string
+        default: all
 
 permissions:
   contents: read
@@ -49,6 +53,9 @@ jobs:
   # (upstream + CI saves); the server layer compiles + saves on this tag.
   build:
     uses: ./.github/workflows/build-wheels.yml
+    # A tag push carries no inputs, so it builds everything.
+    with:
+      platforms: ${{ inputs.platforms || 'all' }}
     # secrets: inherit is LOAD-BEARING, not boilerplate. build-wheels.yml is a
     # reusable workflow, and a called workflow receives NO secrets from its
     # caller unless they are inherited or mapped explicitly. Without this line
@@ -80,8 +87,14 @@ jobs:
       - id: extract
         run: python3 tools/substrate_pin_overrides.py --github >> "$GITHUB_OUTPUT" && grep '^json=' "$GITHUB_OUTPUT"
 
+  # 0.6.0 (Eric, 2026-12-06): OFF. CIRISConformance's cohabitation suite is
+  # shaped for 0.5 (it pip-installs ciris-edge and ciris-persist as separate
+  # Python packages; in 0.6 both are built into the server wheel), so it
+  # cannot install against a 0.6 wheel. Restore once the suite has a 0.6
+  # shape (CIRISServer issue: restore the conformance gate).
   conformance-gate:
     name: cohabitation gate (linux-x86_64 × ${{ matrix.backend }})
+    if: false
     needs: [build, substrate-pins]
     strategy:
       fail-fast: true
@@ -99,9 +112,10 @@ jobs:
   # ── Publish to PyPI via Trusted Publishing (OIDC) ──────────────────────────
   publish:
     name: publish to PyPI
-    needs: [build, conformance-gate]
+    needs: [build]
     runs-on: ubuntu-latest
-    if: startsWith(github.ref, 'refs/tags/') || inputs.publish
+    # Publishing a partial set would put a release on PyPI missing platforms.
+    if: startsWith(github.ref, 'refs/tags/') || (inputs.publish && (inputs.platforms == 'all' || inputs.platforms == ''))
     environment: pypi
     permissions:
       id-token: write   # OIDC token for Trusted Publishing — no stored secret

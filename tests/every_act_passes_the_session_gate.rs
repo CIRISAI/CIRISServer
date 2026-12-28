@@ -106,17 +106,10 @@ fn every_gated_act_calls_the_session_gate_first() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
-/// The re-wrap door has exactly two callers: the gated loop pass, and
-/// `auth::occurrence::bind_occurrence_core` — which wraps self DEKs to an
-/// occurrence bound ON THIS DEVICE (the person's own `POST /v1/self/occurrence`,
-/// the portable-occurrence doors, and this node's own actor occurrence at
-/// boot): the device doing its own binding, never a reaction to a sibling's
-/// row (FSD §2.2 / §2.3). A third, also §2.3: `add_device`'s `approve`, the
-/// owner consenting on THIS device to a new device's occurrence
-/// (`FSD/ADD_DEVICE.md`). A fourth, the same §2.3 act: `portable_occurrence`'s
-/// associate, which since CIRISServer#805 records the device's roster row signed
-/// by the identity it opened on THIS device and re-wraps there itself, rather
-/// than through `bind_occurrence_core`'s unsigned local bind.
+/// The re-wrap door has two callers: the gated loop pass, and `add_device`'s
+/// `approve`, the owner consenting on THIS device to a new device's occurrence
+/// (`FSD/ADD_DEVICE.md`, FSD/SESSION_CLAIMS.md §2.3). The doors that bound an
+/// occurrence from a 0.5 signed request are gone (persist 63).
 #[test]
 fn the_rewrap_door_has_no_ungated_loop_caller() {
     let mut callers = Vec::new();
@@ -145,9 +138,7 @@ fn the_rewrap_door_has_no_ungated_loop_caller() {
         .iter()
         .filter(|c| {
             !c.starts_with("self_rewrap.rs:")
-                && !c.starts_with("occurrence.rs:")
                 && !c.starts_with("add_device.rs:")
-                && !c.starts_with("portable_occurrence.rs:")
         })
         .collect();
     assert!(

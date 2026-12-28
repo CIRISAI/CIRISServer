@@ -13,12 +13,6 @@ const SIGNED_BYTES: &[(&str, &str)] = &[
         "src/attest.rs",
         "the door itself, and re-opening signed rows",
     ),
-    ("src/accord.rs", "the founders' signed genesis body"),
-    ("src/auth/attestation.rs", "an envelope the caller signed"),
-    (
-        "src/mesh_config_surface.rs",
-        "reads back rows already typed",
-    ),
 ];
 
 fn scan(dir: &Path, found: &mut Vec<String>) {
@@ -50,8 +44,11 @@ fn only_signed_bytes_skip_the_envelope_door() {
         strays.is_empty(),
         "these type an envelope without `attest::envelope_core`: {strays:?}"
     );
+    // 0.7.2: the other typed sites (the accord genesis body, a caller-signed
+    // attestation, mesh config read-back) went with persist 63's deleted doors;
+    // the door itself is what is left, and the scan must still see it.
     assert!(
-        found.len() >= 2,
-        "the scan found almost nothing, so this gate proves nothing: {found:?}"
+        found.iter().any(|p| p.ends_with("src/attest.rs")),
+        "the scan did not find the door itself, so this gate proves nothing: {found:?}"
     );
 }

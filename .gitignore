@@ -41,3 +41,4 @@ python/ciris_server/_native*.so
 /secrets/
 /keys/
 /identity/
+python/ciris_server/libciris_tpm_plugin.so
