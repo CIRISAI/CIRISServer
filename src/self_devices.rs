@@ -805,7 +805,7 @@ async fn as_todays_rows_have_it(st: &SelfState, caller: &OwnerCaller, node: &str
 
 /// A 4xx with a reason of its own: app 0.8.2 shows the sentence then, and takes
 /// anything else for "no answer came back".
-fn not_yet(key: &str) -> Response {
+pub(crate) fn not_yet(key: &str) -> Response {
     refuse_with(
         StatusCode::CONFLICT,
         "self.device_removal_not_yet",

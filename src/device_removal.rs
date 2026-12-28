@@ -36,6 +36,13 @@ use serde_json::json;
 use crate::auth::refusal::refuse;
 use crate::contacts_chat::{require_owner, ChatState};
 
+/// **Whether this version takes a device off.** It does not (CIRISServer#1157):
+/// a device has a key in each private room besides its place on the person's
+/// list, and with two devices that key cannot be ended before persist 63.9.0. It
+/// would go on reading while the app calls it removed. So a press signs nothing
+/// and is told so, and a removal that 0.7.10 began goes no further here.
+const OFFERED: bool = false;
+
 /// The most steps one press signs (ask, then a waiting row at most).
 const STEPS_PER_PRESS: usize = 3;
 /// How often the open requests of this device are looked at, besides after
@@ -172,6 +179,9 @@ pub(crate) async fn remove(State(st): State<ChatState>, headers: HeaderMap, Path
     };
     if owner.caller.actor.is_some() {
         return refuse(StatusCode::FORBIDDEN, "device.removal_delegated", "Only you can remove one of your devices.");
+    }
+    if !OFFERED {
+        return crate::self_devices::not_yet(key.trim());
     }
     match advance(&st, &owner.key_id, key.trim(), true).await {
         Ok(v) => {
@@ -314,7 +324,7 @@ pub(crate) fn spawn_removals(st: ChatState) -> tokio::task::JoinHandle<()> {
         loop {
             let pending: Vec<(String, String)> =
                 open().lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().cloned().collect();
-            for (person, target) in pending {
+            for (person, target) in pending.into_iter().filter(|_| OFFERED) {
                 match advance(&st, &person, &target, false).await {
                     Ok(v) if v["state"] == "removed" || v["state"] == "objected" => {
                         tracing::info!(target, state = %v["state"], "device removal: over");
