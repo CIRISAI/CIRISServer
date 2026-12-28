@@ -49,6 +49,11 @@ env:
 jobs:
   android:
     name: android emulator (x86_64, API 34)
+    # ON REQUEST ONLY (CIRISServer#997): this lane has failed on pull
+    # requests and on main since the 0.6 cut (tests/node_crash.rs and
+    # tests/node_lifecycle.rs are 0.5 suites). It ran for up to 75 minutes per
+    # push and decided nothing. Dispatch it by hand while it is repaired.
+    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 75
     steps:

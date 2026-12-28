@@ -33,10 +33,16 @@
 //!
 //! **Its own OS thread**, not a tokio task: a read storm starves the runtime's
 //! workers, which is exactly when the monitor must still run.
+//!
+//! **0.6 rev 21**: ported from 0.5. The verdict goes to
+//! [`crate::edge_hooks::report_pressure`], which holds it and feeds rev 20's
+//! [`crate::edge_hooks::PressureSink`]. On edge 47.0.0 no sink is bound (the
+//! mesh has no `set_load_pressure`, `EDGE-47.0.1`), so the verdict is held and
+//! logged; on the 47.0.1 pin `edge_hooks::register_mesh` binds the mesh's
+//! ladder and this monitor drives it unchanged.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 /// How often the host is sampled.
@@ -46,34 +52,7 @@ pub const WINDOW: usize = 5;
 /// How long a level must stay below its threshold before it is left.
 pub const COOLDOWN: Duration = Duration::from_secs(30);
 
-/// How loaded the host is — the value edge's `set_load_pressure` takes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum LoadPressure {
-    /// Within budget: full operation.
-    Normal,
-    /// Over a warning threshold.
-    Warning,
-    /// Over a critical threshold.
-    Critical,
-}
-
-impl LoadPressure {
-    #[must_use]
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Normal => "normal",
-            Self::Warning => "warning",
-            Self::Critical => "critical",
-        }
-    }
-    fn from_u8(v: u8) -> Self {
-        match v {
-            2 => Self::Critical,
-            1 => Self::Warning,
-            _ => Self::Normal,
-        }
-    }
-}
+pub use crate::edge_hooks::LoadPressure;
 
 /// One resource's thresholds, as fractions (1.0 = all of it).
 #[derive(Debug, Clone, Copy)]
@@ -176,24 +155,49 @@ impl Hysteresis {
     }
 }
 
-/// Where the pressure goes — edge's `Edge::set_load_pressure` (agreed with edge
-/// 2026-11-01), through [`crate::edge_hooks`]. Called every sample; cheap.
-pub trait PressureSink: Send + Sync {
-    fn set_load_pressure(&self, p: LoadPressure);
-}
-
-static SINK: RwLock<Option<Arc<dyn PressureSink>>> = RwLock::new(None);
-static CURRENT: AtomicU8 = AtomicU8::new(0);
-
-/// Register the sink the pressure is fed to. A later call replaces it.
-pub fn set_sink(s: Arc<dyn PressureSink>) {
-    *SINK.write().unwrap_or_else(|p| p.into_inner()) = Some(s);
-}
-
-/// The pressure the monitor currently holds.
+/// The pressure the monitor currently holds ([`crate::edge_hooks::current`]).
 #[must_use]
 pub fn current() -> LoadPressure {
-    LoadPressure::from_u8(CURRENT.load(Ordering::Relaxed))
+    crate::edge_hooks::current()
+}
+
+/// Whether a level caused by CPU is reported to edge's service ladder.
+///
+/// OFF on edge 47.1.x/47.2 (measured on the canonical seat, 2026-12-08): at
+/// Warning and Critical edge lowers its replication page (64 to 16 or 8), and
+/// each page pays a fixed cost before any row (persist rebuilds the audience
+/// context per page), so the same feed walk costs 3 to 6 times more CPU. The
+/// walk pins a worker, the hottest-thread rule says Critical, the page drops,
+/// the worker stays pinned: `mesh_load_page_lowered` rose 9,585 in 22 minutes
+/// and the seat sat at 2 to 3.7 cores. A lever that makes the same work cost
+/// more is not a shed. Memory is still reported. Turn this on again when
+/// edge's lever slows the walk instead of shrinking the page.
+pub const REPORT_CPU_TO_EDGE: bool = false;
+
+/// The level the CPU alone puts the host at (0 normal, 1 warning, 2 critical),
+/// reported to edge or not. The dashboard reads this, so a hot node is seen
+/// even while the ladder is not driven by it.
+static CPU_LEVEL: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// The CPU's own level, whatever edge was told ([`REPORT_CPU_TO_EDGE`]).
+#[must_use]
+pub fn cpu_level() -> LoadPressure {
+    match CPU_LEVEL.load(std::sync::atomic::Ordering::Relaxed) {
+        2 => LoadPressure::Critical,
+        1 => LoadPressure::Warning,
+        _ => LoadPressure::Normal,
+    }
+}
+
+/// The verdict for edge from a full assessment: the level and cause as
+/// assessed, or with the CPU left out.
+#[must_use]
+pub fn verdict_for_edge(r: &Reading, b: &Budget, report_cpu: bool) -> (LoadPressure, &'static str) {
+    if report_cpu {
+        assess(r, b)
+    } else {
+        assess(&Reading { process_cpu: 0.0, hottest_thread: 0.0, memory: r.memory }, b)
+    }
 }
 
 // ── /proc sampling ───────────────────────────────────────────────────────────
@@ -250,13 +254,45 @@ mod host {
         out
     }
 
-    /// Resident bytes over the memory limit (cgroup v2, else the machine).
-    pub fn memory_share() -> Option<f64> {
+    /// Resident memory, bytes.
+    pub fn rss_bytes() -> Option<u64> {
         let statm = std::fs::read_to_string("/proc/self/statm").ok()?;
-        let rss_pages: f64 = statm.split_whitespace().nth(1)?.parse().ok()?;
+        let rss_pages: u64 = statm.split_whitespace().nth(1)?.parse().ok()?;
         // SAFETY: sysconf reads a process-wide constant.
-        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as f64;
-        let rss = rss_pages * page;
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        Some(rss_pages * u64::try_from(page).unwrap_or(4096))
+    }
+
+    /// The resident bytes the kernel cannot drop: anonymous and shared
+    /// memory (`RssAnon` + `RssShmem` in `/proc/self/status`). Resident FILE
+    /// pages are left out: they are the mapped store and the binary, clean
+    /// pages the kernel gives back under pressure. Counting them had
+    /// canonical-1 report `memory=78%` and shed by tier with 400 MB of a
+    /// 2 GiB limit actually held (2026-12-10).
+    #[must_use]
+    pub fn held_bytes_of(status: &str) -> Option<u64> {
+        let kb = |name: &str| -> Option<u64> {
+            status
+                .lines()
+                .find_map(|l| l.strip_prefix(name))?
+                .split_whitespace()
+                .next()?
+                .parse()
+                .ok()
+        };
+        Some((kb("RssAnon:")? + kb("RssShmem:").unwrap_or(0)) * 1024)
+    }
+
+    /// Held bytes ([`held_bytes_of`]) over the memory limit (cgroup v2, else
+    /// the machine). Where the kernel does not split resident memory by
+    /// kind, all of it counts.
+    pub fn memory_share() -> Option<f64> {
+        let held = std::fs::read_to_string("/proc/self/status")
+            .ok()
+            .and_then(|s| held_bytes_of(&s))
+            .or_else(rss_bytes)?;
+        #[allow(clippy::cast_precision_loss)]
+        let rss = held as f64;
         let limit = std::fs::read_to_string("/sys/fs/cgroup/memory.max")
             .ok()
             .and_then(|s| s.trim().parse::<f64>().ok())
@@ -273,6 +309,34 @@ mod host {
             })?;
         (limit > 0.0).then(|| rss / limit)
     }
+}
+
+/// The process's latest reading, for `GET /v1/node/telemetry/otlp/metrics`
+/// (0.6.5: canonical-1's CPU after the 0.6.4 roll was found by `strace`, not
+/// from a dashboard; these gauges are what a dashboard needed).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct ProcessGauges {
+    /// Process CPU as a share of all cores (0..1), over the last second.
+    pub cpu_share: f64,
+    /// The busiest thread's CPU, as a share of one core.
+    pub hottest_thread: f64,
+    /// Resident memory over the limit (cgroup, else the machine).
+    pub memory_share: f64,
+    /// Resident memory, bytes.
+    pub rss_bytes: u64,
+    /// The process's thread count.
+    pub threads: u64,
+    /// The cores the process may run on.
+    pub cores: f64,
+}
+
+static LAST: std::sync::Mutex<Option<ProcessGauges>> = std::sync::Mutex::new(None);
+
+/// The latest [`ProcessGauges`]; `None` before the monitor's second sample,
+/// with the monitor off, or on a platform without `/proc`.
+#[must_use]
+pub fn last() -> Option<ProcessGauges> {
+    *LAST.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// Raw per-second readings, before smoothing.
@@ -305,10 +369,19 @@ impl Sampler {
             .filter_map(|(tid, t)| th0.get(tid).map(|t0| t.saturating_sub(*t0)))
             .max()
             .map_or(0.0, |d| d as f64 / hz / secs);
+        let memory = host::memory_share().unwrap_or(0.0);
+        *LAST.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(ProcessGauges {
+            cpu_share: process_cpu,
+            hottest_thread,
+            memory_share: memory,
+            rss_bytes: host::rss_bytes().unwrap_or(0),
+            threads: threads.len() as u64,
+            cores: host::cores(),
+        });
         Some(Reading {
             process_cpu,
             hottest_thread,
-            memory: host::memory_share().unwrap_or(0.0),
+            memory,
         })
     }
 
@@ -342,11 +415,97 @@ pub fn start() {
     });
 }
 
+/// Smoothing, assessment and hysteresis over raw readings: one sample in,
+/// the held level out, reported to [`crate::edge_hooks::report_pressure`].
+pub struct Monitor {
+    budget: Budget,
+    window: VecDeque<Reading>,
+    hold: Hysteresis,
+    /// [`REPORT_CPU_TO_EDGE`], held per monitor so a test sets it.
+    report_cpu: bool,
+}
+
+impl Monitor {
+    #[must_use]
+    pub fn new(budget: Budget, cooldown: Duration) -> Self {
+        Self {
+            budget,
+            window: VecDeque::with_capacity(WINDOW),
+            hold: Hysteresis::new(cooldown),
+            report_cpu: REPORT_CPU_TO_EDGE,
+        }
+    }
+
+    /// The same monitor with the CPU reported to edge, or not.
+    #[must_use]
+    pub fn reporting_cpu(mut self, report: bool) -> Self {
+        self.report_cpu = report;
+        self
+    }
+
+    /// Take one raw reading at `now`: smooth, assess, hold, then report the
+    /// held level (logged on a change, fed to the sink every sample).
+    pub fn feed(&mut self, r: Reading, now: Instant) -> LoadPressure {
+        if self.window.len() == WINDOW {
+            self.window.pop_front();
+        }
+        self.window.push_back(r);
+        let smoothed = smooth(&self.window);
+        // The CPU's own level: always known and said, reported to edge only
+        // when [`REPORT_CPU_TO_EDGE`].
+        let (cpu, cpu_cause) = assess(&Reading { memory: 0.0, ..smoothed }, &self.budget);
+        let cpu_was = cpu_level();
+        CPU_LEVEL.store(cpu as u8, std::sync::atomic::Ordering::Relaxed);
+        if cpu != cpu_was && !self.report_cpu {
+            let line = format!(
+                "CAPACITY cpu {} → {} — cause={cpu_cause} process_cpu={:.0}% hottest_thread={:.0}% \
+                 (seen, NOT reported to edge: its page lever makes a replication walk cost more)",
+                cpu_was.as_str(),
+                cpu.as_str(),
+                smoothed.process_cpu * 100.0,
+                smoothed.hottest_thread * 100.0,
+            );
+            if cpu > cpu_was {
+                tracing::warn!("{line}");
+            } else {
+                tracing::info!("{line}");
+            }
+        }
+        let (assessed, cause) = verdict_for_edge(&smoothed, &self.budget, self.report_cpu);
+        let held = self.hold.step(assessed, now);
+        // A rig holds a relay at a level without having to load it.
+        #[cfg(feature = "test-anchor")]
+        let held = match std::env::var("CIRIS_TEST_LOAD_PRESSURE").as_deref() {
+            Ok("warning") => LoadPressure::Warning,
+            Ok("critical") => LoadPressure::Critical,
+            _ => held,
+        };
+        let was = crate::edge_hooks::current();
+        if held != was {
+            let line = format!(
+                "CAPACITY {} → {} — cause={cause} process_cpu={:.0}% hottest_thread={:.0}% memory={:.0}% \
+                 (edge sheds by tier: full ops → audio and files → chat and contacts; bound={})",
+                was.as_str(),
+                held.as_str(),
+                smoothed.process_cpu * 100.0,
+                smoothed.hottest_thread * 100.0,
+                smoothed.memory * 100.0,
+                crate::edge_hooks::sink_registered(),
+            );
+            if held > was {
+                tracing::warn!("{line}");
+            } else {
+                tracing::info!("{line}");
+            }
+        }
+        crate::edge_hooks::report_pressure(held);
+        held
+    }
+}
+
 fn run() {
-    let budget = Budget::default();
     let mut sampler = Sampler::new();
-    let mut window: VecDeque<Reading> = VecDeque::with_capacity(WINDOW);
-    let mut hold = Hysteresis::new(COOLDOWN);
+    let mut monitor = Monitor::new(Budget::default(), COOLDOWN);
     let mut warned_unavailable = false;
     loop {
         // A backgrounded phone node samples nothing (node_lifecycle).
@@ -364,40 +523,7 @@ fn run() {
             }
             continue;
         };
-        if window.len() == WINDOW {
-            window.pop_front();
-        }
-        window.push_back(r);
-        let smoothed = smooth(&window);
-        let (assessed, cause) = assess(&smoothed, &budget);
-        let held = hold.step(assessed, Instant::now());
-        // A rig holds a relay at a level without having to load it.
-        #[cfg(feature = "test-anchor")]
-        let held = match std::env::var("CIRIS_TEST_LOAD_PRESSURE").as_deref() {
-            Ok("warning") => LoadPressure::Warning,
-            Ok("critical") => LoadPressure::Critical,
-            _ => held,
-        };
-        let was = LoadPressure::from_u8(CURRENT.swap(held as u8, Ordering::Relaxed));
-        if held != was {
-            let line = format!(
-                "CAPACITY {} → {} — cause={cause} process_cpu={:.0}% hottest_thread={:.0}% memory={:.0}% \
-                 (edge sheds by tier: full ops → audio and files → chat and contacts)",
-                was.as_str(),
-                held.as_str(),
-                smoothed.process_cpu * 100.0,
-                smoothed.hottest_thread * 100.0,
-                smoothed.memory * 100.0,
-            );
-            if held > was {
-                tracing::warn!("{line}");
-            } else {
-                tracing::info!("{line}");
-            }
-        }
-        if let Some(s) = SINK.read().unwrap_or_else(|p| p.into_inner()).clone() {
-            s.set_load_pressure(held);
-        }
+        monitor.feed(r, Instant::now());
     }
 }
 
@@ -430,6 +556,17 @@ mod tests {
         assert_eq!(assess(&mem, &b), (LoadPressure::Warning, "memory"));
     }
 
+    /// The memory share counts what the process HOLDS, not the store file the
+    /// kernel has mapped for it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn memory_held_leaves_out_resident_file_pages() {
+        let status = "Name:\tciris-server\nVmRSS:\t 1370000 kB\nRssAnon:\t  400000 kB\n\
+                      RssFile:\t  876000 kB\nRssShmem:\t    2000 kB\nThreads:\t40\n";
+        assert_eq!(host::held_bytes_of(status), Some(402_000 * 1024));
+        assert_eq!(host::held_bytes_of("VmRSS:\t 10 kB\n"), None, "an old kernel: the caller falls back to all of it");
+    }
+
     #[test]
     fn a_level_is_entered_at_once_and_left_only_after_the_cooldown() {
         let t0 = Instant::now();
@@ -454,6 +591,82 @@ mod tests {
             LoadPressure::Normal,
             "30 s calm after the last spike: the level is left"
         );
+    }
+
+    #[test]
+    fn the_monitor_feeds_its_held_verdict_to_the_sink() {
+        use std::sync::{Arc, Mutex};
+        struct Fake(Mutex<Vec<LoadPressure>>);
+        impl crate::edge_hooks::PressureSink for Fake {
+            fn set_load_pressure(&self, p: LoadPressure) {
+                self.0.lock().unwrap().push(p);
+            }
+        }
+        let _g = crate::edge_hooks::TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        crate::edge_hooks::clear_sink();
+        crate::edge_hooks::report_pressure(LoadPressure::Normal);
+        let fake = Arc::new(Fake(Mutex::new(Vec::new())));
+        crate::edge_hooks::set_sink(fake.clone());
+        let t0 = Instant::now();
+        let mut m = Monitor::new(Budget::default(), Duration::from_secs(30)).reporting_cpu(true);
+        let calm = Reading { process_cpu: 0.1, hottest_thread: 0.1, memory: 0.1 };
+        let spin = Reading { hottest_thread: 1.0, ..calm };
+        assert_eq!(m.feed(calm, t0), LoadPressure::Normal);
+        // Smoothed over the window: one pinned second is not overload…
+        assert_eq!(m.feed(spin, t0 + Duration::from_secs(1)), LoadPressure::Normal);
+        // …a pinned thread for the whole window is.
+        for i in 2..7 {
+            m.feed(spin, t0 + Duration::from_secs(i));
+        }
+        assert_eq!(current(), LoadPressure::Critical);
+        // Calm again: held through the cooldown, then left.
+        for i in 7..12 {
+            m.feed(calm, t0 + Duration::from_secs(i));
+        }
+        assert_eq!(current(), LoadPressure::Critical, "inside the cooldown");
+        assert_eq!(m.feed(calm, t0 + Duration::from_secs(60)), LoadPressure::Normal);
+        let seen = fake.0.lock().unwrap().clone();
+        assert_eq!(seen.first(), Some(&LoadPressure::Normal), "the sink hears the held verdict at once");
+        assert!(seen.contains(&LoadPressure::Critical), "{seen:?}");
+        assert_eq!(seen.last(), Some(&LoadPressure::Normal), "{seen:?}");
+        crate::edge_hooks::clear_sink();
+    }
+
+    /// The seat's loop (2026-12-08): a replication walk pins a worker, the
+    /// verdict goes Critical, edge shrinks its page, the walk costs more. With
+    /// the CPU held back edge hears Normal, the CPU's level is still known,
+    /// and memory still reaches the ladder.
+    #[test]
+    fn a_pinned_thread_is_seen_but_not_reported_to_edge() {
+        use std::sync::{Arc, Mutex};
+        struct Fake(Mutex<Vec<LoadPressure>>);
+        impl crate::edge_hooks::PressureSink for Fake {
+            fn set_load_pressure(&self, p: LoadPressure) {
+                self.0.lock().unwrap().push(p);
+            }
+        }
+        let _g = crate::edge_hooks::TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        crate::edge_hooks::clear_sink();
+        crate::edge_hooks::report_pressure(LoadPressure::Normal);
+        let fake = Arc::new(Fake(Mutex::new(Vec::new())));
+        crate::edge_hooks::set_sink(fake.clone());
+        let t0 = Instant::now();
+        let mut m = Monitor::new(Budget::default(), Duration::from_secs(30)).reporting_cpu(false);
+        let calm = Reading { process_cpu: 0.1, hottest_thread: 0.1, memory: 0.1 };
+        let spin = Reading { process_cpu: 1.0, hottest_thread: 1.0, ..calm };
+        for i in 0..8 {
+            assert_eq!(m.feed(spin, t0 + Duration::from_secs(i)), LoadPressure::Normal);
+        }
+        assert_eq!(cpu_level(), LoadPressure::Critical, "the CPU's level is still known");
+        assert!(fake.0.lock().unwrap().iter().all(|p| *p == LoadPressure::Normal), "edge hears Normal");
+        let full = Reading { memory: 1.0, ..spin };
+        for i in 8..16 {
+            m.feed(full, t0 + Duration::from_secs(i));
+        }
+        assert_ne!(current(), LoadPressure::Normal, "memory still reaches the ladder");
+        crate::edge_hooks::report_pressure(LoadPressure::Normal);
+        crate::edge_hooks::clear_sink();
+        assert!(!REPORT_CPU_TO_EDGE, "the hold is the shipped setting until edge's page lever changes");
     }
 
     #[test]

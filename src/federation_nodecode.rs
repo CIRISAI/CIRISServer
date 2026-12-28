@@ -79,9 +79,36 @@ pub fn render_response_json(nc: &NodeCode) -> Result<String, nodecode::NodeCodeE
 async fn node_code(State(st): State<NodeCodeState>) -> Response {
     (
         [(CONTENT_TYPE, "application/json")],
-        (*st.response_json).clone(),
+        with_contact_code(&st.response_json, crate::mesh_runtime::current().as_deref()),
     )
         .into_response()
+}
+
+/// CIRISServer#920: beside the claim handle, the node's CIRIS-V4 NODE code,
+/// the one `POST /v1/contacts` takes. `code` / `qr_payload` stay the
+/// CIRIS-V1 NodeCode: it is the claim's identity pin (`ciris-server claim
+/// --node-code`, the client's claim scan), and a V1 code is refused as a
+/// contact (`contacts.code_without_pqc_commitment`). The V4 code needs the
+/// running mesh (its transport identity), so it is added per request:
+/// `contact_code` / `contact_qr_payload`, or, with no mesh,
+/// `contact_code: null` and `contact_code_unavailable` naming why.
+fn with_contact_code(response_json: &str, mesh: Option<&crate::mesh_runtime::MeshRuntime>) -> String {
+    let Ok(mut v) = serde_json::from_str::<serde_json::Value>(response_json) else {
+        return response_json.to_owned();
+    };
+    let (code, qr, why) = match mesh.map(crate::mesh_runtime::MeshRuntime::node_code_v4) {
+        Some(Ok((c, q))) => (Some(c), Some(q), None),
+        Some(Err(token)) => (None, None, Some(token)),
+        None => (None, None, Some("no_mesh")),
+    };
+    if let Some(o) = v.as_object_mut() {
+        o.insert("contact_code".into(), code.into());
+        o.insert("contact_qr_payload".into(), qr.into());
+        if let Some(why) = why {
+            o.insert("contact_code_unavailable".into(), why.into());
+        }
+    }
+    v.to_string()
 }
 
 /// The node-code router — merge onto the read-API listener beside the other

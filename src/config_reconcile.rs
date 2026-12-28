@@ -46,7 +46,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use ciris_persist::prelude::Engine;
+use crate::gone::persist::prelude::Engine;
 use tokio::sync::{watch, Notify};
 
 use crate::graph_config;
@@ -201,6 +201,10 @@ const CONFIG_RECONCILE_SECS: u64 = 30;
 pub const KEY_TRANSPORT_NODE: &str = "transport.node";
 /// `transport.store_and_forward` — store-and-forward propagation toggle.
 pub const KEY_STORE_AND_FORWARD: &str = "transport.store_and_forward";
+/// `transport.port_mapping` — the owner's answer to "open a port on my
+/// router" (PCP, NAT-PMP or UPnP-IGD, edge/leviculum). Unset: never asked,
+/// and off. Read at mesh start (edge 47.x has no runtime switch).
+pub const KEY_PORT_MAPPING: &str = "transport.port_mapping";
 /// `scorer.cadence_secs` — how often the capacity scorer runs.
 pub const KEY_SCORER_CADENCE_SECS: &str = "scorer.cadence_secs";
 /// `scorer.window` — max trace summaries pulled per agent per pass.
@@ -215,6 +219,12 @@ pub const KEY_SCORER_MIN_FEATURE_DIM: &str = "scorer.min_feature_dim";
 pub const KEY_SCORER_N_EFF_FLOOR: &str = "scorer.n_eff_floor";
 /// `scorer.active_lookback_days` — an agent with a trace this recent is scored.
 pub const KEY_SCORER_ACTIVE_LOOKBACK_DAYS: &str = "scorer.active_lookback_days";
+/// `scorer.crc_v1e_window_secs` — the length of the crc-v1e evidence window,
+/// in seconds. Absent or 0: no length is set and the schema-4 window is not
+/// computed. No length is pre-registered under crc-v1e (spec rule 14), so any
+/// value set here is the composer's own and is carried on each row as
+/// `window_from` / `window_to`.
+pub const KEY_SCORER_CRC_V1E_WINDOW_SECS: &str = "scorer.crc_v1e_window_secs";
 /// `replication.reconcile_secs` — the replication reconciler cadence.
 pub const KEY_REPLICATION_RECONCILE_SECS: &str = "replication.reconcile_secs";
 /// `retention.cadence_secs` — how often the retention/eviction loop runs.
@@ -278,6 +288,9 @@ pub struct ResolvedConfig {
     pub transport_node: bool,
     /// `transport.store_and_forward` (boot-structural). Mail held for asleep edges.
     pub store_and_forward: bool,
+    /// `transport.port_mapping` (read at mesh start). `None`: the owner was
+    /// never asked; the mesh maps nothing.
+    pub port_mapping: Option<bool>,
     /// `scorer.cadence_secs` (HOT). How often the capacity scorer runs.
     pub scorer_cadence_secs: u64,
     /// `scorer.window` (HOT). Max trace summaries per agent per pass.
@@ -292,6 +305,8 @@ pub struct ResolvedConfig {
     pub scorer_n_eff_floor: f64,
     /// `scorer.active_lookback_days` (HOT). Who counts as active this pass.
     pub scorer_active_lookback_days: i64,
+    /// `scorer.crc_v1e_window_secs` (HOT). `None`: no window length is set.
+    pub scorer_crc_v1e_window_secs: Option<u64>,
     /// `replication.reconcile_secs` (HOT-ish — applies next reconcile tick).
     pub replication_reconcile_secs: u64,
     /// `retention.cadence_secs` (HOT). How often the retention loop enforces the
@@ -359,6 +374,7 @@ impl Default for ResolvedConfig {
         ResolvedConfig {
             transport_node: DEFAULT_TRANSPORT_NODE,
             store_and_forward: DEFAULT_STORE_AND_FORWARD,
+            port_mapping: None,
             scorer_cadence_secs: DEFAULT_SCORER_CADENCE_SECS,
             scorer_window: DEFAULT_SCORER_WINDOW,
             scorer_sample_gate: DEFAULT_SCORER_SAMPLE_GATE,
@@ -366,6 +382,7 @@ impl Default for ResolvedConfig {
             scorer_min_feature_dim: DEFAULT_SCORER_MIN_FEATURE_DIM,
             scorer_n_eff_floor: DEFAULT_SCORER_N_EFF_FLOOR,
             scorer_active_lookback_days: DEFAULT_SCORER_ACTIVE_LOOKBACK_DAYS,
+            scorer_crc_v1e_window_secs: None,
             replication_reconcile_secs: DEFAULT_REPLICATION_RECONCILE_SECS,
             retention_cadence_secs: DEFAULT_RETENTION_CADENCE_SECS,
             retention_max_age_days: DEFAULT_RETENTION_MAX_AGE_DAYS,
@@ -461,6 +478,7 @@ pub async fn resolve(engine: &Arc<Engine>) -> ResolvedConfig {
     let store_and_forward = snap
         .and_then(|s| s.bool(KEY_STORE_AND_FORWARD))
         .unwrap_or(d.store_and_forward);
+    let port_mapping = snap.and_then(|s| s.bool(KEY_PORT_MAPPING)).or(d.port_mapping);
     let scorer_cadence_secs = snap
         .and_then(|s| s.i64(KEY_SCORER_CADENCE_SECS))
         .filter(|s| *s > 0)
@@ -484,7 +502,7 @@ pub async fn resolve(engine: &Arc<Engine>) -> ResolvedConfig {
     // #758), so it falls back rather than silencing the scorer for good.
     let scorer_min_feature_dim = snap
         .and_then(|s| s.i64(KEY_SCORER_MIN_FEATURE_DIM))
-        .filter(|g| (1..=crate::scorer::n_eff::FEATURE_DIM as i64).contains(g))
+        .filter(|g| (1..=11_i64).contains(g))
         .map(|g| g as u32)
         .unwrap_or(d.scorer_min_feature_dim);
     let scorer_n_eff_floor = snap
@@ -495,6 +513,11 @@ pub async fn resolve(engine: &Arc<Engine>) -> ResolvedConfig {
         .and_then(|s| s.i64(KEY_SCORER_ACTIVE_LOOKBACK_DAYS))
         .filter(|d| (1..=3_650).contains(d))
         .unwrap_or(d.scorer_active_lookback_days);
+    // One minute to ten years; anything else reads as not set.
+    let scorer_crc_v1e_window_secs = snap
+        .and_then(|s| s.i64(KEY_SCORER_CRC_V1E_WINDOW_SECS))
+        .filter(|v| (60..=315_360_000).contains(v))
+        .and_then(|v| u64::try_from(v).ok());
     // A band needs width: a target at or below the floor would divide by zero
     // or invert the band. Fall back to BOTH defaults rather than mixing an
     // operator's value with a default it was not chosen against.
@@ -599,6 +622,7 @@ pub async fn resolve(engine: &Arc<Engine>) -> ResolvedConfig {
     ResolvedConfig {
         transport_node,
         store_and_forward,
+        port_mapping,
         scorer_cadence_secs,
         scorer_window,
         scorer_sample_gate,
@@ -606,6 +630,7 @@ pub async fn resolve(engine: &Arc<Engine>) -> ResolvedConfig {
         scorer_min_feature_dim,
         scorer_n_eff_floor,
         scorer_active_lookback_days,
+        scorer_crc_v1e_window_secs,
         replication_reconcile_secs,
         retention_cadence_secs,
         retention_max_age_days,

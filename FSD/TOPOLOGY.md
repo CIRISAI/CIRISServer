@@ -5,6 +5,9 @@
 vocabulary), `harness/native build`, the CSD checker. This document is the TYPING
 of a catalogue entry.
 
+
+> **0.6 line (2026-12-02):** `harness/native build` and the topology files it built were 0.5's builder and are not on the 0.6 line; the catalogue's declaration rules are `harness/csd4/rules.py`. 0.6's harness has its own small topology format (`FSD/SERVER_0_6_HARNESS.md` §3).
+
 ## 1. Why this exists
 
 A CSD/3 states what a screen shows and which routes it reads. It does not state
