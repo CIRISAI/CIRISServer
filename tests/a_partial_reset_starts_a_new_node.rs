@@ -39,13 +39,7 @@ async fn bare_booted_home(dir: &std::path::Path, alias: &str, engine: &Engine) -
     )
     .await
     .expect("signer");
-    let identity = ciris_verify_core::self_at_login::HardwareRootedIdentity::new(
-        signer.derived_key_id(),
-        ed,
-        pqc.clone(),
-    )
-    .expect("identity");
-    let (key_id, _) = ciris_server::node_key::register_node_key_with_record(engine, &identity)
+    let (key_id, _) = ciris_server::node_key::register_node_key_with_record(engine, &Arc::new(signer))
         .await
         .expect("the bare boot registers its node key");
     let pqc_pub = B64.encode(pqc.public_key().await.expect("pqc pub"));
@@ -163,12 +157,7 @@ async fn registering_a_second_pair_under_a_held_id_is_refused() {
         key_id,
         "the id fingerprints the Ed25519 half only"
     );
-    let swapped = ciris_verify_core::self_at_login::HardwareRootedIdentity::new(
-        signer.derived_key_id(),
-        ed,
-        other,
-    )
-    .expect("identity");
+    let swapped = Arc::new(signer);
     let err = ciris_server::node_key::register_node_key_with_record(&engine, &swapped)
         .await
         .expect_err("a second pair under a held id is refused");

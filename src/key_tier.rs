@@ -229,6 +229,28 @@ pub fn mldsa65_open_existing(alias: &str, dir: &Path) -> Result<Box<dyn PqcSigne
     }
 }
 
+/// Open the ML-DSA-65 key, or mint and seal one when the alias holds none (a
+/// deliberate mint only; a re-open uses [`mldsa65_open_existing`]).
+///
+/// A key already sealed on the software tier is opened from that tier: the
+/// keyring's own `open_or_create` would look for it in a TPM tier that has
+/// since appeared, find nothing, and mint a second key over a live identity.
+pub fn mldsa65_open_or_create(
+    alias: &str,
+    dir: &Path,
+) -> Result<Box<dyn PqcSigner>, KeyringError> {
+    heal_orphaned_supersession(alias, dir);
+    let sealed_in_software = on_disk_tier(alias, dir) == OnDiskTier::Software
+        && dir.join(format!("{alias}.{MLDSA65_SEED_ID}.blob")).exists();
+    if sealed_in_software {
+        mldsa65_open_existing(alias, dir)
+    } else {
+        Ok(Box::new(SealedMlDsa65Signer::open_or_create(
+            alias, dir, None,
+        )?))
+    }
+}
+
 /// What [`pin_process_tier`] decided for a home.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HomeTier {

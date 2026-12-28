@@ -34,7 +34,7 @@ fn seed(alias: &str, half: u8) -> [u8; 32] {
 
 async fn signer_for(label: &str) -> (LocalSigner, String) {
     let ed = SigningKey::from_bytes(&seed(label, 1));
-    let key_id = ciris_verify_core::fedcode::derive_key_id(label, ed.verifying_key().as_bytes());
+    let key_id = ciris_persist::federation::key_id::derive_key_id(label, ed.verifying_key().as_bytes());
     let pqc = Arc::new(
         MlDsa65SoftwareSigner::from_seed_bytes(&seed(label, 2), format!("{key_id}-pqc"))
             .expect("ML-DSA-65 seed"),

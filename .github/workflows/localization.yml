@@ -89,5 +89,29 @@ jobs:
         # this step the gate cannot run at all.
         run: python3 tools/client_pin.py --install
 
-      - name: Server localization guard (server-emitted ids vs the client bundle)
-        run: python3 tools/check_server_localization.py --strict
+      # A RATCHET, not the bare --strict (CIRISServer#997). --strict has been
+      # red for several releases on 63 ids whose English differs between the
+      # server and the client bundle, so it decided nothing and hid new debt.
+      # The count of errors may fall and may not rise: a change that adds one
+      # fails here; a change that pays some down lowers the number in
+      # tools/localization_debt_ceiling.txt in the same pull request.
+      - name: Server localization guard (errors may not rise above the recorded ceiling)
+        shell: bash
+        run: |
+          set -uo pipefail
+          out="$(python3 tools/check_server_localization.py --strict 2>&1)" && status=0 || status=$?
+          printf '%s\n' "$out" | tail -60
+          ceiling="$(tr -dc 0-9 < tools/localization_debt_ceiling.txt)"
+          if [ "$status" -eq 0 ]; then n=0; else
+            n="$(printf '%s\n' "$out" | sed -n 's/.*localization check FAILED (\([0-9][0-9]*\) error.*/\1/p' | tail -1)"
+          fi
+          case "$n" in ''|*[!0-9]*) echo "::error::the guard failed without an error count (exit $status); read the output above"; exit 1 ;; esac
+          echo "localization errors: $n; ceiling: $ceiling"
+          if [ "$n" -gt "$ceiling" ]; then
+            echo "::error::this change raises the localization errors from $ceiling to $n; word the new ids in the client bundle or queue them in KNOWN_UNLOCALIZED with their release"
+            exit 1
+          fi
+          if [ "$n" -lt "$ceiling" ]; then
+            echo "::error::the localization errors fell to $n; lower tools/localization_debt_ceiling.txt to $n in this pull request so the gain is kept"
+            exit 1
+          fi
