@@ -40,7 +40,7 @@
 //! both are here (CIRISPersist#625).
 
 use axum::{extract::State, response::IntoResponse, routing::get, Json, Router};
-use ciris_persist::federation::types::{
+use crate::gone::persist::federation::types::{
     attestation_type, cohort_scope, consent_state, delegation_scope, device_class, identity_type,
     transmission_principle,
 };
@@ -62,7 +62,12 @@ async fn get_vocabulary(State(_): State<VocabularyState>) -> impl IntoResponse {
     Json(json!({
         // Sourced, never spelled. Every array below is a persist constant.
         "delegation_scope": {
-            "all": delegation_scope::ALL,
+            // persist 62.0 dropped `delegation_scope::ALL`; the union of its axes.
+            "all": delegation_scope::INFRA
+                .iter()
+                .chain(delegation_scope::AGENCY.iter())
+                .chain(delegation_scope::MODERATION.iter())
+                .collect::<Vec<_>>(),
             // The constitutional axis (CC 4.4.3.4.3). See the module docs: a
             // picker binds ONE of these, chosen by the act it authorises.
             "infra": delegation_scope::INFRA,
@@ -126,6 +131,17 @@ mod tests {
     /// A subset containing a value absent from `all` would offer the operator a
     /// scope no validator accepts — the exact failure this route exists to make
     /// impossible, reintroduced by a bad partition.
+    /// persist 62.0 dropped `delegation_scope::ALL`; the route serves the union of
+    /// the three axes as "all", so the tests read the same union.
+    fn delegation_all() -> Vec<&'static str> {
+        delegation_scope::INFRA
+            .iter()
+            .chain(delegation_scope::AGENCY.iter())
+            .chain(delegation_scope::MODERATION.iter())
+            .copied()
+            .collect()
+    }
+
     #[test]
     fn every_axis_member_is_also_in_all() {
         for (axis, set) in [
@@ -136,7 +152,7 @@ mod tests {
             assert!(!set.is_empty(), "{axis} is empty");
             for m in set {
                 assert!(
-                    delegation_scope::ALL.contains(m),
+                    delegation_all().contains(m),
                     "delegation_scope::{axis} offers {m:?}, which is not in ALL — \
                      a picker bound to it would propose a scope no gate accepts"
                 );
@@ -162,7 +178,7 @@ mod tests {
             .join("\n");
 
         let mut leaked = Vec::new();
-        for m in delegation_scope::ALL
+        for m in delegation_all()
             .iter()
             .chain(identity_type::ALL)
             .chain(attestation_type::ALL)
@@ -177,7 +193,7 @@ mod tests {
         assert!(
             leaked.is_empty(),
             "vocabulary_surface.rs spells member(s) {leaked:?} as literals. Source them \
-             from ciris_persist::federation::types instead — a literal here stops \
+             from crate::gone::persist::federation::types instead — a literal here stops \
              upstream additions from reaching the picker, which is what this route exists \
              to prevent."
         );

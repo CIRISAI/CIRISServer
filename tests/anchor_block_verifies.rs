@@ -1,4 +1,4 @@
-//! **The test-anchor block in `docker-compose.yml` must root under THIS repo's
+//! **The test-anchor block in `harness/native/test_anchor_env.yml` must root under THIS repo's
 //! pins** — checked in about a second, not fifteen minutes into a mesh run.
 //!
 //! The six `CIRIS_TEST_TRUST_ROOT*` values are one synthetic trust root: anchor
@@ -44,9 +44,9 @@ use std::collections::BTreeMap;
 fn compose_block() -> BTreeMap<String, String> {
     let text = std::fs::read_to_string(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/harness/mesh-repro/docker-compose.yml"
+        "/harness/native/test_anchor_env.yml"
     ))
-    .expect("read harness/mesh-repro/docker-compose.yml");
+    .expect("read harness/native/test_anchor_env.yml");
     let mut out = BTreeMap::new();
     for line in text.lines() {
         let t = line.trim();
@@ -115,7 +115,7 @@ async fn the_compose_anchor_block_roots_under_this_repos_pins() {
         RootingVerdict::Confirmed { .. } => {}
         RootingVerdict::Rejected { rejection } => panic!(
             "the compose anchor block does NOT root under this repo's pins: {} — {rejection:?}\n\
-             The scrub in harness/mesh-repro/docker-compose.yml was minted against a \
+             The scrub in harness/native/test_anchor_env.yml was minted against a \
              different persist/verify pair. Re-mint it against the pins in Cargo.lock \
              (from a CIRISPersist checkout at the pinned tag: `cargo run --example \
              mint_test_anchor --features test-anchor`) and paste all seven lines; the \

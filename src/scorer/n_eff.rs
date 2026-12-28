@@ -104,7 +104,7 @@ pub struct NEff {
 // and row[i]·row[j]; the explicit index loops are the clearest expression and an
 // iterator rewrite would obscure the math (clippy::needless_range_loop).
 #[allow(clippy::needless_range_loop)]
-pub fn n_eff(matrix: &[[Option<f64>; FEATURE_DIM]]) -> NEff {
+pub fn n_eff<const D: usize>(matrix: &[[Option<f64>; D]]) -> NEff {
     let n = matrix.len();
     if n == 0 {
         return NEff {
@@ -115,10 +115,10 @@ pub fn n_eff(matrix: &[[Option<f64>; FEATURE_DIM]]) -> NEff {
     }
 
     // ── Impute column means over present values (df.fillna(df.mean())) ────────
-    let mut col_sum = [0.0f64; FEATURE_DIM];
-    let mut col_cnt = [0usize; FEATURE_DIM];
+    let mut col_sum = [0.0f64; D];
+    let mut col_cnt = [0usize; D];
     for row in matrix {
-        for c in 0..FEATURE_DIM {
+        for c in 0..D {
             if let Some(v) = row[c] {
                 if v.is_finite() {
                     col_sum[c] += v;
@@ -127,7 +127,7 @@ pub fn n_eff(matrix: &[[Option<f64>; FEATURE_DIM]]) -> NEff {
             }
         }
     }
-    let col_mean: [f64; FEATURE_DIM] = std::array::from_fn(|c| {
+    let col_mean: [f64; D] = std::array::from_fn(|c| {
         if col_cnt[c] > 0 {
             col_sum[c] / col_cnt[c] as f64
         } else {
@@ -136,16 +136,16 @@ pub fn n_eff(matrix: &[[Option<f64>; FEATURE_DIM]]) -> NEff {
     });
 
     // Dense imputed matrix.
-    let dense: Vec<[f64; FEATURE_DIM]> = matrix
+    let dense: Vec<[f64; D]> = matrix
         .iter()
         .map(|row| std::array::from_fn(|c| row[c].filter(|v| v.is_finite()).unwrap_or(col_mean[c])))
         .collect();
 
     // ── Standardize: keep only columns with std > 1e-9 (sigma > 1e-9 mask) ────
     let n_f = n as f64;
-    let mut mu = [0.0f64; FEATURE_DIM];
+    let mut mu = [0.0f64; D];
     for row in &dense {
-        for c in 0..FEATURE_DIM {
+        for c in 0..D {
             mu[c] += row[c];
         }
     }
@@ -153,17 +153,17 @@ pub fn n_eff(matrix: &[[Option<f64>; FEATURE_DIM]]) -> NEff {
         *m /= n_f;
     }
     // Sample std (ddof=1, matching numpy std(ddof=1)).
-    let mut var = [0.0f64; FEATURE_DIM];
+    let mut var = [0.0f64; D];
     for row in &dense {
-        for c in 0..FEATURE_DIM {
+        for c in 0..D {
             let d = row[c] - mu[c];
             var[c] += d * d;
         }
     }
     let denom = if n > 1 { (n - 1) as f64 } else { 1.0 };
-    let sigma: [f64; FEATURE_DIM] = std::array::from_fn(|c| (var[c] / denom).sqrt());
+    let sigma: [f64; D] = std::array::from_fn(|c| (var[c] / denom).sqrt());
 
-    let keep: Vec<usize> = (0..FEATURE_DIM).filter(|&c| sigma[c] > 1e-9).collect();
+    let keep: Vec<usize> = (0..D).filter(|&c| sigma[c] > 1e-9).collect();
     let k = keep.len();
     if k == 0 {
         // All columns constant → no variance, no effective constraint.
@@ -313,6 +313,159 @@ fn jacobi_eigenvalues(mut a: Vec<Vec<f64>>) -> Vec<f64> {
     (0..n).map(|i| a[i][i]).collect()
 }
 
+// ── crc-v1e: the twelve-column row for trace schema 4 (CIRISServer#931) ─────
+//
+// RATCHET `release/calibration/crc-v1e/README.md` sections 3 and 5. Agent 3.0
+// calls two evaluators (PDMA, IDMA); none of the eleven-column row's kept
+// members is written any more. A summary that carries `idma_rule_decline` is
+// read with these twelve columns; any other with the eleven above. One N_eff is
+// computed over rows of one kind, never over both.
+
+/// The name the two rows are told apart by on a `capacity:*` row. Values under
+/// two projections are never compared.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Projection {
+    /// The eleven-column row (v2.24.x traces).
+    CrcV1,
+    /// The twelve-column row (trace schema 4).
+    CrcV1e,
+}
+
+impl Projection {
+    /// The name as carried.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::CrcV1 => "crc-v1",
+            Self::CrcV1e => "crc-v1e",
+        }
+    }
+}
+
+/// The twelve-column row's width.
+pub const FEATURE_DIM_V4: usize = 12;
+
+/// The members of a schema-4 trace summary the scorer reads. Persist's
+/// `TraceSummary` carries these from 62.0.5 ([`V4Summary::of`]). It holds no
+/// identity member: `requester_id` stays in persist.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct V4Summary {
+    pub pdma_plausibility_score: Option<f64>,
+    pub pdma_domain_alignment: Option<f64>,
+    pub pdma_ethical_alignment_score: Option<f64>,
+    pub pdma_weight_alignment_score: Option<f64>,
+    pub idma_rule_decline: Option<bool>,
+    pub idma_rule_none: Option<bool>,
+    pub idma_change_stated: Option<bool>,
+    pub conscience_passed: Option<bool>,
+    pub action_was_overridden: Option<bool>,
+    pub iris_v_failed: Option<bool>,
+    pub iris_g_failed: Option<bool>,
+    pub iris_f_failed: Option<bool>,
+    /// `run_kind`: selection only, never a column.
+    pub run_kind: Option<String>,
+    /// `requester_kind`: selection only, never a column.
+    pub requester_kind: Option<String>,
+}
+
+impl V4Summary {
+    /// The schema-4 reading of a persist summary: `Some` when it carries
+    /// `idma_rule_decline` (the format is told by that member, not by the
+    /// `trace_schema_version` stamp).
+    ///
+    /// The members are persist 62.0.5's (`TraceSummary`, absent = `None`).
+    #[must_use]
+    pub fn of(t: &TraceSummary) -> Option<Self> {
+        t.idma_rule_decline?;
+        Some(Self {
+            pdma_plausibility_score: t.pdma_plausibility_score,
+            pdma_domain_alignment: t.pdma_domain_alignment,
+            pdma_ethical_alignment_score: t.pdma_ethical_alignment_score,
+            pdma_weight_alignment_score: t.pdma_weight_alignment_score,
+            idma_rule_decline: t.idma_rule_decline,
+            idma_rule_none: t.idma_rule_none,
+            idma_change_stated: t.idma_change_stated,
+            conscience_passed: t.conscience_passed,
+            action_was_overridden: t.action_was_overridden,
+            iris_v_failed: t.iris_v_failed,
+            iris_g_failed: t.iris_g_failed,
+            iris_f_failed: t.iris_f_failed,
+            run_kind: t.run_kind.clone(),
+            requester_kind: t.requester_kind.clone(),
+        })
+    }
+
+    /// Rule 6: a row enters the matrix only on a production `run_kind` and a
+    /// `requester_kind` of `other`. Nothing else selects.
+    #[must_use]
+    pub fn selected(&self) -> bool {
+        matches!(
+            self.run_kind.as_deref(),
+            Some("production" | "prod-personal" | "prod-managed")
+        ) && self.requester_kind.as_deref() == Some("other")
+    }
+
+    fn row(&self) -> [Option<f64>; FEATURE_DIM_V4] {
+        let b = |o: Option<bool>| o.map(|v| if v { 1.0 } else { 0.0 });
+        [
+            self.pdma_plausibility_score,
+            self.pdma_domain_alignment,
+            self.pdma_ethical_alignment_score,
+            self.pdma_weight_alignment_score,
+            b(self.idma_rule_decline),
+            b(self.idma_rule_none),
+            b(self.idma_change_stated),
+            b(self.conscience_passed),
+            b(self.action_was_overridden),
+            b(self.iris_v_failed),
+            b(self.iris_g_failed),
+            b(self.iris_f_failed),
+        ]
+    }
+}
+
+/// What one crc-v1e window states (section 5, rules 9, 10 and 12): evidence,
+/// no score.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EvidenceV4 {
+    /// Rows in the matrix.
+    pub sample_size: usize,
+    /// The agent's summaries in the window, minus `sample_size`: every reason
+    /// a trace in the window is not in the matrix.
+    pub rows_excluded: usize,
+    /// The rank over the matrix.
+    pub n_eff: NEff,
+}
+
+/// The evidence of one window. `in_window` is every summary of the agent whose
+/// completion time is in the window, of either format; only the schema-4 ones
+/// that select and are kept enter the matrix. `None` when no row is selected:
+/// such a window states nothing (rule 12).
+#[must_use]
+pub fn evidence_v4(in_window: &[&TraceSummary]) -> Option<EvidenceV4> {
+    let v4: Vec<V4Summary> = in_window.iter().filter_map(|t| V4Summary::of(t)).collect();
+    let matrix = feature_matrix_v4(&v4);
+    if matrix.is_empty() {
+        return None;
+    }
+    Some(EvidenceV4 {
+        sample_size: matrix.len(),
+        rows_excluded: in_window.len() - matrix.len(),
+        n_eff: n_eff(&matrix),
+    })
+}
+
+/// The twelve-column matrix over the SELECTED schema-4 summaries. Keep rule: a
+/// row is kept if `pdma_plausibility_score` or `idma_rule_decline` is present.
+#[must_use]
+pub fn feature_matrix_v4(rows: &[V4Summary]) -> Vec<[Option<f64>; FEATURE_DIM_V4]> {
+    rows.iter()
+        .filter(|r| r.selected())
+        .map(V4Summary::row)
+        .filter(|row| row[0].is_some() || row[4].is_some())
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -415,7 +568,7 @@ mod tests {
 
     #[test]
     fn empty_matrix_is_zero() {
-        let res = n_eff(&[]);
+        let res = n_eff::<FEATURE_DIM>(&[]);
         assert_eq!(res.n_eff_pr, 0.0);
         assert_eq!(res.n_eff_h, 0.0);
     }
@@ -433,5 +586,80 @@ mod tests {
             .collect();
         let res = n_eff(&matrix);
         assert_eq!(res.n_eff_pr, 0.0, "constant corpus must floor n_eff to 0");
+    }
+
+    fn v4(i: usize, run: &str, req: &str) -> V4Summary {
+        let f = |k: usize| Some(((i * (k + 3) + k * 7) % 11) as f64 / 10.0);
+        let b = |k: usize| Some((i / (k + 1)) % 2 == 0);
+        V4Summary {
+            pdma_plausibility_score: f(0),
+            pdma_domain_alignment: f(1),
+            pdma_ethical_alignment_score: f(2),
+            pdma_weight_alignment_score: f(3),
+            idma_rule_decline: b(0),
+            idma_rule_none: b(1),
+            idma_change_stated: b(2),
+            conscience_passed: b(3),
+            action_was_overridden: b(4),
+            iris_v_failed: b(5),
+            iris_g_failed: b(6),
+            iris_f_failed: b(7),
+            run_kind: Some(run.to_owned()),
+            requester_kind: Some(req.to_owned()),
+        }
+    }
+
+    /// A schema-4 set gives a twelve-column matrix and a rank over it.
+    #[test]
+    fn a_schema_4_window_is_twelve_columns() {
+        let rows: Vec<V4Summary> = (0..40).map(|i| v4(i, "production", "other")).collect();
+        let m = feature_matrix_v4(&rows);
+        assert_eq!(m.len(), 40);
+        assert_eq!(m[0].len(), 12);
+        let d = n_eff(&m);
+        assert!(d.feature_dim > 4 && d.feature_dim <= 12, "{d:?}");
+        assert!(d.n_eff_pr > 1.0 && d.n_eff_pr <= 12.0, "{d:?}");
+    }
+
+    /// Rule 6: only a production run kind and requester kind `other` select.
+    #[test]
+    fn selection_is_run_kind_and_requester_kind_and_nothing_else() {
+        let mut rows = vec![
+            v4(1, "production", "other"),
+            v4(2, "prod-personal", "other"),
+            v4(3, "prod-managed", "other"),
+            v4(4, "qa", "other"),
+            v4(5, "mock", "other"),
+            v4(6, "battery", "other"),
+            v4(7, "production", "owner"),
+            v4(8, "production", "none"),
+        ];
+        rows.push(V4Summary { run_kind: None, ..v4(9, "production", "other") });
+        rows.push(V4Summary { requester_kind: None, ..v4(10, "production", "other") });
+        // A failed conscience and an overridden action still select.
+        rows.push(V4Summary {
+            conscience_passed: Some(false),
+            action_was_overridden: Some(true),
+            ..v4(11, "production", "other")
+        });
+        assert_eq!(feature_matrix_v4(&rows).len(), 4);
+    }
+
+    /// The keep rule: neither kept member present, no row.
+    #[test]
+    fn a_selected_row_with_neither_kept_member_is_not_kept() {
+        let bare = V4Summary {
+            pdma_plausibility_score: None,
+            idma_rule_decline: None,
+            ..v4(1, "production", "other")
+        };
+        let one = V4Summary { pdma_plausibility_score: None, ..v4(2, "production", "other") };
+        assert_eq!(feature_matrix_v4(&[bare, one]).len(), 1);
+    }
+
+    #[test]
+    fn the_projection_names() {
+        assert_eq!(Projection::CrcV1.as_str(), "crc-v1");
+        assert_eq!(Projection::CrcV1e.as_str(), "crc-v1e");
     }
 }

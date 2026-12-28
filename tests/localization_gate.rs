@@ -867,7 +867,37 @@ fn server_emitted_message_id_coverage_does_not_regress() {
     /// — same reason, same list, queued with their English for the client.
     /// 50 -> 51: `community.room_full` (rooms seat up to 100 people; it
     /// replaces `community.two_people_only`, which the client already paid).
-    const MAX_UNCOVERED: usize = 51;
+    ///
+    /// 51 -> 83 for 0.6 rev 16/17/18, against the pinned client floor 0.5.244:
+    /// the named `*_awaits_persist` refusals (persist 62 producers and reads
+    /// not there yet), the owner key login (`auth.owner_login.*`), the #897
+    /// ports (`files.*`, `notes.*`, `drive.delegated_session`, `trust_root.*`)
+    /// the backstop `server.not_in_0_6` and the rev 18 contacts by code. Every id and its exact English is
+    /// queued for the client bundle in FSD/SERVER_0_6_REV18_GREEN.md §3.
+    ///
+    /// 83 -> 111 for 0.6 rev 19: add-device on edge 47 adds 29 `add_device.*`
+    /// ids (the four it shares with the client bundle, `no_transport`,
+    /// `request_unknown`, `unreachable` and `unexpected`, emit the bundle's
+    /// English exactly) and drops `setup.add_device_awaits_edge`. Every new id
+    /// and its English: FSD/SERVER_0_6_REV19_ADD_DEVICE.md §4.
+    ///
+    /// 111 -> 123 for 0.6 rev 20/21, measured against the installed client
+    /// bundle ciris-client-locale 0.5.243: the rev 19 tree itself measures 113
+    /// there (two above the ratchet it shipped with), rev 20 adds
+    /// `add_device.{node_owned_by_another,node_owner_refused,
+    /// owner_binding_unavailable}` and rev 21 the memory reads'
+    /// `memory.{graph_unreadable,no_graph_backend,node_not_found,query_malformed,
+    /// unknown_scope,visualize_not_on_node,write_not_on_node}`. Every new id and
+    /// its English: FSD/SERVER_0_6_REV21_ADAPTER_MEMORY.md §5.
+    ///
+    /// 0.6 rev 22 holds at 123, measured by this scraper (the Python guard's
+    /// coverage line reads 119 of 317; it does not count the computed-text
+    /// ids this one does). Rev 22 adds no id: it adopts the client's 45
+    /// rewordings as the English beside their ids and gives
+    /// `accord.duty.{assemble,holder_identity_mismatch,no_duty}` and
+    /// `trust_root.withdraw_failed` fixed English
+    /// (FSD/SERVER_0_6_REV22_FEDERATION_SURFACE.md §4).
+    const MAX_UNCOVERED: usize = 123;
 
     let en = load_en();
     let ids = scraped_server_ids();

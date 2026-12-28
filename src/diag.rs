@@ -123,7 +123,7 @@ pub fn log_hot_reads() {
     /// `(backend, door) -> (reads, rows, bytes)`.
     type Counts = HashMap<(&'static str, &'static str), (u64, u64, u64)>;
     static PREV: Mutex<Option<Counts>> = Mutex::new(None);
-    let now: Counts = ciris_persist::observe::snapshot()
+    let now: Counts = crate::gone::persist::observe::snapshot()
         .reads
         .into_iter()
         .map(|d| ((d.backend, d.door), (d.reads, d.rows, d.bytes)))
@@ -553,7 +553,6 @@ pub fn spawn_burst_sampler() {
 /// reason.
 pub fn arm(flag: bool) -> bool {
     tune_allocator();
-    crate::capacity_monitor::start();
     spawn_trimmer();
     spawn_burst_sampler();
     if flag {
@@ -761,8 +760,8 @@ pub fn read_router() -> Router {
 }
 
 /// `GET` [`ROUTE_READS`] — persist's read counters as they stand.
-async fn reads() -> axum::Json<ciris_persist::observe::TelemetrySnapshot> {
-    axum::Json(ciris_persist::observe::snapshot())
+async fn reads() -> axum::Json<crate::gone::persist::observe::TelemetrySnapshot> {
+    axum::Json(crate::gone::persist::observe::snapshot())
 }
 
 /// Headers a reverse proxy adds when it relays a request.
