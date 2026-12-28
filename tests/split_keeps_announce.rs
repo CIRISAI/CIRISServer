@@ -28,7 +28,7 @@ use ciris_server::node_key::follow_owner_across_split;
 
 fn id_of(alias: &str, seed: u8) -> String {
     let ed = SigningKey::from_bytes(&[seed; 32]);
-    ciris_verify_core::fedcode::derive_key_id(alias, ed.verifying_key().as_bytes())
+    ciris_persist::federation::key_id::derive_key_id(alias, ed.verifying_key().as_bytes())
 }
 
 fn pen_as(seed: u8, key_id: &str) -> LocalSigner {

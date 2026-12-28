@@ -62,7 +62,7 @@ fn arm_test_trust_root() {
 
 fn pen(alias: &str, seed: u8) -> (LocalSigner, String) {
     let ed = SigningKey::from_bytes(&[seed; 32]);
-    let key_id = ciris_verify_core::fedcode::derive_key_id(alias, ed.verifying_key().as_bytes());
+    let key_id = ciris_persist::federation::key_id::derive_key_id(alias, ed.verifying_key().as_bytes());
     let pqc = Arc::new(
         MlDsa65SoftwareSigner::from_seed_bytes(&[seed ^ 0x5A; 32], format!("{key_id}-pqc"))
             .expect("ML-DSA-65 seed"),

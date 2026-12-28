@@ -67,7 +67,7 @@
 //!
 //! ## I1 — The alias is part of the identity
 //!
-//! `fedcode::derive_key_id(alias, ed_pub)` takes the alias as an INPUT. The name
+//! `derive_key_id(alias, ed_pub)` takes the alias as an INPUT. The name
 //! is not a lookup convenience each component may choose for itself: the same key
 //! material under two aliases is two `key_id`s, which is two identities. Renaming
 //! a key re-identifies it.
@@ -153,7 +153,7 @@ impl KeyRole {
     /// The `identity_type` this role's key carries in the federation directory.
     #[must_use]
     pub const fn identity_type(self) -> &'static str {
-        use ciris_persist::federation::types::identity_type;
+        use crate::gone::persist::federation::types::identity_type;
         match self {
             Self::Node => identity_type::NODE,
             Self::Fed => identity_type::USER,
@@ -210,7 +210,7 @@ impl KeyRole {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ciris_persist::federation::types::identity_type;
+    use crate::gone::persist::federation::types::identity_type;
 
     /// **I1/I2.** The node alias is a fixed literal, not a function of anything.
     ///

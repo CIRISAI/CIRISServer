@@ -45,14 +45,14 @@ const TEST_CLAIM_PIN: &str = "TEST-PIN1";
 /// persist v59 (CIRISPersist#1103) refuses any other shape at registration.
 fn t_node_key_id() -> String {
     let ed = SigningKey::from_bytes(&[0xA1; 32]);
-    ciris_verify_core::fedcode::derive_key_id(T_NODE_ALIAS, ed.verifying_key().as_bytes())
+    ciris_persist::federation::key_id::derive_key_id(T_NODE_ALIAS, ed.verifying_key().as_bytes())
 }
 
 /// The responsible user's registered id, derived the same way from
 /// `local_user_signer`'s key; the signer is named by it (the production pen).
 fn l_user_key_id() -> String {
     let ed = SigningKey::from_bytes(&[0xF1; 32]);
-    ciris_verify_core::fedcode::derive_key_id(L_USER_ALIAS, ed.verifying_key().as_bytes())
+    ciris_persist::federation::key_id::derive_key_id(L_USER_ALIAS, ed.verifying_key().as_bytes())
 }
 
 /// Target node T's in-memory substrate, keyed by its node-steward signer.

@@ -19,7 +19,7 @@
 //! owned member. [`is_steward_bound`] is the producer of the `owner_bound` bit;
 //! [`require_owner_bound`] is the operational gate.
 
-use ciris_persist::prelude::Engine;
+use crate::gone::persist::prelude::Engine;
 
 pub use crate::auth::ownership::is_steward_bound;
 use crate::auth::session::SessionCaller;
