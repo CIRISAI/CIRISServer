@@ -88,13 +88,15 @@ struct Seen {
     changed: VecDeque<(u64, GraphNodeAt)>,
     /// A reader that has read less than this reads everything again.
     whole_from: u64,
+    /// When something of a former owner's went last.
+    other_owner_at: Option<u64>,
     about: About,
 }
 
 impl Seen {
     fn new() -> Self {
         let about = About { not_ready: Some("not_synced"), ..About::default() };
-        Self { changed: VecDeque::new(), whole_from: COUNT.load(Ordering::Relaxed), about }
+        Self { changed: VecDeque::new(), whole_from: COUNT.load(Ordering::Relaxed), other_owner_at: None, about }
     }
 
     fn note(&mut self, out: &AgentSync) {
@@ -107,6 +109,11 @@ impl Seen {
                 self.whole_from = at;
             }
         }
+        if out.of_another_owner > 0 {
+            // Numbered as a change of its own: a reader hears it with the next call,
+            // also where no node went with it.
+            self.other_owner_at = Some(COUNT.fetch_add(1, Ordering::Relaxed) + 1);
+        }
         // A pass that could not read the agent's keys leaves what was known.
         let known = if out.not_ready.is_some() { (0, 0) } else { (self.about.places, self.about.keyless) };
         self.about = About {
@@ -114,6 +121,7 @@ impl Seen {
             not_ready: out.not_ready,
             places: out.places.unwrap_or(known.0),
             keyless: out.keyless.unwrap_or(known.1),
+            owner: self.about.owner.take().filter(|_| out.of_another_owner == 0),
         };
     }
 
@@ -125,9 +133,10 @@ impl Seen {
             }
         }
         Changes {
-            next: self.changed.back().map_or(self.whole_from, |(at, _)| *at).max(since),
+            next: self.changed.back().map_or(self.whole_from, |(at, _)| *at).max(self.other_owner_at.unwrap_or(0)).max(since),
             all: since < self.whole_from,
             nodes,
+            of_another_owner: self.other_owner_at.is_some_and(|at| at > since),
             about: self.about.clone(),
         }
     }
@@ -148,6 +157,10 @@ pub struct About {
     pub places: u64,
     /// Those of them that cannot read what the others write.
     pub keyless: u64,
+    /// The agent's owner, for a brain that keeps things beside these records: what
+    /// it kept for one owner is never another's.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
 }
 
 /// What changed since a reader asked last.
@@ -159,6 +172,10 @@ pub struct Changes {
     pub all: bool,
     /// The nodes that were written or deleted by another place, each once.
     pub nodes: Vec<GraphNodeAt>,
+    /// Somebody else owned the agent when some of what it kept was written, and it
+    /// is gone since the reader asked last (persist `AgentSync::of_another_owner`):
+    /// what the brain kept beside the records is the former owner's too.
+    pub of_another_owner: bool,
     /// The agent, now.
     #[serde(flatten)]
     pub about: About,
@@ -215,7 +232,14 @@ impl AgentState {
             seen.note(&out);
             (was, seen.about.clone())
         };
-        if was != is {
+        if is.agent.is_some() && is.owner.is_none() {
+            // Read where it is not known, and again when something of another
+            // owner's went or the agent's places are looked at.
+            if let Ok(Some(at)) = agent_places::here(&self.engine).await {
+                self.seen().about.owner = at.owner;
+            }
+        }
+        if (was.agent, was.not_ready, was.places, was.keyless) != (is.agent.clone(), is.not_ready, is.places, is.keyless) {
             tracing::info!(agent = is.agent.as_deref().unwrap_or("-"), not_ready = is.not_ready.unwrap_or("-"),
                 places = is.places, keyless = is.keyless, "agent state: the agent and the places it runs in");
         }
@@ -301,6 +325,9 @@ impl AgentState {
                 _ = stop.changed() => continue,
             }
             let _pass = PassGuard::begin();
+            if look {
+                self.seen().about.owner = None;
+            }
             if look && owner.is_due() {
                 self.settle(&mut owner, &pens, &rooms).await;
             }
@@ -477,6 +504,14 @@ mod tests {
         assert!(!seen.since(seen.whole_from).all);
         // The node was started again: numbers from before it say nothing of it.
         assert!(Seen::new().since(first.next).all);
+        // What a former owner's agent kept goes, and the brain hears so once.
+        let before = seen.since(0).next;
+        assert!(!seen.since(before).of_another_owner);
+        seen.about.owner = Some("urn:alice".into());
+        seen.note(&AgentSync { of_another_owner: 3, ..some(&[]) });
+        let told = seen.since(before);
+        assert!(told.of_another_owner && told.nodes.is_empty() && told.about.owner.is_none());
+        assert!(!seen.since(told.next).of_another_owner, "once");
         // An agent that nobody owns has no records, and so no places.
         seen.note(&AgentSync { not_ready: Some("agent_without_owner"), ..AgentSync::default() });
         assert_eq!((seen.about.agent.as_deref(), seen.about.places), (None, 0));

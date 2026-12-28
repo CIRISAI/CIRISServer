@@ -595,8 +595,10 @@ record. Every call blocks and releases the GIL: not on an event loop.
   of this place only, and is recorded when it is put again.
 - `ciris_server.agent_graph_changes(since)`: the nodes that the other places
   changed, and who the agent is (`agent`, its number of `places`, and `not_ready`
-  where no record can be made here yet). `None` where the node keeps no agent's
-  graph.
+  where no record can be made here yet). `owner` is the agent's owner (absent
+  while it is not known) and `of_another_owner` says that records of a former
+  owner's went: what the brain kept for them beside the graph goes too. `None`
+  where the node keeps no agent's graph.
 - The node brings the graph to the rows that came by itself
   (`src/agent_state.rs`): the brain reads its graph as before and drops what it
   holds of it in memory.

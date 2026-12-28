@@ -885,11 +885,14 @@ fn deferral_rows(py: Python<'_>, ids: Vec<String>) -> PyResult<String> {
 }
 
 /// `agent_graph_changes(since=0) -> str | None` — JSON `{next, all, nodes,
-/// agent, not_ready, places, keyless}`: the nodes of the agent's graph that
+/// of_another_owner, agent, owner, not_ready, places, keyless}`: the nodes of the agent's graph that
 /// another place it runs in wrote or deleted since the call that answered
 /// `since` (`crate::agent_state`). `all`: read everything again. `agent` is whose
 /// records the graph keeps: a host that has not put its nodes as that agent does
-/// so now. `None` where no loop keeps the graph: no node runs in this process, or
+/// so now. `owner` is the agent's owner, absent while it is not known; what the
+/// host kept beside the graph for one owner is never another's, and
+/// `of_another_owner` says that something of a former owner's went since then.
+/// `None` where no loop keeps the graph: no node runs in this process, or
 /// one whose key is its agent's too. It reads memory only, for a host that asks
 /// every few seconds.
 #[pyfunction]
