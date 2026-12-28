@@ -1906,6 +1906,8 @@ pub struct RoomsHost {
     /// Each room as last read, kept while no statement of the store changes
     /// ([`Self::view`]).
     views: Arc<crate::shared_read::KeptReadings<Option<RoomView>>>,
+    /// Who holds which duty in a room, kept the same way ([`moderators`]).
+    duties: Arc<crate::shared_read::KeptReadings<moderators::Duties>>,
     /// Which content row is of which room ([`content`]).
     content: Arc<content::Content>,
     /// The rows of the rooms last read, with their words ([`opened`]).
@@ -3498,6 +3500,7 @@ impl RoomsHost {
             group_seats: Arc::default(),
             connect: Arc::default(),
             views: Arc::default(),
+            duties: Arc::default(),
             content: Arc::default(),
             opened: Arc::default(),
             grants_in: Arc::default(),

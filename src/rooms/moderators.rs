@@ -21,10 +21,13 @@ use ciris_persist::ask::produce::{self as pr, DutyConferral};
 use ciris_persist::ask::seats;
 use ciris_persist::federation::edition2::names::RowId;
 
-use super::{first_statement, now_ms, row_hex, rows, said, text_of, voice_entries, write_failed, Refusal, RoomView, RoomsHost, Writer, FOUNDING_DUTY};
+use super::{family_of_dimension, first_statement, now_ms, row_hex, rows, said, text_of, voice_entries, write_failed, Refusal, RoomView, RoomsHost, Writer, FOUNDING_DUTY};
 
 /// The reason id of whatever a room without a moderator cannot do.
 pub const LOCKED: &str = "community.locked";
+
+/// Each duty of a room, with the keys that hold it now.
+pub type Duties = BTreeMap<String, BTreeSet<String>>;
 
 /// An offer of the duty that has not become a seat.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -59,8 +62,8 @@ impl RoomsHost {
         if room.duty_holders.values().flatten().any(|k| room.roster.contains(k)) {
             return false;
         }
-        match self.nobody_holds_a_duty(&room.group).await {
-            Ok(locked) => locked,
+        match self.duties(&room.group).await {
+            Ok(held) => held.values().all(BTreeSet::is_empty),
             Err(e) => {
                 tracing::debug!(error = %e, room = %crate::connect_requests::short(&room.group), "whether a room has a moderator does not read yet; it counts as having one");
                 false
@@ -71,15 +74,17 @@ impl RoomsHost {
     /// Each duty of `room` with its holders now; as the founding names them while
     /// the rows are not all here.
     pub(crate) async fn duties_now(&self, room: &RoomView) -> BTreeMap<String, Vec<String>> {
-        match ciris_persist::ask::in_force::duty_holders(self.engine.federation_directory().as_ref(), &room.group).await {
+        match self.duties(&room.group).await {
             Ok(held) => held.into_iter().filter(|(_, k)| !k.is_empty()).map(|(d, k)| (d, k.into_iter().collect())).collect(),
             Err(_) => room.duty_holders.clone(),
         }
     }
 
-    async fn nobody_holds_a_duty(&self, group: &str) -> Result<bool, seats::AskError> {
-        let held = ciris_persist::ask::in_force::duty_holders(self.engine.federation_directory().as_ref(), group).await?;
-        Ok(held.values().all(BTreeSet::is_empty))
+    /// Persist's reading, kept until a statement changes: the list asks it of
+    /// every group.
+    async fn duties(&self, group: &str) -> Result<Duties, seats::AskError> {
+        let dir = self.engine.federation_directory();
+        self.duties.get(dir.as_ref(), group, ciris_persist::ask::in_force::duty_holders(dir.as_ref(), group)).await
     }
 
     /// The moderators of `room`, and the offers that are open.
@@ -89,11 +94,14 @@ impl RoomsHost {
     pub async fn moderators(&self, room: &RoomView) -> Result<Moderators, Refusal> {
         let undecided = |e: String| said(503, "community.undecided", "The room has no member list yet.", e);
         let dir = self.engine.federation_directory();
-        let held = ciris_persist::ask::in_force::duty_holders(dir.as_ref(), &room.group)
+        let held = self
+            .duties(&room.group)
             .await
             .map_err(|e| undecided(format!("duty_holders({}): {e}", room.group)))?;
         let now = held.get(FOUNDING_DUTY).cloned().unwrap_or_default();
-        let family = ciris_verify_core::namespace_match::family_id(ciris_persist::federation::self_at_login::DIMENSION_DELEGATES_TO);
+        let Some(family) = family_of_dimension(ciris_persist::federation::self_at_login::DIMENSION_DELEGATES_TO) else {
+            return Err(undecided("the family of a conferral is not registered".to_owned()));
+        };
         let mut offers = Vec::new();
         for member in room.roster.iter().filter(|m| !now.contains(*m)) {
             let about = dir.edition2_statements_about(&family, member).await.map_err(|e| undecided(e.to_string()))?;
