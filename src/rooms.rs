@@ -311,6 +311,9 @@ mod let_in;
 // 0.7.7: mail that a mail node holds goes again until something comes of it.
 mod held;
 mod pass_steps;
+// 0.7.11: a person's other devices and their contacts' learn where each is.
+mod addresses;
+pub(crate) use addresses::{AddressesHandler, ADDRESSES_KIND};
 // 0.7.11: when a contact that could not be reached is dialled again (#1152).
 pub(crate) mod redial;
 // 0.7.7: who an invitation is from; the claim is proven first.
@@ -1915,6 +1918,9 @@ pub struct RoomsHost {
     dials: Arc<Mutex<BTreeMap<String, Arc<DialTurn>>>>,
     /// The contacts that could not be reached ([`redial`]).
     redials: Arc<Mutex<redial::Redials>>,
+    /// The addresses told to linked devices ([`addresses`]).
+    addresses_told: Arc<Mutex<addresses::Told>>,
+    addresses_telling: Arc<std::sync::atomic::AtomicBool>,
     /// One yes to a room's invitation at a time, by room ([`Self::answer_as`]).
     yeses: Arc<Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<()>>>>>,
 }
@@ -3492,6 +3498,8 @@ impl RoomsHost {
             device_placed: Arc::default(),
             dials: Arc::default(),
             redials: Arc::default(),
+            addresses_told: Arc::default(),
+            addresses_telling: Arc::default(),
             yeses: Arc::default(),
         }
     }
