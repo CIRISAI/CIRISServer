@@ -886,6 +886,45 @@ async fn a_removed_member_does_not_come_back_by_an_old_yes() {
     let _ = (std::fs::remove_dir_all(&a.home), std::fs::remove_dir_all(&b.home), std::fs::remove_dir_all(&c.home));
 }
 
+/// Two yeses to one invitation in the same moment (the person opens the chat
+/// while this node settles a chat both began): one room key is offered, and it
+/// is the one B holds and A lets in.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_yeses_at_once_offer_one_room_key() {
+    let [a, b] = two_nodes(["y2a", "y2b"], 0x9b).await;
+    let room = a.rooms.found(&a.pen, "at once", true).await.expect("found");
+    let id = room.group.clone();
+    let intro = b.rooms.device_rows(&b.pen).await.expect("B's device rows");
+    a.rooms.invite(&room, &a.pen, b.pen.iss(), &intro).await.expect("invite");
+    let held = rooms_support::until(90, || async {
+        b.rooms.read_mail(&b.pen).await.ok()?;
+        b.rooms.invitations().await.ok()?.into_iter().find(|i| i.room == id)
+    })
+    .await;
+    assert!(held.is_some(), "B never held the invitation");
+    let _ = b.rooms.notes();
+    let (one, two) = tokio::join!(b.rooms.answer(&b.pen, &id, true), b.rooms.answer(&b.pen, &id, true));
+    one.expect("the first yes");
+    two.expect("the second yes");
+    let offered: Vec<String> = b
+        .rooms
+        .notes()
+        .into_iter()
+        .filter_map(|n| n.strip_prefix("room key ")?.split_once(&format!(" offered for {id}")).map(|(k, _)| k.to_owned()))
+        .collect();
+    assert_eq!(offered.len(), 2, "both said yes: {offered:?}");
+    assert_eq!(offered[0], offered[1], "two room keys were offered for one invitation");
+    assert_eq!(voice_of(&b, &id).await, offered[0], "B holds another key than it offered");
+    let seated = rooms_support::until(120, || async {
+        let _ = b.rooms.read_mail(&b.pen).await;
+        let _ = a.rooms.read_mail(&a.pen).await;
+        roster_on(&a, &id).await.contains(&offered[0]).then_some(())
+    })
+    .await;
+    assert!(seated.is_some(), "A never let B in; notes {:?}", a.rooms.notes());
+    let _ = (std::fs::remove_dir_all(&a.home), std::fs::remove_dir_all(&b.home));
+}
+
 /// B's yes reaches A twice, in two envelopes: it is one answer. A proposes B's
 /// key once and lets it in once. (A yes that a mail node held is sent again
 /// until something comes of it, `rooms/held.rs`.)

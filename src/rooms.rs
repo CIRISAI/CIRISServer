@@ -1910,6 +1910,8 @@ pub struct RoomsHost {
     device_placed: Arc<crate::shared_read::KeptReadings<bool>>,
     /// The dials by code, by node ([`DialTurn`]).
     dials: Arc<Mutex<BTreeMap<String, Arc<DialTurn>>>>,
+    /// One yes to a room's invitation at a time, by room ([`Self::answer_as`]).
+    yeses: Arc<Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<()>>>>>,
 }
 
 /// What [`RoomsHost::sign_owed_receipts`] did.
@@ -3506,6 +3508,7 @@ impl RoomsHost {
             installed: Arc::default(),
             device_placed: Arc::default(),
             dials: Arc::default(),
+            yeses: Arc::default(),
         }
     }
 
@@ -7830,6 +7833,19 @@ impl RoomsHost {
     async fn answer_as(&self, person: &Writer, inv: Invitation, accept: bool) -> Result<String, Refusal> {
         let voices = self.voices().await?;
         let room = inv.room.as_str();
+        // A yes looks for this person's room key and mints one where there is
+        // none. Both may say it in the same moment, the person's own "open the
+        // chat" and the settling of a chat both began: each minted a key, one of
+        // them was kept, and the inviter let the other one in (Agent,
+        // 2026-12-28). The second finds the first one's key. A no takes no
+        // turn: leaving a room says it from inside a yes.
+        let turn = accept.then(|| {
+            Arc::clone(self.yeses.lock().unwrap_or_else(std::sync::PoisonError::into_inner).entry(room.to_owned()).or_default())
+        });
+        let _turn = match &turn {
+            Some(t) => Some(t.lock().await),
+            None => None,
+        };
         if accept {
             // CC 3.4 rc24 (CIRISServer#1023): no room key, no acceptance, to an
             // invitation that claims a refused peer. Every accept passes here:
