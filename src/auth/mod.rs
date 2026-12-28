@@ -34,6 +34,7 @@ pub mod attestation;
 /// `POST /v1/setup/root` claim — the founder-becomes-`SYSTEM_ADMIN` flow that
 /// unblocks owner-gated `POST /v1/federation/peering`.
 pub mod bootstrap;
+pub(crate) mod brake;
 pub mod consent;
 pub mod device_auth;
 pub mod erasure;

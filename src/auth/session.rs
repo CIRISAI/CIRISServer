@@ -1049,7 +1049,7 @@ pub async fn resolve_bearer(
     }))
 }
 
-async fn login(State(st): State<SessionState>, body: axum::body::Bytes) -> Response {
+async fn login(State(st): State<SessionState>, ext: axum::http::Extensions, headers: HeaderMap, body: axum::body::Bytes) -> Response {
     let req: LoginRequest = match serde_json::from_slice(&body) {
         Ok(r) => r,
         // CIRISServer#1063: a body the node cannot read is said by its own id;
@@ -1063,6 +1063,26 @@ async fn login(State(st): State<SessionState>, body: axum::body::Bytes) -> Respo
             )
         }
     };
+
+    // CIRISServer#1150: after a few wrong tries the next one waits, asked before
+    // the name is looked up, so that a wait says nothing of who exists.
+    let peer = ext.get::<axum::extract::ConnectInfo<std::net::SocketAddr>>().map(|c| c.0.ip());
+    let attempt = super::brake::Try::of(
+        crate::caller_address::caller_address(&headers, peer),
+        crate::caller_address::is_own_device(&headers, peer),
+        &req.username,
+    );
+    if let Some(wait) = attempt.must_wait() {
+        let secs = wait.as_secs().max(1);
+        let mut answer = super::refusal::refuse_with(
+            StatusCode::TOO_MANY_REQUESTS,
+            "auth.login.too_many_tries",
+            "Too many wrong passwords in a row. Wait a moment, then try again.",
+            serde_json::json!({ "retry_after_secs": secs }),
+        );
+        answer.headers_mut().insert(axum::http::header::RETRY_AFTER, secs.into());
+        return answer;
+    }
 
     // Resolve the login identifier → WA cert the way the agent's `_users` cache
     // did (multi-key): `wa_id`, OAuth `"<provider>:<external_id>"`, OR the human
@@ -1107,6 +1127,7 @@ async fn login(State(st): State<SessionState>, body: axum::body::Bytes) -> Respo
                      alone is refused)"
                 );
             }
+            attempt.was_wrong();
             return refuse(
                 StatusCode::UNAUTHORIZED,
                 "auth.login.invalid_credentials",
@@ -1173,6 +1194,7 @@ async fn login(State(st): State<SessionState>, body: axum::body::Bytes) -> Respo
         // The SAME reason_id and the byte-identical body as the resolve miss
         // above — a caller must not be able to probe which accounts exist
         // (pinned by tests/login_identifier.rs).
+        attempt.was_wrong();
         return refuse(
             StatusCode::UNAUTHORIZED,
             "auth.login.invalid_credentials",
@@ -1180,6 +1202,7 @@ async fn login(State(st): State<SessionState>, body: axum::body::Bytes) -> Respo
         );
     }
 
+    attempt.was_right();
     let _ = store::touch_login(&st.engine, &cert.wa_id).await;
     let role = UserRole::from_wa_role(cert.role);
     // The success path logs in the SAME place as the failures, so "it worked"
