@@ -37,7 +37,7 @@ on:
   # THE AGENT'S RELEASE calls this (Eric 2026-11-29: the installers are agent
   # release assets). CIRISAgent's release job calls
   #   uses: CIRISAI/CIRISServer/.github/workflows/desktop-installers.yml@main
-  #   with: { agent_ref: <its tag> }
+  #   with: { agent_ref: <its tag>, server_ref: <the server's tag> }
   # then downloads the `ciris-installer-<target>` artifacts and attaches them
   # to its own release with its own token. Both repos are public, so no
   # cross-repo token is needed.
@@ -57,6 +57,13 @@ on:
       upgrade_to:
         type: string
         default: ""
+      server_ref:
+        # No default: `main` was one, and its installers/ are older than the
+        # releases' (3.1.4 nearly shipped a Mac app without the right to reach
+        # the home network).
+        description: "CIRISServer ref the shells are checked out at: the tag of the server version in the payload"
+        type: string
+        required: true
   push:
     tags: ['v*']
   # A PR that touches the shells runs them (5 legs, 2 macOS: only then).
@@ -76,10 +83,18 @@ jobs:
 
   windows:
     needs: payload
+    # Not only when all five payloads were built: a missing Mac kept Windows and
+    # Linux from being built, too. Its own missing payload stops a leg below.
+    if: ${{ !cancelled() }}
     runs-on: windows-latest
     timeout-minutes: 45
     steps:
+      # Under workflow_call (the agent's release) a bare checkout fetches the CALLER's
+      # repo, which has no installers/desktop (agent v2.24.1-stable run 46344054525).
       - uses: actions/checkout@v4
+        with:
+          repository: CIRISAI/CIRISServer
+          ref: ${{ inputs.server_ref || github.sha }}
       - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
@@ -137,7 +152,10 @@ jobs:
   # code that runs is FROM's); FROM=2.23.2 TO=2.24.0 once 2.24.0 is on PyPI.
   windows-upgrade:
     needs: windows
-    if: inputs.run_upgrade != false
+    # run_upgrade exists only under workflow_call; on a direct dispatch it is null, and
+    # `null != false` is false in Actions (both coerce to 0), which skipped the leg
+    # (run 46354294185). Compare its text instead: only an explicit false skips.
+    if: format('{0}', inputs.run_upgrade) != 'false'
     runs-on: windows-latest
     timeout-minutes: 45
     env:
@@ -228,6 +246,9 @@ jobs:
 
   macos:
     needs: payload
+    # Not only when all five payloads were built: a missing Mac kept Windows and
+    # Linux from being built, too. Its own missing payload stops a leg below.
+    if: ${{ !cancelled() }}
     strategy:
       fail-fast: false
       matrix:
@@ -239,7 +260,12 @@ jobs:
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     steps:
+      # Under workflow_call (the agent's release) a bare checkout fetches the CALLER's
+      # repo, which has no installers/desktop (agent v2.24.1-stable run 46344054525).
       - uses: actions/checkout@v4
+        with:
+          repository: CIRISAI/CIRISServer
+          ref: ${{ inputs.server_ref || github.sha }}
       - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
@@ -276,6 +302,9 @@ jobs:
 
   linux:
     needs: payload
+    # Not only when all five payloads were built: a missing Mac kept Windows and
+    # Linux from being built, too. Its own missing payload stops a leg below.
+    if: ${{ !cancelled() }}
     strategy:
       fail-fast: false
       matrix:
@@ -287,7 +316,12 @@ jobs:
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     steps:
+      # Under workflow_call (the agent's release) a bare checkout fetches the CALLER's
+      # repo, which has no installers/desktop (agent v2.24.1-stable run 46344054525).
       - uses: actions/checkout@v4
+        with:
+          repository: CIRISAI/CIRISServer
+          ref: ${{ inputs.server_ref || github.sha }}
       - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
