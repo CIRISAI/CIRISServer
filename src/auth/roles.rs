@@ -13,7 +13,7 @@
 //! The bridge: `wa_cert.role` (`root|authority|observer`, persist [`WaRole`]) →
 //! [`UserRole`] (`ROOT→SYSTEM_ADMIN`, `AUTHORITY→AUTHORITY`, `OBSERVER→OBSERVER`).
 
-use ciris_persist::wa_cert::WaRole;
+use crate::gone::persist::wa_cert::WaRole;
 
 // ─── The CEG role-set (federation-native) ───────────────────────────────────
 

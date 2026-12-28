@@ -1,0 +1,17 @@
+{
+  "harness": 2,
+  "$comment": "CIRISServer's manifest for CIRISHarness (requirements \u00a72.7). `build.server` is how a pull request tests its own build (`server: build`); .github/actions/harness-build-setup is copied from CIRISHarness examples/server/harness-build-setup/action.yml. Card-plan entries (cards, registry, card model, bindings, adapters) come with the add_device dial.",
+  "host": "CIRISServer",
+  "runs": "harness/runs",
+  "topologies": "harness/native/topology.py",
+  "csd4_catalog": "harness/csd4/catalog",
+  "csd4_requirements": "harness/csd4/catalog/requirements.yaml",
+  "build": {
+    "server": {
+      "cmd": "cargo build --profile harness --bin ciris-server",
+      "output": "target/harness/ciris-server",
+      "setup_action": "./.github/actions/harness-build-setup",
+      "timeout_minutes": 75
+    }
+  }
+}

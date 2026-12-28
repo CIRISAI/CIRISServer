@@ -153,7 +153,7 @@ impl KeyRole {
     /// The `identity_type` this role's key carries in the federation directory.
     #[must_use]
     pub const fn identity_type(self) -> &'static str {
-        use ciris_persist::federation::types::identity_type;
+        use crate::gone::persist::federation::types::identity_type;
         match self {
             Self::Node => identity_type::NODE,
             Self::Fed => identity_type::USER,
@@ -210,7 +210,7 @@ impl KeyRole {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ciris_persist::federation::types::identity_type;
+    use crate::gone::persist::federation::types::identity_type;
 
     /// **I1/I2.** The node alias is a fixed literal, not a function of anything.
     ///

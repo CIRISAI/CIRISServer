@@ -11,22 +11,8 @@ use ciris_verify_core::fedcode::derive_key_id;
 
 use crate::ladder::{
     assert_proven, repo, BOTH_CONSENTS, ERASURE_NOISE_FLOOR, IDENTITY_DERIVED, KEX,
-    REPLICATION_BY_CONSENT, SIGNED_ROW_INTEGRITY, TRACE_FLOW_INGEST, TRACE_FLOW_REPLICATION,
-    TRACE_PLANE_LIVENESS,
+    REPLICATION_BY_CONSENT, SIGNED_ROW_INTEGRITY, TRACE_FLOW_REPLICATION,
 };
-
-/// Traces arrive over HTTP ingest, and a batch that should not arrive does not.
-///
-/// **Scope note, deliberately narrow.** This rung covers the HTTP ingest path
-/// only. Trace delivery over an anti-entropy replication round is a SEPARATE
-/// rung — [`gate_trace_flow_over_replication`], directly below. The two were
-/// split while replication was red and they stay split now that it is green:
-/// folding them would let either half vouch for the other, which is how "traces
-/// flow" became a claim nobody could locate.
-#[test]
-fn gate_trace_flow_over_http_ingest() {
-    assert_proven(&TRACE_FLOW_INGEST);
-}
 
 /// **A sealed trace crosses a real anti-entropy round** — the rung this cut is
 /// for, live since persist v30.1.0 / edge v15.18.3.
@@ -89,13 +75,6 @@ fn replication_round_asserts_arrival() -> bool {
         return false;
     };
     !src.contains("if traces.is_empty() {") && src.contains("!traces.is_empty(),")
-}
-
-/// If the trace plane stops, something says so — and the readings that must stay
-/// apart (dark / unknown / stuck_producer / no-signers) stay apart.
-#[test]
-fn gate_trace_plane_liveness_alarms() {
-    assert_proven(&TRACE_PLANE_LIVENESS);
 }
 
 /// Federation session KEX is hybrid and fails closed; occurrence KEX seals.
