@@ -477,13 +477,57 @@ pub async fn put_all(engine: &Engine, ends: &Ends) -> usize {
     for st in ends.statement_bytes() {
         match engine.put_edition2_statement(&st, None).await {
             Ok(_) => taken += 1,
-            Err(e) => tracing::info!(error = %e, node = %ends.node, "owner binding ends: an end waits at the door; it is put again"),
+            Err(e) => tracing::info!(error = %e, node = %ends.node, "owner binding ends: the store does not take this end now"),
         }
     }
     if taken > 0 {
         crate::mesh_runtime::wake_store().await;
     }
     taken
+}
+
+/// The contacts these ends are addressed to: whoever a binding they end names.
+fn contacts_told(ends: &Ends) -> BTreeSet<String> {
+    ends.past
+        .iter()
+        .filter_map(|h| hex::decode(h).ok())
+        .filter_map(|b| ciris_persist::ask::rows::decode_statement(&b).ok())
+        .filter(|r| ends.bindings.contains(&r.row_id.hex()))
+        .filter_map(|r| r.payload.get_text("for_key_id").and_then(ciris_verify_core::cde::Value::as_text).map(str::to_owned))
+        .collect()
+}
+
+/// Who can be told of an end at this moment.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Reach {
+    /// A link stands to somebody the ends are for: another device of the person's
+    /// own, a node of a contact, or anybody where a binding was public.
+    pub somebody: bool,
+    /// Contacts the ends are for and no link stands to. They learn of it from
+    /// another device of the person's, if there is one, and else not.
+    pub contacts_not_connected: usize,
+}
+
+/// `linked`: the person each linked node belongs to (`None`: it reads none).
+fn reach_of(told: &BTreeSet<String>, owner: &str, to_everybody: bool, linked: &[Option<String>]) -> Reach {
+    let here = |who: &str| linked.iter().flatten().any(|p| p == who);
+    let not = told.iter().filter(|c| !here(c)).count();
+    Reach { somebody: here(owner) || not < told.len() || (to_everybody && !linked.is_empty()), contacts_not_connected: not }
+}
+
+/// [`Reach`] of `ends` over the nodes a link stands to (`mesh_runtime`,
+/// `attributed_peers`).
+pub async fn reach(engine: &Engine, ends: &Ends, linked: &[String]) -> Reach {
+    let mut persons = Vec::with_capacity(linked.len());
+    for node in linked.iter().filter(|n| **n != ends.node) {
+        persons.push(crate::auth::ownership::node_owner(engine, node).await.ok().flatten());
+    }
+    let to_everybody = ends
+        .statement_bytes()
+        .iter()
+        .filter_map(|b| ciris_persist::ask::rows::decode_statement(b).ok())
+        .any(|r| r.family == "key:revocation");
+    reach_of(&contacts_told(ends), &ends.owner, to_everybody, &persons)
 }
 
 /// Have these ends concluded? Every end is held, and either (for this node's
@@ -623,6 +667,22 @@ mod tests {
             contact_ends_latest([("bob", "n1", t), ("bob", "n2", t)], &BTreeMap::new(), &[], t + 1);
         assert_eq!(latest.get("bob"), Some(&t));
         assert!(complete);
+    }
+
+    #[test]
+    fn who_can_be_told_is_whoever_a_link_stands_to() {
+        let told: BTreeSet<String> = ["ben", "cleo"].map(str::to_owned).into();
+        let l = |who: &[Option<&str>]| who.iter().map(|w| w.map(str::to_owned)).collect::<Vec<_>>();
+        let of = |everybody, who: &[Option<&str>]| {
+            let r = reach_of(&told, "ada", everybody, &l(who));
+            (r.somebody, r.contacts_not_connected)
+        };
+        assert_eq!(of(false, &[]), (false, 2));
+        assert_eq!(of(false, &[Some("ben"), Some("ben"), None]), (true, 1));
+        assert_eq!(of(false, &[Some("ada")]), (true, 2), "an own other device hands it on");
+        assert_eq!(of(false, &[None, Some("dora")]), (false, 2), "a relay and a stranger are told nothing");
+        assert_eq!(of(true, &[None]), (true, 2), "what was public is ended in public, over the relay");
+        assert_eq!(reach_of(&BTreeSet::new(), "ada", false, &l(&[Some("ben")])), Reach::default());
     }
 
     #[test]

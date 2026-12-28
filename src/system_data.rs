@@ -809,6 +809,9 @@ struct ResetAccountRequest {
     #[serde(default)]
     #[allow(dead_code)]
     reason: Option<String>,
+    /// How long the act may wait for a link to take the ends ([`tell_for`]).
+    #[serde(default)]
+    wait_secs: Option<u64>,
 }
 
 async fn reset_account(
@@ -831,6 +834,7 @@ async fn reset_account(
     let req: ResetAccountRequest = serde_json::from_slice(&body).unwrap_or(ResetAccountRequest {
         confirm: false,
         reason: None,
+        wait_secs: None,
     });
     if !req.confirm {
         return err(
@@ -839,7 +843,7 @@ async fn reset_account(
         );
     }
 
-    let (cleared, ownership) = match end_ownership_then_clear(&st, "reset", Item::RESET).await {
+    let (cleared, ownership, not_connected) = match end_ownership_then_clear(&st, "reset", Item::RESET, tell_for(req.wait_secs)).await {
         Ok(v) => v,
         Err(resp) => return resp,
     };
@@ -876,6 +880,10 @@ async fn reset_account(
                 // the node may read as the same person's again).
                 "ownership": ownership.word(),
                 "owner_bindings_ended": ownership.count(),
+                // Contacts there was no link to when the ownership ended
+                // (`null` where it was not ended). It does not say the others
+                // have taken it: nobody can know that.
+                "contacts_not_connected": not_connected,
                 "ownership_not_ended": ownership.not_ended(),
                 "process_ends": PROCESS_ENDS,
             }
@@ -894,6 +902,19 @@ async fn reset_account(
 /// (`the_ownership_feature_is_named_only_with_the_ending_wired`).
 pub const FEATURE_RESET_ENDS_OWNERSHIP: &str = "node:reset-ends-ownership";
 
+/// How long an act waits, once its ends are in the store and before anything is
+/// removed, for a link to take them. Whoever is not told goes on seeing the
+/// device as the person's: after Erase everything the node is a stranger with a
+/// new key and cannot bring them later (CC 6.1.9).
+const TELL_FOR: std::time::Duration = std::time::Duration::from_secs(3);
+/// The most the app may ask for: it gives a silent node 10 s on a phone.
+const TELL_FOR_AT_MOST: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// `wait_secs` of either request.
+fn tell_for(asked: Option<u64>) -> std::time::Duration {
+    asked.map_or(TELL_FOR, |s| std::time::Duration::from_secs(s).min(TELL_FOR_AT_MOST))
+}
+
 /// CIRISServer#1092, for both acts: end the owner's bindings of this node
 /// (signed BEFORE anything is removed), then write the record that finishes
 /// the act at the next start (so a stop from here on still ends as the whole
@@ -907,7 +928,8 @@ async fn end_ownership_then_clear(
     st: &SystemDataState,
     kind: &str,
     items: &[Item],
-) -> Result<(Cleared, ResetOwnership), Response> {
+    tell_for: std::time::Duration,
+) -> Result<(Cleared, ResetOwnership, Option<usize>), Response> {
     let ownership = end_ownership_for_reset(&st.engine, &st.cfg).await;
     if let ResetOwnership::Failed(why) = &ownership {
         return Err(crate::auth::refusal::refuse_detail(
@@ -970,6 +992,7 @@ async fn end_ownership_then_clear(
     // The ends, also where the start reads them; the record still carries
     // them if this does not land.
     let mut ends_kept = true;
+    let mut not_connected = None;
     if let Some(e) = &ended {
         if let Err(err) = crate::owner_binding_ends::save(&st.cfg.home, e) {
             tracing::warn!(error = %err, "the signed ends are kept in the record only; the next start moves them");
@@ -977,6 +1000,17 @@ async fn end_ownership_then_clear(
         }
         crate::owner_binding_ends::note_ended(e);
         crate::owner_binding_ends::put_all(&st.engine, e).await;
+        // Nobody can say who has TAKEN a row, only who a link stands to: with
+        // somebody there the act waits for as long as a row takes to leave,
+        // with nobody there it does not.
+        let linked = crate::mesh_runtime::current().map(|m| m.attributed_peers()).unwrap_or_default();
+        let reach = crate::owner_binding_ends::reach(&st.engine, e, &linked).await;
+        tracing::info!(somebody = reach.somebody, contacts_not_connected = reach.contacts_not_connected,
+            waits_ms = if reach.somebody { tell_for.as_millis() as u64 } else { 0 }, "the ends of the ownership leave before anything is removed");
+        if reach.somebody {
+            tokio::time::sleep(tell_for).await;
+        }
+        not_connected = Some(reach.contacts_not_connected);
     }
     let mut cleared = clear_now(&st.cfg, kind, items);
     // The record written above is ours: with nothing left, and the ends in
@@ -985,7 +1019,7 @@ async fn end_ownership_then_clear(
         let _ = std::fs::remove_file(st.cfg.home.join(PENDING));
         cleared.finishes_on_restart = false;
     }
-    Ok((cleared, ownership))
+    Ok((cleared, ownership, not_connected))
 }
 
 /// What Start over or Erase everything did about the owner's bindings of
@@ -1119,6 +1153,9 @@ struct WipeSigningKeyRequest {
     #[serde(default)]
     #[allow(dead_code)]
     reason: Option<String>,
+    /// How long the act may wait for a link to take the ends ([`tell_for`]).
+    #[serde(default)]
+    wait_secs: Option<u64>,
 }
 
 async fn wipe_signing_key(
@@ -1141,6 +1178,7 @@ async fn wipe_signing_key(
             confirm_key_loss: false,
             confirm_wallet_loss: false,
             reason: None,
+            wait_secs: None,
         });
     if !req.confirm {
         return err(
@@ -1159,7 +1197,7 @@ async fn wipe_signing_key(
     // CIRISServer#1092: the ownership ends first, with the key that is about
     // to be destroyed; the ends leave by the mesh now and by the kept file at
     // the next start.
-    let (cleared, ownership) = match end_ownership_then_clear(&st, "wipe", Item::WIPE).await {
+    let (cleared, ownership, not_connected) = match end_ownership_then_clear(&st, "wipe", Item::WIPE, tell_for(req.wait_secs)).await {
         Ok(v) => v,
         Err(resp) => return resp,
     };
@@ -1199,6 +1237,10 @@ async fn wipe_signing_key(
                 "finishes_on_restart": cleared.finishes_on_restart,
                 "ownership": ownership.word(),
                 "owner_bindings_ended": ownership.count(),
+                // Contacts there was no link to when the ownership ended
+                // (`null` where it was not ended). It does not say the others
+                // have taken it: nobody can know that.
+                "contacts_not_connected": not_connected,
                 "ownership_not_ended": ownership.not_ended(),
                 "process_ends": PROCESS_ENDS,
                 // What Erase everything does NOT reach and is really on this
@@ -1404,6 +1446,13 @@ mod tests {
     fn is_root() -> bool {
         // SAFETY: geteuid has no preconditions and cannot fail.
         unsafe { libc::geteuid() == 0 }
+    }
+
+    #[test]
+    fn the_wait_before_erasing_is_short_and_has_an_end() {
+        let asked = |b: &str| tell_for(serde_json::from_str::<ResetAccountRequest>(b).expect("a request").wait_secs).as_secs();
+        assert_eq!(asked(r#"{"confirm":true}"#), 3, "app 0.8.2 names no time");
+        assert_eq!((asked(r#"{"wait_secs":0}"#), asked(r#"{"wait_secs":8}"#), asked(r#"{"wait_secs":600}"#)), (0, 8, 10));
     }
 
     #[test]
