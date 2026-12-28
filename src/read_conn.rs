@@ -104,13 +104,20 @@ impl<Io> Kept<Io> {
         Self { io, stands: Stands::New, since: now, wake: Box::pin(tokio::time::sleep_until(now + limits.0)), limits }
     }
 
-    fn wrote(&mut self, bytes: &[u8]) {
-        self.stands = self.stands.after_a_write(bytes);
+    /// Something was written. Where that begins an answer, the clock is set here:
+    /// the reader was asked while the request was inside and is not asked again
+    /// by itself, so an answered connection stayed open for good.
+    fn wrote(&mut self, cx: &mut Context<'_>, bytes: &[u8]) {
+        let before = self.stands;
+        self.stands = before.after_a_write(bytes);
         self.since = Instant::now();
+        if self.stands != before || self.wake.is_elapsed() {
+            let _ = self.quiet_too_long(cx);
+        }
     }
 
-    /// With nothing to read: whether it has been quiet for too long. Wakes the
-    /// reader when that would be so.
+    /// Whether it has been quiet for too long. Else the connection's task is
+    /// woken when that would be so, and its reader asks again.
     fn quiet_too_long(&mut self, cx: &mut Context<'_>) -> bool {
         let Some(until) = self.stands.quiet_for(self.limits).map(|d| self.since + d) else { return false };
         if Instant::now() >= until {
@@ -157,7 +164,7 @@ impl<Io: AsyncWrite + Unpin> AsyncWrite for Kept<Io> {
     fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
         let r = Pin::new(&mut self.io).poll_write(cx, buf);
         if matches!(r, Poll::Ready(Ok(n)) if n > 0) {
-            self.wrote(buf);
+            self.wrote(cx, buf);
         }
         r
     }
@@ -165,7 +172,7 @@ impl<Io: AsyncWrite + Unpin> AsyncWrite for Kept<Io> {
     fn poll_write_vectored(mut self: Pin<&mut Self>, cx: &mut Context<'_>, bufs: &[io::IoSlice<'_>]) -> Poll<io::Result<usize>> {
         let r = Pin::new(&mut self.io).poll_write_vectored(cx, bufs);
         if matches!(r, Poll::Ready(Ok(n)) if n > 0) {
-            self.wrote(bufs.iter().find(|b| !b.is_empty()).map_or(&[][..], |b| &b[..]));
+            self.wrote(cx, bufs.iter().find(|b| !b.is_empty()).map_or(&[][..], |b| &b[..]));
         }
         r
     }

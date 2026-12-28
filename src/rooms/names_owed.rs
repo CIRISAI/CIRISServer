@@ -752,6 +752,7 @@ mod tests {
         let waits = || Unread { names: BTreeSet::from(["bens-node".to_owned()]), key: false };
         let mut owed = NamesOwed::default();
         owed.at_start("room", false);
+        assert_eq!(owed.due(), ["room"], "the look at the start");
         owed.read("room", waits());
         assert_eq!(owed.next_late_look(), None, "nothing landed");
         owed.rows_landed(t0);
