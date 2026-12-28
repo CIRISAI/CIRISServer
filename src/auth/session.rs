@@ -1064,25 +1064,29 @@ async fn login(State(st): State<SessionState>, ext: axum::http::Extensions, head
         }
     };
 
-    // CIRISServer#1150: after a few wrong tries the next one waits, asked before
-    // the name is looked up, so that a wait says nothing of who exists.
+    // CIRISServer#1150: after a few wrong tries the next one waits, asked and
+    // counted before the name is looked up, so that a wait says nothing of who
+    // exists, and tries sent at once are each counted.
     let peer = ext.get::<axum::extract::ConnectInfo<std::net::SocketAddr>>().map(|c| c.0.ip());
-    let attempt = super::brake::Try::of(
+    let attempt = match super::brake::Try::begin(
         crate::caller_address::caller_address(&headers, peer),
         crate::caller_address::is_own_device(&headers, peer),
         &req.username,
-    );
-    if let Some(wait) = attempt.must_wait() {
-        let secs = wait.as_secs().max(1);
-        let mut answer = super::refusal::refuse_with(
-            StatusCode::TOO_MANY_REQUESTS,
-            "auth.login.too_many_tries",
-            "Too many wrong passwords in a row. Wait a moment, then try again.",
-            serde_json::json!({ "retry_after_secs": secs }),
-        );
-        answer.headers_mut().insert(axum::http::header::RETRY_AFTER, secs.into());
-        return answer;
-    }
+    ) {
+        Ok(t) => t,
+        Err(wait) => {
+            // Rounded up: a try at the second named is let through.
+            let secs = wait.as_secs() + u64::from(wait.subsec_nanos() > 0);
+            let mut answer = super::refusal::refuse_with(
+                StatusCode::TOO_MANY_REQUESTS,
+                "auth.login.too_many_tries",
+                "Too many wrong passwords in a row. Wait a moment, then try again.",
+                serde_json::json!({ "retry_after_secs": secs }),
+            );
+            answer.headers_mut().insert(axum::http::header::RETRY_AFTER, secs.into());
+            return answer;
+        }
+    };
 
     // Resolve the login identifier → WA cert the way the agent's `_users` cache
     // did (multi-key): `wa_id`, OAuth `"<provider>:<external_id>"`, OR the human
@@ -1150,6 +1154,7 @@ async fn login(State(st): State<SessionState>, ext: axum::http::Extensions, head
                 "login REFUSED: this name resolves to more than one active cert. Choosing one \
                  would authenticate the caller as whichever the node ordered first."
             );
+            attempt.was_none();
             return refuse(
                 StatusCode::CONFLICT,
                 "auth.login.ambiguous_name",
@@ -1158,6 +1163,7 @@ async fn login(State(st): State<SessionState>, ext: axum::http::Extensions, head
         }
         Err(e) => {
             tracing::warn!(error = %e, "login failed: identity store unavailable");
+            attempt.was_none();
             return refuse(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "auth.login.store_unavailable",
