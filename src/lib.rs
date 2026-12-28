@@ -114,6 +114,7 @@ pub mod connect_requests;
 /// 0.6 rev 20: one log line per contact transition.
 pub mod contact_trace;
 pub mod owner_requests;
+pub(crate) mod own_devices;
 pub mod owner_binding_ends;
 pub mod owner_signer_capsule;
 

@@ -1167,6 +1167,7 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
     // events, on the running mesh (none without one).
     let add_device_rooms = rooms_host.clone();
     let withdrawal_sweep_rooms = rooms_host.clone();
+    let removal_rooms = rooms_host.clone();
     let add_device_host = match mesh.as_ref() {
         Some(m) => crate::add_device::AddDevice::install(rooms_host.clone(), Arc::clone(m)).await,
         None => None,
@@ -1643,9 +1644,10 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
                     // 62 retired (put_family, add_member, ...); not mounted. Rooms are
                     // the 0.6 group (/v1/communities, /v1/chat).
                     // THE OWNER'S DEVICES (FSD §2): release a node, relabel a key.
-                    .merge(crate::self_devices::router(
+                    .merge(crate::self_devices::router_with(
                         Arc::clone(&engine),
                         crate::user_seed_dir(&cfg),
+                        Some(removal_rooms),
                     ))
                     // WHICH DEVICE IS ANSWERING (CC 3.1.3.1, FSD/SESSION_CLAIMS.md):
                     // `GET /v1/self/sessions` — every exchange of the person's a

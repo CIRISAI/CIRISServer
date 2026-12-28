@@ -92,6 +92,9 @@ const MAX_LABEL_CHARS: usize = 64;
 struct SelfState {
     engine: Arc<Engine>,
     user_seed_dir: std::path::PathBuf,
+    /// The rooms' keys: with them the two routes that take a device off read
+    /// today's rows ([`not_yet`]). `None` in a test of the earlier form.
+    rooms: Option<crate::rooms::RoomsHost>,
 }
 
 // ─── Refusals ───────────────────────────────────────────────────────────────
@@ -751,6 +754,66 @@ async fn live_bindings(
         .collect())
 }
 
+/// What pressing Release on another node of the person's comes to on today's
+/// rows (CIRISServer#1157): `None` where the earlier form goes on.
+///
+/// A node that holds a key of the person: NOTHING is done, and the answer says
+/// so. Its key could come off the person's list, but it has one in each private
+/// room as well, and with two devices that cannot be ended before persist
+/// 63.9.0: the device would go on reading while the app says it is no longer
+/// theirs. Until 0.7.10 two rows were signed that nothing reads, and the answer
+/// was "The release was signed, but this device still lists that device".
+///
+/// A node that holds none (a server the person owns): its ownership ends.
+async fn as_todays_rows_have_it(st: &SelfState, caller: &OwnerCaller, node: &str) -> Option<Response> {
+    let rooms = st.rooms.as_ref()?;
+    let person = &caller.owner_key_id;
+    let dir = st.engine.federation_directory();
+    let nodes = match nodes_owned_by(dir.as_ref(), person).await {
+        Ok(n) => n,
+        Err(e) => return Some(store_unavailable(format!("nodes_owned_by: {e:#}"))),
+    };
+    let own_key = rooms.own_device_key(person).await.ok().flatten();
+    let this = own_key.as_deref().map(|k| (caller.node_key_id.as_str(), k));
+    let dev = match crate::own_devices::read(&st.engine, person, &nodes, this).await {
+        Ok(d) => d,
+        Err(e) => return Some(store_unavailable(e)),
+    };
+    if dev.on.contains_key(node) || dev.some_key_has_no_node(person) {
+        tracing::info!(node, "self: a device of the person's was asked to be taken off; nothing is done before that ends its reading too (#1157)");
+        return Some(not_yet(node));
+    }
+    let capsule = match pen(st, caller).await {
+        Ok(c) => c,
+        Err(r) => return Some(r),
+    };
+    let ends = match crate::owner_binding_ends::sign_ends(&st.engine, capsule.local_signer(), node).await {
+        Ok(Some(e)) => e,
+        Ok(None) => return Some(refuse_with(StatusCode::FORBIDDEN, "self.not_your_node", "That device is not one you own, so it is not yours to release.", node.to_owned())),
+        Err(e) => return Some(store_unavailable(e)),
+    };
+    let took = crate::owner_binding_ends::put_all(&st.engine, &ends).await;
+    crate::compose::kick_replication("self:server_released");
+    let left = nodes_owned_by(dir.as_ref(), person).await.unwrap_or_default();
+    let released = !left.iter().any(|n| n == node);
+    tracing::info!(node, ends = ends.statements.len(), took, released, "self: a server of the person's was released");
+    if !released {
+        return Some(store_unavailable(format!("{took} of {} ends of the ownership were taken", ends.statements.len())));
+    }
+    Some(Json(serde_json::json!({ "node_key_id": node, "released": true, "held": false, "released_self": false, "nodes_owned_by": left })).into_response())
+}
+
+/// A 4xx with a reason of its own: app 0.8.2 shows the sentence then, and takes
+/// anything else for "no answer came back".
+fn not_yet(key: &str) -> Response {
+    refuse_with(
+        StatusCode::CONFLICT,
+        "self.device_removal_not_yet",
+        "This device wasn't removed. It can still read your messages.",
+        key.to_owned(),
+    )
+}
+
 /// **Release a node — an eviction** (0.5.218). The owner's signed `withdraws`
 /// of every owner-binding on the node AND the signed revocation of the node's
 /// content-KEM occurrence of the owner, through [`evict_device`]. Before
@@ -801,6 +864,11 @@ async fn release_node(
             "self.release_self_requires_force",
             "That is the device this app is connected to. Releasing it ends your ownership here, including this session.",
         );
+    }
+    if !is_this_node {
+        if let Some(answer) = as_todays_rows_have_it(&st, &caller, &node_key_id).await {
+            return answer;
+        }
     }
     // The node's content occurrence(s) of the owner: the keys it may hold one
     // under, filtered to those that ARE occurrences of the owner — a node that
@@ -915,6 +983,18 @@ async fn revoke_occurrence(
         return not_yours(&req.occurrence_key_id);
     }
     let dir = st.engine.federation_directory();
+    // A key on the person's list, or a node of theirs that holds one: not "one
+    // that is not yours", which reads as though it were gone.
+    if let (Some(rooms), false) = (&st.rooms, req.occurrence_key_id == caller.node_key_id) {
+        let nodes = nodes_owned_by(dir.as_ref(), &caller.owner_key_id).await.unwrap_or_default();
+        let own_key = rooms.own_device_key(&caller.owner_key_id).await.ok().flatten();
+        let this = own_key.as_deref().map(|k| (caller.node_key_id.as_str(), k));
+        if let Ok(dev) = crate::own_devices::read(&st.engine, &caller.owner_key_id, &nodes, this).await {
+            if dev.live.contains(&req.occurrence_key_id) || nodes.contains(&req.occurrence_key_id) {
+                return not_yet(&req.occurrence_key_id);
+            }
+        }
+    }
     // One of the caller's occurrences, active or not: an occurrence revoked
     // under the old LOCAL door is still the owner's, and re-running the
     // eviction on it withdraws whatever owner-binding that door left behind.
@@ -1543,6 +1623,11 @@ async fn answer_proposal(
 /// The self-device routes. `user_seed_dir` is where the owner's fed-ID is
 /// re-opened to sign — the same directory the drive and family routers take.
 pub fn router(engine: Arc<Engine>, user_seed_dir: std::path::PathBuf) -> Router {
+    router_with(engine, user_seed_dir, None)
+}
+
+/// [`router`] with the rooms' keys, as the node mounts it.
+pub fn router_with(engine: Arc<Engine>, user_seed_dir: std::path::PathBuf, rooms: Option<crate::rooms::RoomsHost>) -> Router {
     Router::new()
         .route(
             "/v1/self/nodes/{node_key_id}/release",
@@ -1582,6 +1667,7 @@ pub fn router(engine: Arc<Engine>, user_seed_dir: std::path::PathBuf) -> Router 
         .with_state(SelfState {
             engine,
             user_seed_dir,
+            rooms,
         })
 }
 
