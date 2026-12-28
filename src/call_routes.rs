@@ -278,7 +278,7 @@ pub struct Joined {
     /// answers the other's): the owner's pen in the room and the relay choice.
     pen: Writer,
     relay: bool,
-    call_row: Option<String>,
+    call_row: std::sync::OnceLock<String>,
     own_stream: StdMutex<Option<StreamId>>,
     publish_pending: AtomicBool,
     share: StdMutex<Option<StreamId>>,
@@ -560,6 +560,20 @@ impl Joined {
         self.others_linked().into_iter().filter(|n| att.contains(n)).collect()
     }
 
+    /// The others in this call as far as anybody said: whoever joined or answered
+    /// and has not left, also while no leg to them is up yet. One whose leg was up
+    /// and has been gone for seconds is not among them.
+    ///
+    /// [`Self::others_present`] asks for a leg, too. On two slow phones the call's
+    /// key took 25 to 40 s to the one who had answered: the opener pressed "Rejoin"
+    /// meanwhile, the call counted as empty, a new one was opened, and each showed
+    /// the other as being in another call, four times over (field 2026-12-28).
+    #[must_use]
+    pub fn others_in_it(&self) -> BTreeSet<String> {
+        let lost = lock(&self.lost).clone();
+        self.other_devices().into_iter().filter(|n| !lost.contains(n)).collect()
+    }
+
     /// The pen and the join body this node joined with.
     pub(crate) fn rejoin_terms(&self) -> (Writer, JoinBody) {
         (
@@ -587,7 +601,7 @@ impl Joined {
     /// The call row this node wrote when it opened the call.
     #[must_use]
     pub fn call_row(&self) -> Option<String> {
-        self.call_row.clone()
+        self.call_row.get().cloned()
     }
 
     /// Who has joined, as this node knows it (nodes).
@@ -781,6 +795,32 @@ pub struct Calls {
     pub(crate) joining_in: GiveWays,
     pub(crate) ring: RingState,
     pump: AtomicBool,
+    /// The call this node left last in a room with others in it.
+    left_in: StdMutex<HashMap<String, LeftIn>>,
+}
+
+/// A call this node left while others were in it ([`Joined::others_in_it`]).
+#[derive(Clone, Debug)]
+struct LeftIn {
+    call_id: [u8; 32],
+    at: std::time::Instant,
+    others: BTreeSet<String>,
+    /// The call's row, where this node opened it.
+    row: Option<String>,
+}
+
+/// Whoever joins again this soon after leaving is coming back ("Rejoin" leaves
+/// and joins at once): into the same call, and without asking first who is in it.
+/// The asking has [`ROW_JOIN_PROBE`], and between two slow phones a word takes 6
+/// to 25 s, so the one who was there never answered in time. Later than this the
+/// others may have left without this node hearing of it, and they are asked.
+const COMING_BACK: std::time::Duration = std::time::Duration::from_secs(20);
+
+impl LeftIn {
+    /// Whether a join now, `after` the leave, is a coming back.
+    fn still(&self, after: std::time::Duration, over: bool) -> bool {
+        after <= COMING_BACK && !over
+    }
 }
 
 /// Counts one join in flight for as long as it lives.
@@ -878,11 +918,30 @@ pub(crate) struct StrandedState {
     pub(crate) sent: bool,
     /// The join's one wait task is running ([`stranded_wait`]).
     pub(crate) ticking: bool,
+    /// Somebody is on the way in and no leg was ever up in this stay: until then
+    /// nothing is lost ([`FIRST_LEG_WITHIN`]).
+    pub(crate) first_leg_by: Option<std::time::Instant>,
+    /// A leg to somebody was up.
+    pub(crate) linked_once: bool,
 }
+
+/// How long somebody who joined the call has to be let in and to get a leg before
+/// the lack of one counts as a lost connection. Edge counts its 5 s from the
+/// moment they are named; on two busy phones the call's key alone took 25 to 40 s
+/// to the one who answered, and the opener was told after 1.6 s that the
+/// connection was lost (field 2026-12-28).
+pub const FIRST_LEG_WITHIN: std::time::Duration = std::time::Duration::from_secs(40);
 
 impl StrandedState {
     pub(crate) fn new(begun: std::time::Instant) -> Self {
-        Self { begun, complete_at: None, held_at: None, sent: false, ticking: false }
+        Self { begun, complete_at: None, held_at: None, sent: false, ticking: false, first_leg_by: None, linked_once: false }
+    }
+
+    /// The earliest moment a `stranded` may go out; `None` while the join is not
+    /// complete.
+    fn earliest(&self) -> Option<std::time::Instant> {
+        let c = self.complete_at? + STRANDED_AFTER_JOIN;
+        Some(self.first_leg_by.filter(|_| !self.linked_once).map_or(c, |f| f.max(c)))
     }
 
     /// How long the join had waited to be let in, at `now` or at completion.
@@ -904,6 +963,8 @@ pub(crate) enum StrandedInput {
     LegUp,
     /// The join's one wait ([`STRANDED_AFTER_JOIN`]) is over.
     Tick,
+    /// Somebody else joined the call and has no leg yet.
+    Coming,
 }
 
 /// What the stranded rule says to do.
@@ -928,7 +989,8 @@ pub(crate) enum StrandedSay {
 /// not (edge's clock runs from the press: let in at 4.5 s, edge raised it at
 /// 5.0 s and the leg came at 5.2 s). One that comes later is sent at once. A
 /// leg coming up after a sent `stranded` takes it back (`stranded_over`), and
-/// only then.
+/// only then. While somebody who joined has never had a leg, nor anybody else in
+/// this stay, it is held for [`FIRST_LEG_WITHIN`] from when they joined.
 pub(crate) fn stranded_step(
     s: &mut StrandedState,
     input: StrandedInput,
@@ -937,7 +999,7 @@ pub(crate) fn stranded_step(
 ) -> StrandedSay {
     match input {
         StrandedInput::Stranded => {
-            let early = s.complete_at.is_none_or(|c| now.saturating_duration_since(c) < STRANDED_AFTER_JOIN);
+            let early = s.earliest().is_none_or(|e| now < e);
             if early {
                 s.held_at.get_or_insert(now);
                 StrandedSay::Held
@@ -958,7 +1020,14 @@ pub(crate) fn stranded_step(
                 StrandedSay::Nothing
             }
         }
+        StrandedInput::Coming => {
+            if !s.linked_once {
+                s.first_leg_by = Some(now + FIRST_LEG_WITHIN);
+            }
+            StrandedSay::Nothing
+        }
         StrandedInput::LegUp => {
+            s.linked_once = true;
             if s.held_at.take().is_some() {
                 StrandedSay::DroppedHeld
             } else if std::mem::take(&mut s.sent) {
@@ -972,7 +1041,7 @@ pub(crate) fn stranded_step(
                 s.held_at = None;
                 StrandedSay::DroppedHeld
             }
-            (_, Some(_), Some(c)) if now.saturating_duration_since(c) >= STRANDED_AFTER_JOIN => {
+            (_, Some(_), Some(_)) if s.earliest().is_some_and(|e| now >= e) => {
                 s.held_at = None;
                 s.sent = true;
                 StrandedSay::Stranded { held: true }
@@ -986,12 +1055,12 @@ pub(crate) fn stranded_step(
 /// `stranded` is held, the join is complete, and no wait task runs. At most
 /// one task per join at a time; it ends with a `Tick`.
 pub(crate) fn stranded_wait(s: &mut StrandedState, now: std::time::Instant) -> Option<std::time::Duration> {
-    let c = s.complete_at?;
+    let earliest = s.earliest()?;
     if s.held_at.is_none() || s.ticking {
         return None;
     }
     s.ticking = true;
-    Some((c + STRANDED_AFTER_JOIN).saturating_duration_since(now))
+    Some(earliest.saturating_duration_since(now))
 }
 
 /// What a join answers once a give-way in flight in its room is through
@@ -1056,6 +1125,7 @@ impl Calls {
             joining_in: GiveWays::default(),
             ring: RingState::default(),
             pump: AtomicBool::new(false),
+            left_in: StdMutex::default(),
         });
         // 0.6 rev 20: the host's `enter_background` leaves these calls
         // (`leave_all_backgrounded_blocking`). The latest node's calls win.
@@ -1137,10 +1207,14 @@ impl Calls {
         if let Some(j) = &j {
             // The room list says whether a room's call is joined here.
             crate::shared_read::changed();
-            let others = j.others_present();
+            let others = j.others_in_it();
             if left_call_is_over(why, !others.is_empty()) {
                 mark_call_over(j.call_id);
             } else {
+                lock(&self.left_in).insert(
+                    room.to_owned(),
+                    LeftIn { call_id: j.call_id, at: std::time::Instant::now(), others: others.clone(), row: j.call_row() },
+                );
                 tracing::info!(room, why, others = others.len(), "call: left a call others are still in; pressing call rejoins it");
             }
         }
@@ -1461,6 +1535,9 @@ impl Calls {
         let already = voice.is_some()
             && j.attendees().iter().any(|n| n != node && self.voice_of(room, n) == voice);
         let fresh = lock(&j.attendees).insert(node.to_owned());
+        if fresh && node != self.node {
+            self.stranded_input(&j, StrandedInput::Coming);
+        }
         let Some(wire) = self.wire().await else { return };
         self.tell_roster(&book, room, &j, &wire).await;
         if fresh {
@@ -1632,9 +1709,20 @@ impl Calls {
         Some(v)
     }
 
+    /// The call this node has just left in `room` with others in it.
+    fn coming_back_to(&self, room: &str) -> Option<LeftIn> {
+        let l = lock(&self.left_in).get(room).cloned()?;
+        l.still(l.at.elapsed(), call_is_over(&l.call_id)).then_some(l)
+    }
+
     /// A join is under way on this node (in some room).
     pub(crate) fn join_under_way(&self) -> bool {
         self.joining.load(Ordering::SeqCst) > 0
+    }
+
+    /// This device is in a call, or about to be.
+    pub(crate) fn in_a_call(&self) -> bool {
+        self.join_under_way() || !lock(&self.joined).is_empty()
     }
 
     /// Ask the room's other members whether they are in `j`'s call: a
@@ -1733,13 +1821,27 @@ impl Calls {
         // was told: a call pressed before the seats loop's first pass (or
         // right after this device was seated) tells it here. Nothing is sent
         // again where nothing changed.
-        if !slow_step(room, "tell_group_seats", self.rooms.tell_group_seats()).await {
-            tracing::info!(room, "call: edge was not told every room's seat before the join");
+        // This room's alone: the pass over all of them took up to 5.6 s on a
+        // phone that was busy (2026-12-28), and it runs by itself anyway.
+        if !slow_step(room, "tell_group_seat", self.rooms.tell_group_seat_of(room)).await {
+            tracing::info!(room, "call: edge was not told this room's seat before the join");
         }
-        // The call's row is read with the room's keys: grants held in the
-        // store are installed first.
-        if let Err(e) = slow_step(room, "install_held_grants", self.rooms.install_held_grants(&view, person.iss())).await {
-            tracing::info!(room, error = %e, "call: held grants not installed at join");
+        let answering = self.ring.incoming_in(room);
+        // "Rejoin": which call it is is known, and nothing is read for it.
+        let back = if answering.is_none() && newer_than.is_some() { self.coming_back_to(room) } else { None };
+        // The call's row is read with the room's keys: grants held in the store
+        // are installed first. Where no row is read they go in beside the join.
+        if answering.is_none() && back.is_none() {
+            if let Err(e) = slow_step(room, "install_held_grants", self.rooms.install_held_grants(&view, person.iss())).await {
+                tracing::info!(room, error = %e, "call: held grants not installed at join");
+            }
+        } else {
+            let (rooms, view, iss) = (self.rooms.clone(), view.clone(), person.iss().to_owned());
+            tokio::spawn(async move {
+                if let Err(e) = rooms.install_held_grants(&view, &iss).await {
+                    tracing::info!(room = %view.group, error = %e, "call: held grants not installed beside the join");
+                }
+            });
         }
         // EVERY device of the room this node can name goes on the call's
         // roster, not only the caller's (Client 12-06: in a call of three, B
@@ -1749,12 +1851,16 @@ impl Calls {
         slow_step(room, "sync_bindings", self.rooms.sync_bindings()).await;
         book.seat(room, &self.node, &seat.voice, &seat.key);
         slow_step(room, "seat_room", self.seat_room(&book, room)).await;
-        let answering = self.ring.incoming_in(room);
         let mut attendees: BTreeSet<String> = BTreeSet::new();
         attendees.insert(self.node.clone());
         let mut by_row = None;
-        let (call_id, opened) = match &answering {
-            Some(i) => {
+        let (call_id, opened) = match (&answering, &back) {
+            (None, Some(l)) => {
+                tracing::info!(room, others = l.others.len(), left_ms = l.at.elapsed().as_millis() as u64, "call: back into the call this device has just left");
+                attendees.extend(l.others.iter().cloned());
+                (l.call_id, false)
+            }
+            (Some(i), _) => {
                 // The caller's device, by the room's own rows; not known, the
                 // call's reach names it later.
                 if let Some(n) = &i.node {
@@ -1771,7 +1877,7 @@ impl Calls {
             // row, so recency is the only liveness there is; joining an id
             // nobody is in any more is the same as opening one, and everyone
             // who presses call in the window meets on the same id.
-            None => {
+            (None, None) => {
                 let now = now_ms();
                 let rows = if newer_than.is_some() { slow_step(room, "call_rows", self.rooms.call_rows(&view)).await } else { Vec::new() };
                 let live = rows
@@ -1832,24 +1938,6 @@ impl Calls {
         }
         let media_refused_at_join = self.media_refused_not_on_roster();
         let alert = asked_alert.unwrap_or_else(|| Alert::default_for(view.roster.len()));
-        // The call row: the opener's, a sealed `chat:call:v1` content row.
-        let call_row = if opened {
-            let inner = crate::rooms::map(vec![
-                ("t", Value::Text("call".into())),
-                ("call_id", Value::Bytes(call_id.to_vec())),
-                ("video", Value::Bool(body.video)),
-                ("alert", Value::Text(alert.token().into())),
-            ]);
-            match self.rooms.send_dimension(&view, person, CALL_DIMENSION, &inner, None).await {
-                Ok(s) => Some(crate::rooms::hex_of(&s.id)),
-                Err(e) => {
-                    tracing::warn!(room, error = %e, "call: the call row was not written");
-                    None
-                }
-            }
-        } else {
-            None
-        };
         let j = Arc::new(Joined {
             room: room.to_owned(),
             call_id,
@@ -1860,7 +1948,7 @@ impl Calls {
             opened,
             pen: person.clone(),
             relay,
-            call_row,
+            call_row: back.as_ref().and_then(|l| l.row.clone()).map(std::sync::OnceLock::from).unwrap_or_default(),
             own_stream: StdMutex::new(None),
             publish_pending: AtomicBool::new(false),
             share: StdMutex::new(None),
@@ -1896,6 +1984,11 @@ impl Calls {
         });
         j.limits_changed(|_| ());
         self.say_what_this_shows(&j);
+        // Whoever is named already is on the way in: no word of a lost connection
+        // before they had the time to be let in.
+        if !j.other_devices().is_empty() {
+            self.stranded_input(&j, StrandedInput::Coming);
+        }
         // No key to publish under before this device is in the call's group:
         // the stream waits for `Started` (`on_wire_event`).
         let waits = matches!(outcome, JoinOutcome::Waiting { .. });
@@ -1916,8 +2009,17 @@ impl Calls {
             self.publish_own(&wire, &j).await;
         }
         if opened {
+            // The ring first: writing the row took up to 2.8 s on a busy phone.
             if let Some(me_arc) = self.self_arc() {
-                me_arc.start_ring(room.to_owned(), call_id, body.video, alert, me, extra_ring);
+                me_arc.start_ring(room.to_owned(), call_id, body.video, alert, me.clone(), extra_ring);
+            }
+            self.write_call_row(&view, person, &j).await;
+        }
+        if back.is_some() {
+            // Whoever is in it hears that this device is back.
+            if let Some(me_arc) = self.self_arc() {
+                let (room, j) = (room.to_owned(), Arc::clone(&j));
+                tokio::spawn(async move { me_arc.ask_who_is_in(&room, &j).await });
             }
         }
         if let Some(me_arc) = self.self_arc() {
@@ -1930,6 +2032,27 @@ impl Calls {
         let mut v = self.join_view(&j, false).await;
         v["alert"] = json!(alert.token());
         Ok((v, by_row))
+    }
+
+    /// The call row: the opener's, a sealed `chat:call:v1` content row. Where the
+    /// call was left meanwhile, and is over, its row says so at once.
+    async fn write_call_row(&self, view: &crate::rooms::RoomView, person: &Writer, j: &Arc<Joined>) {
+        let inner = crate::rooms::map(vec![
+            ("t", Value::Text("call".into())),
+            ("call_id", Value::Bytes(j.call_id.to_vec())),
+            ("video", Value::Bool(j.video)),
+            ("alert", Value::Text(j.alert.token().into())),
+        ]);
+        match slow_step(&j.room, "call_row", self.rooms.send_dimension(view, person, CALL_DIMENSION, &inner, None)).await {
+            Ok(s) => {
+                let row = crate::rooms::hex_of(&s.id);
+                let _ = j.call_row.set(row.clone());
+                if call_is_over(&j.call_id) {
+                    self.withdraw_call_row(&j.room, person, &row).await;
+                }
+            }
+            Err(e) => tracing::warn!(room = %j.room, error = %e, "call: the call row was not written"),
+        }
     }
 
     /// Publish this device's camera/microphone stream (or mark it pending
@@ -2003,7 +2126,7 @@ impl Calls {
         match say {
             StrandedSay::Nothing => {}
             StrandedSay::Held => {
-                tracing::info!(target: "ciris_field", room = %room, call = %call, join_waited_ms = waited, "call stranded held (not let in yet, or let in less than 5 s ago)");
+                tracing::info!(target: "ciris_field", room = %room, call = %call, join_waited_ms = waited, "call stranded held (not let in yet, let in less than 5 s ago, or somebody is still on the way in)");
             }
             StrandedSay::DroppedHeld => {
                 tracing::info!(target: "ciris_field", room = %room, call = %call, join_waited_ms = waited, "call stranded held dropped (a leg came up)");
@@ -2374,7 +2497,7 @@ impl Calls {
             "room": j.room,
             "already_joined": already,
             "call_id": hex::encode(j.call_id),
-            "call_row": j.call_row,
+            "call_row": j.call_row(),
             "stream_id": j.own_stream().map(|s| hex::encode(s.0)),
             "epoch": serde_json::Value::Null,
             "video": j.video,
@@ -3121,8 +3244,8 @@ async fn leave(
     // row says so (a withdrawn call row is not rung and is never joined). A
     // member who was never in it (declined, or away) and presses call a
     // moment later must ring, not sit alone in the ended call (Client 12-06).
-    // Nobody else is in it when no other member is both linked and an
-    // attendee (`others_present`). Until 2026-12-15 the opener in a room of
+    // Nobody else is in it when nobody joined or answered who has not left again
+    // (`others_in_it`); only the opener has a row to withdraw. Until 2026-12-15 the opener in a room of
     // two withdrew the row whoever was linked; that stranded the other member
     // in a call whose row was gone, and the opener's next "call" opened a
     // second call beside it (field 2026-12-14). A row left standing over a
@@ -3130,7 +3253,7 @@ async fn leave(
     // one in it and opens a new call (`Calls::join`).
     let ended_row = calls
         .current(&room)
-        .filter(|j| j.opened && j.others_present().is_empty())
+        .filter(|j| j.others_in_it().is_empty())
         .and_then(|j| j.call_row());
     let out = calls.leave_room(&room, why).await;
     if let (Some(row), Some(_)) = (ended_row, &out) {
@@ -4212,6 +4335,53 @@ mod tests {
         assert_eq!(strand(&mut s, StrandedInput::LegUp, true, 31_000, t0), StrandedSay::StrandedOver);
         // The join completing twice changes nothing.
         assert_eq!(strand(&mut s, StrandedInput::JoinComplete, false, 32_000, t0), StrandedSay::Nothing);
+    }
+
+    /// The opener of 2026-12-28: in its own call at once, somebody answers 16 s
+    /// later and is let in slowly. Edge says `Stranded` 5 s after they were named.
+    #[test]
+    fn nothing_is_lost_while_somebody_is_still_on_the_way_in() {
+        use super::{stranded_wait, StrandedInput as I, StrandedSay as S, StrandedState, FIRST_LEG_WITHIN};
+        let t0 = std::time::Instant::now();
+        let at = |ms: u64| t0 + std::time::Duration::from_millis(ms);
+        let answered = 16_000;
+        let begin = || {
+            let mut s = StrandedState::new(t0);
+            strand(&mut s, I::JoinComplete, false, 0, t0);
+            assert_eq!(strand(&mut s, I::Coming, false, answered, t0), S::Nothing);
+            assert_eq!(strand(&mut s, I::Stranded, false, 21_300, t0), S::Held);
+            s
+        };
+        // The leg comes 30 s after the answer: never a word.
+        let mut s = begin();
+        let wait = stranded_wait(&mut s, at(21_300)).expect("one wait");
+        assert_eq!(at(21_300) + wait, at(answered) + FIRST_LEG_WITHIN);
+        assert_eq!(strand(&mut s, I::LegUp, true, 46_000, t0), S::DroppedHeld);
+        assert_eq!(strand(&mut s, I::Tick, true, 56_000, t0), S::Nothing);
+        // From then on a lost leg is said at once, also while a third one comes in.
+        assert_eq!(strand(&mut s, I::Coming, false, 60_000, t0), S::Nothing);
+        assert_eq!(strand(&mut s, I::Stranded, false, 70_000, t0), S::Stranded { held: false });
+        // No leg at all: said when the time for the first one is over.
+        let mut s = begin();
+        assert!(stranded_wait(&mut s, at(21_300)).is_some());
+        assert_eq!(strand(&mut s, I::Tick, false, answered + 40_000, t0), S::Stranded { held: true });
+        // A second one answers meanwhile: their time counts, with a new wait.
+        let mut s = begin();
+        assert!(stranded_wait(&mut s, at(21_300)).is_some());
+        strand(&mut s, I::Coming, false, 50_000, t0);
+        assert_eq!(strand(&mut s, I::Tick, false, answered + 40_000, t0), S::Nothing);
+        assert_eq!(stranded_wait(&mut s, at(answered + 40_000)), Some(std::time::Duration::from_millis(34_000)));
+    }
+
+    /// "Rejoin" is a leave and a join within a moment.
+    #[test]
+    fn whoever_joins_again_at_once_is_coming_back() {
+        use super::{LeftIn, COMING_BACK};
+        let l = LeftIn { call_id: [1; 32], at: std::time::Instant::now(), others: ["bob".to_owned()].into(), row: None };
+        assert!(l.still(std::time::Duration::from_millis(700), false));
+        assert!(l.still(COMING_BACK, false));
+        assert!(!l.still(COMING_BACK * 2, false), "later the others are asked first");
+        assert!(!l.still(std::time::Duration::ZERO, true), "that call is over");
     }
 
     #[test]

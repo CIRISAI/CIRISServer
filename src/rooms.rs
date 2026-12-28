@@ -7452,7 +7452,12 @@ impl RoomsHost {
         // The owner's display name goes into rooms that lack it: after a
         // name was stated, at boot, and when mail may have seated them.
         crate::room_mail::now_is_met();
-        if self.names_dirty.swap(false, std::sync::atomic::Ordering::Relaxed) || read > 0 {
+        // Not during a call: six rooms took 15 s of the pass on a phone, and every
+        // word of the call that was being joined waited behind them (2026-12-28).
+        let owed = self.names_dirty.swap(false, std::sync::atomic::Ordering::Relaxed) || read > 0;
+        if owed && self.calls.get().is_some_and(|c| c.in_a_call()) {
+            self.names_dirty.store(true, std::sync::atomic::Ordering::Relaxed);
+        } else if owed {
             self.publish_name(person).await;
             pass_steps::mark("publish_name");
         }

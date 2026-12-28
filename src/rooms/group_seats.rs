@@ -268,14 +268,16 @@ impl RoomsHost {
     pub async fn tell_group_seats(&self) -> bool {
         let Ok(voices) = self.voices().await else { return false };
         let Ok(mut all) = voices.all().await else { return false };
-        let mut told = self.group_seats.told.lock().await;
-        if told.is_empty() && all.len() > 1 {
+        if all.len() > 1 && self.group_seats.told.lock().await.is_empty() {
             let newest = self.last_activity().await;
             all.sort_by_key(|v| std::cmp::Reverse(newest.get(&v.group).copied().unwrap_or(0)));
         }
         let mut whole = true;
         let mut calls = Vec::new();
         for v in &all {
+            // Held for one room at a time: a call being joined tells its own room
+            // in between ([`Self::tell_group_seat_of`]).
+            let mut told = self.group_seats.told.lock().await;
             match self.tell_seat(&mut told, v).await {
                 Ok(true) => calls.push(v.group.clone()),
                 Ok(false) => {}
@@ -285,11 +287,29 @@ impl RoomsHost {
                 }
             }
         }
-        drop(told);
         for room in calls {
             self.calls().roster_may_have_changed(&room).await;
         }
         whole
+    }
+
+    /// The same for `room` alone, before a call there is joined. True also where
+    /// this device holds no key in it (there is nothing to tell).
+    pub async fn tell_group_seat_of(&self, room: &str) -> bool {
+        let Ok(voices) = self.voices().await else { return false };
+        let v = match voices.get(room).await {
+            Ok(Some(v)) => v,
+            Ok(None) => return true,
+            Err(_) => return false,
+        };
+        let mut told = self.group_seats.told.lock().await;
+        match self.tell_seat(&mut told, &v).await {
+            Ok(_) => true,
+            Err(e) => {
+                tracing::info!(room, error = %e, "rooms: edge was not told this device's seat before a call");
+                false
+            }
+        }
     }
 
     /// The instant of the newest content row of each room, from what this
