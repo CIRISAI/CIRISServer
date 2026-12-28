@@ -174,6 +174,28 @@ async fn a_folded_brain_enriches_the_nodes_own_health() {
     h.abort();
 }
 
+/// The agent's own word for a well brain is `healthy`, not `ok`
+/// (CIRISAgent system/health.py). The pair must not read it as degraded, or the
+/// app shows "Limited mode" beside a working assistant (CIRISServer#1057).
+#[tokio::test]
+async fn the_agents_healthy_is_a_well_brain() {
+    quiet_host_probes();
+    let _registry = REGISTRY_LOCK.lock().await;
+    let baseline = bare_node_verdict().await;
+    let (base, h) = spawn_brain(serde_json::json!({
+        "data": { "status": "healthy", "cognitive_state": "WORK" }
+    }))
+    .await;
+    let v = get_health(ciris_server::health::router_with_brain(Some(base))).await;
+    assert_eq!(
+        v["data"]["status"].as_str().unwrap_or_default(),
+        baseline.0,
+        "the agent's `healthy` moved the node's own verdict: {v}"
+    );
+    assert_eq!(v["data"]["degraded_mode"].as_bool().unwrap_or(false), baseline.1);
+    h.abort();
+}
+
 /// THREE STATES, NOT TWO. A brain that is attached but not answering is NOT the
 /// same as no brain — and before this both rendered as a bare node, which is
 /// exactly the failure. The node stays up and says which case it is.

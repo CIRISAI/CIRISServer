@@ -1,0 +1,404 @@
+//! 0.6 rev 11: the room mail loop.
+//!
+//! The room-binding flows (claim → challenge → confirmation), invitation
+//! answers and the in-room binding's carried rows all arrive as sealed
+//! envelopes in the node's mailbox ([`crate::rooms::Inbox`]). Until rev 11
+//! they were read only when the owner's chat routes were read
+//! (`RoomsHost::read_mail` from a route), so a node nobody read from never
+//! answered a challenge and never seated a joiner.
+//!
+//! This loop reads the mailbox with no caller present:
+//!
+//! - **woken by arrival**: edge's `MailHost::deliver` notifies the inbox
+//!   ([`crate::rooms::Inbox::arrived`]); a pass runs at once;
+//! - **a modest poll** for the work that waits on rows rather than on mail
+//!   (a claim whose person has no live device held yet): never tighter than
+//!   [`MIN_POLL`], doubling while idle up to [`MAX_IDLE_POLL`] (or
+//!   [`MAX_WAITING_POLL`] while a binding claim is still open).
+//!
+//! It is not a fixed-grid loop: it runs on arrival, so it takes no
+//! `loop_cadence` slot.
+//!
+//! **Whose pen.** The flows sign as the person (their room keys, their device
+//! occurrence). A loop has no session, so the pen is opened by the node's
+//! owner binding ([`crate::owner_signer_capsule::for_owned_node_in`]), never
+//! by a bearer and never as the node. An unclaimed node reads nothing (the
+//! refusal is logged once per change).
+//!
+//! **Stop.** The loop selects on its stop channel around every pass and every
+//! wait; a pass in flight when the stop arrives is dropped. Compose stops it
+//! after the read API drained and before the mesh is shut down.
+//!
+//! No tracing span is entered here (a span guard held across an `.await`
+//! crashed the canonical once): every log line is a plain event.
+
+use std::path::PathBuf;
+use std::time::Duration;
+
+use tokio::sync::watch;
+
+use crate::rooms::{RoomsHost, Writer};
+
+/// The shortest wait between two polls (an arrival runs a pass at once).
+pub const MIN_POLL: Duration = Duration::from_secs(2);
+/// The longest wait while a binding claim is open here.
+pub const MAX_WAITING_POLL: Duration = Duration::from_secs(8);
+/// The longest wait when nothing is open.
+pub const MAX_IDLE_POLL: Duration = Duration::from_secs(30);
+/// A pass that has not finished by then is abandoned (logged); the next pass
+/// starts fresh.
+pub const PASS_DEADLINE: Duration = Duration::from_secs(90);
+/// The owner's pen is re-opened this often (a re-claim changes the owner).
+const PEN_REFRESH: Duration = Duration::from_secs(300);
+
+/// While the loop holds no pen, a read's wake brings the next TRY of the pen
+/// forward, and never sooner than this after the last try. A read is someone
+/// waiting (a device just added, an owner's key just restored), so the wait
+/// is not left at [`MAX_IDLE_POLL`]; a try on every read would go to the key
+/// store once a second for as long as an app polls a node whose key is refused.
+const NO_PEN_RETRY: Duration = Duration::from_secs(5);
+
+/// Where the loop takes the person's pen.
+#[derive(Clone)]
+pub enum PenSource {
+    /// The node's owner, by its owner binding (production).
+    OwnedNode {
+        /// The node key the owner binding names.
+        node_key: String,
+        /// The home's user seed directory.
+        seed_dir: PathBuf,
+    },
+    /// A pen handed in (a harness that already holds the person's key).
+    Fixed(Writer),
+}
+
+impl PenSource {
+    async fn open(&self, host: &RoomsHost) -> Result<Writer, String> {
+        match self {
+            Self::Fixed(w) => Ok(w.clone()),
+            Self::OwnedNode { node_key, seed_dir } => {
+                let capsule = match crate::owner_signer_capsule::for_owned_node_in(
+                    &host.engine,
+                    node_key,
+                    seed_dir.clone(),
+                )
+                .await
+                {
+                    Ok(c) => c,
+                    // CIRISServer#951: a device added later holds no key of
+                    // the person but its own seated device key.
+                    Err(e) => {
+                        // The person is this node's OWNER, asked first. A
+                        // device just added to a person with no rooms holds
+                        // no room key, and `any_seated_device_pen` names
+                        // people only by the room keys held here: it found
+                        // nobody, the loop had no pen, the mailbox was never
+                        // told whose mail to take, and that device received
+                        // nothing until it held a room key. Until 0.7.6 the
+                        // first read opened this pen for the session's owner
+                        // (found by the Bridge in the harness records: red in
+                        // every full run since reads stopped opening a pen).
+                        if let Ok(Some(owner)) = crate::auth::ownership::node_owner(&host.engine, node_key).await {
+                            if let Ok(Some(w)) = host.seated_device_pen(&owner).await {
+                                return Ok(w);
+                            }
+                        }
+                        return match host.any_seated_device_pen().await {
+                            Ok(Some(w)) => Ok(w),
+                            _ => Err(format!("{e}")),
+                        };
+                    }
+                };
+                Writer::of(capsule.local_signer_arc())
+                    .await
+                    .map_err(|e| e.to_string())
+            }
+        }
+    }
+}
+
+/// How often a node re-dials the contacts it holds no link to.
+pub const CONTACT_REDIAL_EVERY: Duration = Duration::from_secs(60);
+/// How long one re-dial may wait on edge's named waits.
+pub const CONTACT_REDIAL_WAIT: Duration = Duration::from_secs(15);
+
+/// The next wait after a pass.
+#[must_use]
+pub fn next_delay(prev: Duration, pass: Option<crate::rooms::MailPass>) -> Duration {
+    match pass {
+        Some(p) if p.read > 0 => MIN_POLL,
+        Some(p) if p.waiting > 0 => (prev * 2).clamp(MIN_POLL, MAX_WAITING_POLL),
+        _ => (prev * 2).clamp(MIN_POLL, MAX_IDLE_POLL),
+    }
+}
+
+static POKE: tokio::sync::Notify = tokio::sync::Notify::const_new();
+static WAKE: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+/// Bring the next mail pass forward: a READ route asks for the mail to be
+/// read now. Unlike [`poke`] it changes nothing else: the loop keeps the pen
+/// it holds (re-opened every [`PEN_REFRESH`]) and its contact-redial timer.
+/// A wake inside [`MIN_POLL`] of the last pass waits out the remainder, so a
+/// client that polls every second causes at most one pass per [`MIN_POLL`].
+///
+/// 0.7.6's first candidate woke the loop with [`poke`]: every polled read
+/// then made the next pass open the owner's key again in the background and
+/// cleared the 60 s limit on contact redials (found by the Bridge reading
+/// 46e563b6).
+pub fn wake() {
+    WAKE.notify_one();
+}
+
+/// Run a mail pass now: something the pass acts on changed outside the mail
+/// (the node was just claimed or announced, so the owner's pen opens and the
+/// person's device occurrence is due at `federation`). Without it the pass
+/// waits out its idle delay, up to [`MAX_IDLE_POLL`].
+pub fn poke() {
+    POKE.notify_one();
+}
+
+/// Between two looks for file receipts this node owes (each reads every file
+/// row and receipt held).
+const RECEIPTS_EVERY: Duration = Duration::from_secs(86_400);
+/// The same, after one could not be signed.
+const RECEIPTS_RETRY: Duration = Duration::from_secs(300);
+/// The same, after a file was withdrawn: its bytes are cut by then.
+const RECEIPTS_AFTER_CUT: Duration = Duration::from_secs(2);
+
+/// Start the loop. It ends when `stop` turns `true` (or its sender drops).
+pub fn spawn(host: RoomsHost, pens: PenSource, stop: watch::Receiver<bool>) -> tokio::task::JoinHandle<()> {
+    crate::workload::spawn_loop("room_mail", run(host, pens, stop))
+}
+
+/// Sign the private rooms' file receipts: each one edge asks for, and, at
+/// start and from time to time, those this node still owes
+/// ([`RoomsHost::sign_owed_receipts`]; edge asks once and never again).
+async fn file_receipts(host: RoomsHost, mut asked: tokio::sync::mpsc::Receiver<ciris_edge::mesh::wire::blob::BlobEvent>) {
+    use ciris_edge::mesh::wire::blob::BlobEvent;
+    use ciris_edge::store_port::ReceiptState;
+    let mut owed_at = tokio::time::Instant::now();
+    loop {
+        tokio::select! {
+            // First what the store already says, then what edge asks.
+            biased;
+            () = tokio::time::sleep_until(owed_at) => {
+                let next = match host.sign_owed_receipts().await {
+                    Ok(o) => {
+                        if o != Default::default() {
+                            tracing::info!(signed = o.signed, failed = o.failed, missing = o.missing, "rooms: the file receipts this node owed");
+                        }
+                        match o {
+                            o if o.failed > 0 => RECEIPTS_RETRY,
+                            o if o.missing > 0 => crate::rooms::RECEIPT_MISSING_FOR,
+                            _ => RECEIPTS_EVERY,
+                        }
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "rooms: the file receipts this node owes could not be read");
+                        RECEIPTS_RETRY
+                    }
+                };
+                owed_at = tokio::time::Instant::now() + next;
+            }
+            () = host.file_withdrawn() => owed_at = owed_at.min(tokio::time::Instant::now() + RECEIPTS_AFTER_CUT),
+            e = asked.recv() => {
+                let Some(BlobEvent::ReceiptToSign { row, sha, state }) = e else { break };
+                let row = crate::rooms::row_id(row.0);
+                let here = matches!(state, ReceiptState::Here);
+                if !here {
+                    // The other objects of that file are gone too.
+                    owed_at = owed_at.min(tokio::time::Instant::now() + RECEIPTS_AFTER_CUT);
+                }
+                if let Err(e) = host.sign_blob_receipt(&row, sha.0, here).await {
+                    tracing::warn!(row = %hex::encode(row.0), error = %e, "rooms: a private room file's receipt was not signed");
+                    owed_at = owed_at.min(tokio::time::Instant::now() + RECEIPTS_RETRY);
+                }
+            }
+        }
+    }
+}
+
+/// Mail loops running in this process. A read route leaves the mail to a
+/// running loop (it wakes it); with none running it reads the mail itself.
+static RUNNING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Is a mail loop running to read the mail a read route leaves to it?
+#[must_use]
+pub fn running() -> bool {
+    RUNNING.load(std::sync::atomic::Ordering::Relaxed) > 0
+}
+
+struct Running;
+impl Drop for Running {
+    fn drop(&mut self) {
+        RUNNING.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+async fn run(host: RoomsHost, pens: PenSource, mut stop: watch::Receiver<bool>) {
+    RUNNING.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let _running = Running;
+    tracing::info!("room mail loop started");
+    let mut delay = MIN_POLL;
+    // When the last pass ENDED (a read's wake never brings one sooner than
+    // MIN_POLL after it; counted from its start, a pass longer than MIN_POLL
+    // was followed by the next at once for as long as a client polled).
+    let mut last_pass = tokio::time::Instant::now() - MIN_POLL;
+    let mut pen: Option<(Writer, tokio::time::Instant)> = None;
+    let mut receipts_taken = false;
+    // When the last try of the pen ENDED (see NO_PEN_RETRY; from its start,
+    // a refusal that takes longer than that was followed by the next at once).
+    let mut last_pen_try = tokio::time::Instant::now();
+    let mut last_pen_refusal: Option<String> = None;
+    let mut pen_opened_once: Option<()> = None;
+    // Contacts are re-dialled by their codes at boot and then on a slow
+    // tick, apart from the mail (it needs no pen and must not hold the mail
+    // up while a dial waits).
+    let mut redialled: Option<tokio::time::Instant> = None;
+    let redialling = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    loop {
+        if *stop.borrow() {
+            break;
+        }
+        // Opened bindings: read back once after a restart, kept as they change.
+        host.sync_bindings().await;
+        // Private rooms' file receipts: edge asks, the room key signs.
+        if !receipts_taken {
+            if let Some(ev) = host.blob_events().await {
+                receipts_taken = true;
+                tokio::spawn(file_receipts(host.clone(), ev));
+            }
+        }
+        if redialled.is_none_or(|at| at.elapsed() >= CONTACT_REDIAL_EVERY)
+            && !redialling.swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            redialled = Some(tokio::time::Instant::now());
+            let (h, flag) = (host.clone(), std::sync::Arc::clone(&redialling));
+            tokio::spawn(async move {
+                // The nodes this one needs links to, named to edge first (a
+                // contact, a room member or an own device behind a relay is
+                // dialled only if wanted).
+                let _ = h.want_needed_peers("tick").await;
+                let (tried, opened) = h.redial_contacts(CONTACT_REDIAL_WAIT).await;
+                if tried > 0 {
+                    tracing::info!(tried, opened, "contacts: re-dialled by their codes (no link was held)");
+                }
+                flag.store(false, std::sync::atomic::Ordering::SeqCst);
+            });
+        }
+        if pen.as_ref().is_some_and(|(_, at)| at.elapsed() >= PEN_REFRESH) {
+            pen = None;
+        }
+        if pen.is_none() {
+            let opened = pens.open(&host).await;
+            last_pen_try = tokio::time::Instant::now();
+            match opened {
+                Ok(w) => {
+                    if last_pen_refusal.take().is_some() || pen_opened_once.is_none() {
+                        tracing::info!(person = %w.iss(), "room mail loop: the owner's pen opened");
+                        // An owned node holds mail for others (edge reads
+                        // `owned` at mesh start; a node claimed since says so now).
+                        if let Some(m) = host.mesh_runtime() {
+                            if m.set_owned(true) {
+                                tracing::info!("mesh: this node is owned: it holds sealed mail for recipients that are away");
+                            }
+                        }
+                        host.note(format!("room mail loop: the owner's pen opened ({})", w.iss()));
+                        pen_opened_once = Some(());
+                    }
+                    pen = Some((w, tokio::time::Instant::now()));
+                }
+                Err(e) => {
+                    if last_pen_refusal.as_deref() != Some(e.as_str()) {
+                        tracing::info!(
+                            refusal = %e,
+                            "room mail loop: no owner's pen here, the mail waits"
+                        );
+                        host.note(format!("room mail loop: no owner's pen here: {e}"));
+                        last_pen_refusal = Some(e);
+                    }
+                }
+            }
+        }
+        let mut pass = None;
+        if let Some((w, _)) = pen.clone() {
+            let guarded = futures_util::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(
+                tokio::time::timeout(PASS_DEADLINE, host.mail_pass(&w)),
+            ));
+            tokio::select! {
+                biased;
+                r = stop.changed() => {
+                    if r.is_err() || *stop.borrow() {
+                        break;
+                    }
+                    continue;
+                }
+                out = guarded => match out {
+                    Ok(Ok(Ok(p))) => {
+                        if p.read > 0 {
+                            tracing::debug!(read = p.read, waiting = p.waiting, "room mail loop: a pass read mail");
+                        }
+                        pass = Some(p);
+                    }
+                    Ok(Ok(Err(r))) => {
+                        tracing::info!(refusal = %r, "room mail loop: the pass was refused");
+                        host.note(format!("room mail loop: the pass was refused: {r}"));
+                    }
+                    Ok(Err(_)) => {
+                        tracing::warn!(
+                            after_secs = PASS_DEADLINE.as_secs(),
+                            "room mail loop: a pass did not finish and was abandoned; the next starts fresh"
+                        );
+                    }
+                    Err(_panic) => {
+                        tracing::error!("room mail loop: a pass PANICKED and was abandoned; the next starts fresh");
+                    }
+                },
+            }
+            last_pass = tokio::time::Instant::now();
+        }
+        delay = if pen.is_some() { next_delay(delay, pass) } else { MAX_IDLE_POLL };
+        // The wait for the next pass. A read's wake brings its END forward
+        // and stays in the wait, so a stop, an arrival and a poke are heard
+        // meanwhile. (The wake slept out its floor on its own, up to
+        // MIN_POLL, deaf to all three: with an app polling every second the
+        // loop was nearly always there, a stop took that much longer and an
+        // arrived envelope waited. Found by the Bridge.)
+        let mut until = tokio::time::Instant::now() + delay;
+        let stopped = loop {
+            tokio::select! {
+                biased;
+                r = stop.changed() => {
+                    break r.is_err() || *stop.borrow();
+                }
+                () = host.inbox().arrived() => {
+                    delay = MIN_POLL;
+                    break false;
+                }
+                () = POKE.notified() => {
+                    // The owner, the announce or the contacts changed: re-open
+                    // the pen and name the needed peers now.
+                    pen = None;
+                    redialled = None;
+                    delay = MIN_POLL;
+                    break false;
+                }
+                // A read asked for the mail. With a pen: the next pass, as
+                // soon as MIN_POLL has passed since the last one ended, with
+                // the pen and the redial timer as they are. Without one: the
+                // next try of the pen, as soon as NO_PEN_RETRY has passed
+                // since the last try (never at once on every read).
+                () = WAKE.notified() => {
+                    let floor = if pen.is_some() { last_pass + MIN_POLL } else { last_pen_try + NO_PEN_RETRY };
+                    until = until.min(floor);
+                    delay = MIN_POLL;
+                }
+                () = tokio::time::sleep_until(until) => break false,
+            }
+        };
+        if stopped {
+            break;
+        }
+    }
+    tracing::info!("room mail loop stopped");
+}

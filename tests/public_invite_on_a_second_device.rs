@@ -1,0 +1,131 @@
+//! **A guest accepts a public room's invitation on their second device**
+//! (persist 63.1). A person acting by their device list names the list's
+//! head on each row (`RoomVoice::Roster`, from `Engine::mls_signer_voice`);
+//! a second device signs as the person with its own key, and its acceptance
+//! seats the person.
+//!
+//! F founds a public room. G has two devices: G1 (claimed) and G2, added
+//! through "add a device" on G1. F invites G, sealed to G2's device
+//! occurrence; G2 accepts with its seated device pen; F seats G.
+//!
+//! `timeout 1200 cargo test --features test-anchor --test public_invite_on_a_second_device -- --nocapture`
+
+#![cfg(feature = "test-anchor")]
+
+mod rooms_support;
+
+use std::net::{SocketAddr, TcpListener};
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde_json::json;
+
+use rooms_support::{call, until, Node};
+
+fn free_addr(taken: &[SocketAddr]) -> SocketAddr {
+    loop {
+        let p = TcpListener::bind("127.0.0.1:0").expect("bind").local_addr().unwrap().port();
+        let a: SocketAddr = format!("127.0.0.1:{p}").parse().unwrap();
+        if (20000..60000).contains(&p) && !taken.contains(&a) {
+            return a;
+        }
+    }
+}
+
+async fn linked(a: &Node, b: &Node) -> bool {
+    let (ma, mb) = (a.mesh.clone().unwrap(), b.mesh.clone().unwrap());
+    until(120, || {
+        let (ma, mb) = (ma.clone(), mb.clone());
+        let (ak, bk) = (a.node_key.clone(), b.node_key.clone());
+        async move { (ma.knows_peer(&bk) && mb.knows_peer(&ak)).then_some(()) }
+    })
+    .await
+    .is_some()
+}
+
+/// G2 joins G1 as G's second device ("add a device", confirmed on G1).
+async fn add_second_device(g1: &Node, g2: &Node) {
+    let install = |n: &Node| {
+        let rooms = n.rooms.clone();
+        let mesh = n.mesh.clone().expect("mesh");
+        async move { ciris_server::add_device::AddDevice::install(rooms, mesh).await.expect("install") }
+    };
+    let (h1, h2) = (install(g1).await, install(g2).await);
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let r1 = ciris_server::add_device::router(Arc::clone(&g1.engine), g1.home.join("user_seeds"), g1.rooms.clone(), Some(h1));
+    let r2 = ciris_server::add_device::router(Arc::clone(&g2.engine), g2.home.join("user_seeds"), g2.rooms.clone(), Some(h2));
+    let (st, opened) = call(&r1, "POST", "/v1/self/add-device", Some(&g1.token), Some(json!({}))).await;
+    assert_eq!(st, 200, "open: {opened}");
+    let code = opened["code"].as_str().expect("code").to_owned();
+    let (st, started) = call(&r2, "POST", "/v1/setup/add-device", None, Some(json!({ "code": code, "device_class": "phone" }))).await;
+    assert_eq!(st, 202, "join: {started}");
+    let held = until(90, || async {
+        let (_, l) = call(&r1, "GET", "/v1/self/add-device", Some(&g1.token), None).await;
+        l["requests"].as_array().and_then(|r| r.iter().find(|x| x["state"] == "held").cloned())
+    })
+    .await
+    .expect("G1 holds G2's join");
+    let link = held["link"].as_u64().unwrap();
+    let (st, c) = call(&r1, "POST", &format!("/v1/self/add-device/{link}/confirm"), Some(&g1.token), Some(json!({}))).await;
+    assert_eq!(st, 200, "confirm: {c}");
+    let end = until(150, || async {
+        let s = call(&r2, "GET", "/v1/setup/add-device", None, None).await.1;
+        matches!(s["state"].as_str(), Some("seated" | "denied" | "failed" | "expired")).then_some(s)
+    })
+    .await
+    .expect("G2's join ends");
+    assert_eq!(end["state"], "seated", "{end}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_guest_accepts_a_public_invitation_on_their_second_device() {
+    let fl = free_addr(&[]);
+    let g1l = free_addr(&[fl]);
+    let g2l = free_addr(&[fl, g1l]);
+    let f = rooms_support::node("pif", 0xA1, Some((fl, Vec::new()))).await;
+    let g1 = rooms_support::node("pig1", 0xA2, Some((g1l, vec![fl]))).await;
+    let g2 = rooms_support::node_unclaimed("pig2", 0xA3, Some((g2l, vec![g1l, fl]))).await;
+    assert!(linked(&f, &g1).await && linked(&g1, &g2).await, "the three nodes never linked");
+
+    add_second_device(&g1, &g2).await;
+    let pen2 = g2
+        .rooms
+        .seated_device_pen(&g1.person)
+        .await
+        .expect("seat lane")
+        .expect("G2 holds a seated device pen of G");
+    assert_eq!(pen2.pen.iss, g1.person, "the second device signs as G");
+    assert_ne!(pen2.pen.iss, ciris_verify_core::edition2::identity_ref(&pen2.pen.kid), "with its own key");
+
+    let room = f.rooms.found(&f.pen, "public, second device", false).await.expect("found");
+    let intro = g2.rooms.device_rows(&pen2).await.expect("G2's device rows");
+    if let Err(r) = f.rooms.invite(&room, &f.pen, &g1.person, &intro).await {
+        panic!("invite: {r:?}; F's notes: {:?}", f.rooms.notes());
+    }
+    let got = until(90, || async {
+        g2.rooms.read_mail(&pen2).await.ok()?;
+        g2.rooms.invitations().await.ok()?.into_iter().find(|i| i.room == room.group)
+    })
+    .await;
+    assert!(got.is_some(), "G2 never held the invitation; F's notes: {:?}; G2's notes: {:?}", f.rooms.notes(), g2.rooms.notes());
+    if let Err(r) = g2.rooms.answer(&pen2, &room.group, true).await {
+        panic!("accept on the second device: {r:?}; G2's notes: {:?}", g2.rooms.notes());
+    }
+    let seated = until(90, || async {
+        let _ = g2.rooms.read_mail(&pen2).await;
+        f.rooms.read_mail(&f.pen).await.ok()?;
+        let v = f.rooms.view(&room.group).await.ok()??;
+        v.roster.iter().any(|m| m == &g1.person).then_some(v)
+    })
+    .await;
+    assert!(
+        seated.is_some(),
+        "F never seated G; F's notes: {:?}; G2's notes: {:?}",
+        f.rooms.notes(),
+        g2.rooms.notes()
+    );
+    for n in [&f, &g1, &g2] {
+        n.mesh.as_ref().unwrap().shutdown(Duration::from_secs(5)).await;
+        let _ = std::fs::remove_dir_all(&n.home);
+    }
+}

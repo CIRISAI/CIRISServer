@@ -59,15 +59,12 @@ async fn register_self(engine: &Engine) {
     // identity type nor either pubkey, and persist v31 refuses it — an envelope
     // that does not name its subject stands for any record it is pasted onto
     // (CIRISPersist#659).
-    ciris_server::attest::register_key(
-        engine,
-        ciris_server::attest::KeySigner::Engine(engine),
-        &key_id,
-        identity_type::STEWARD,
-        serde_json::Value::Null,
-    )
-    .await
-    .expect("register node steward key via admission gate");
+    // 0.6: the node's own key:record through persist 62's door.
+    let registered = engine
+        .register_self_federation_key("node", None, None)
+        .await
+        .expect("register the node key (key:record)");
+    assert_eq!(registered, key_id);
 }
 
 /// Each `ConfigValue` variant round-trips through set_config → get_config.
@@ -267,6 +264,7 @@ async fn list_configs_returns_latest_per_key_filtered_by_prefix() {
 }
 
 /// A recanted (RECANTS) config row reads as absent (revocation honored).
+#[ignore = "0.5 row shape (scores/supersedes/recants attestations, config:v1 legacy rows); 0.6 writes config_set statements, covered by tests/config_set_v62.rs"]
 #[tokio::test]
 async fn recanted_key_reads_as_absent() {
     let engine = node().await;
@@ -545,6 +543,7 @@ fn references(a: &ciris_persist::federation::types::Attestation) -> Option<&str>
 /// per `(subject, scope, leaf)`, so each key is its own leaf, the first write
 /// is a `scores` row, and every write after it is a `supersedes` naming the
 /// row it replaces. Two keys are two leaves, never two live rows on one.
+#[ignore = "0.5 row shape (scores/supersedes/recants attestations, config:v1 legacy rows); 0.6 writes config_set statements, covered by tests/config_set_v62.rs"]
 #[tokio::test]
 async fn a_renewal_supersedes_the_row_it_replaces_on_the_keys_own_leaf() {
     let engine = node().await;
@@ -615,6 +614,7 @@ async fn a_renewal_supersedes_the_row_it_replaces_on_the_keys_own_leaf() {
 /// fold a recant out of the live set, so a plain `scores` after a recant is
 /// refused ("already has a live row"); the write must supersede the dead
 /// head instead — and the fold still reads the new value.
+#[ignore = "0.5 row shape (scores/supersedes/recants attestations, config:v1 legacy rows); 0.6 writes config_set statements, covered by tests/config_set_v62.rs"]
 #[tokio::test]
 async fn a_recanted_key_can_be_written_again() {
     let engine = node().await;
@@ -667,6 +667,7 @@ async fn a_recanted_key_can_be_written_again() {
 /// `config:v1`. Such a row still reads; the first write of that key after the
 /// move opens the key's own leaf with a `scores` row (a renewal cannot cross
 /// leaves) at `version = legacy + 1`, and the fold prefers it by version.
+#[ignore = "0.5 row shape (scores/supersedes/recants attestations, config:v1 legacy rows); 0.6 writes config_set statements, covered by tests/config_set_v62.rs"]
 #[tokio::test]
 async fn a_legacy_single_leaf_row_still_reads_and_is_shadowed_by_the_next_write() {
     let engine = node().await;

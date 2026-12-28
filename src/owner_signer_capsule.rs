@@ -46,7 +46,7 @@
 
 use std::sync::Arc;
 
-use ciris_persist::prelude::{Engine, LocalSigner};
+use crate::gone::persist::prelude::{Engine, LocalSigner};
 
 /// Why a capsule request was refused. Typed so a caller can tell "you are not
 /// the owner" from "you are acting FOR the owner" — different remedies, and
@@ -134,7 +134,7 @@ impl std::fmt::Display for CapsuleRefusal {
 pub struct OwnerSignerCapsule {
     signer: Arc<LocalSigner>,
     /// The SAME identity as `signer`, in edge's type — see the type docs.
-    edge_signer: Arc<ciris_edge::identity::LocalSigner>,
+    edge_signer: Arc<crate::gone::edge::identity::LocalSigner>,
 }
 
 /// One hybrid signature over caller-supplied canonical bytes.
@@ -162,7 +162,7 @@ impl OwnerSignerCapsule {
     /// Use it where edge needs the AUTHOR: `chat::chat_message_attestation`, and
     /// the `actor` half of `attestation_bind::Signers`. Everywhere else, prefer
     /// [`Self::sign_hybrid`], which keeps the bytes under the caller's control.
-    pub(crate) fn edge_signer(&self) -> &Arc<ciris_edge::identity::LocalSigner> {
+    pub(crate) fn edge_signer(&self) -> &Arc<crate::gone::edge::identity::LocalSigner> {
         &self.edge_signer
     }
 
@@ -178,6 +178,12 @@ impl OwnerSignerCapsule {
         &self.signer
     }
 
+    /// [`Self::local_signer`] as a shared handle (0.6: persist's drafts are
+    /// signed through `crate::rooms::Writer`, which keeps one).
+    pub(crate) fn local_signer_arc(&self) -> Arc<LocalSigner> {
+        Arc::clone(&self.signer)
+    }
+
     /// Sign caller-supplied bytes with the owner's hybrid identity.
     ///
     /// The caller canonicalizes. This deliberately does not canonicalize for
@@ -189,16 +195,36 @@ impl OwnerSignerCapsule {
     /// Propagates the signer's own failure (sealed seed unavailable, PQC half
     /// missing).
     pub async fn sign_hybrid(&self, canonical: &[u8]) -> Result<HybridSignature, String> {
-        let sig = self
-            .signer
-            .sign_hybrid(canonical)
-            .await
-            .map_err(|e| format!("owner fed-ID hybrid sign: {e}"))?;
-        Ok(HybridSignature {
-            key_id: self.signer.key_id().to_owned(),
-            classical_signature: sig.classical.signature.clone(),
-            pqc_signature: sig.pqc.signature.clone(),
-        })
+    Err("owner_signer_capsule.awaits_persist: LocalSigner::sign_hybrid is not in persist 62".into())
+}
+}
+
+static KEY_OPENS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static KEY_OPEN_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// How many times this process has opened the owner's key (for a request, or
+/// for the mail loop's pen), and the milliseconds that took in all. A slow request's log line carries the
+/// change over the request (owner's phone, 2026-12-21: reads took seconds and
+/// the log could not say the time went to opening keys).
+#[must_use]
+pub fn key_open_totals() -> (u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (KEY_OPENS.load(Relaxed), KEY_OPEN_MS.load(Relaxed))
+}
+
+struct KeyOpenTimer(std::time::Instant);
+
+impl KeyOpenTimer {
+    fn start() -> Self {
+        Self(std::time::Instant::now())
+    }
+}
+
+impl Drop for KeyOpenTimer {
+    fn drop(&mut self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        KEY_OPENS.fetch_add(1, Relaxed);
+        KEY_OPEN_MS.fetch_add(u64::try_from(self.0.elapsed().as_millis()).unwrap_or(u64::MAX), Relaxed);
     }
 }
 
@@ -246,6 +272,7 @@ pub async fn acquire(
     // THE ENFORCED CHOKE POINT — not a second path to the seed. `resolve_user_signer`
     // re-checks its own authorization, so this gate and that one must BOTH hold.
     let alias = crate::active_user_alias(&seed_dir, user_key_id);
+    let _timed = KeyOpenTimer::start();
     match crate::compose::resolve_user_signers(
         engine,
         crate::compose::FedIdUse::OwnerSession,
@@ -305,16 +332,7 @@ pub async fn for_owned_node(
     engine: &Arc<Engine>,
     node_key_id: &str,
 ) -> Result<OwnerSignerCapsule, CapsuleRefusal> {
-    let owner = match ciris_persist::federation::admission::owner_of(
-        engine.federation_directory().as_ref(),
-        node_key_id,
-    )
-    .await
-    {
-        Ok(Some(owner)) => owner,
-        Ok(None) => return Err(CapsuleRefusal::Unowned),
-        Err(e) => return Err(CapsuleRefusal::Unavailable(e.to_string())),
-    };
+    let owner = owner_of(engine, node_key_id).await?;
     let Some((seed_dir, default_alias)) = crate::node_key::held_user_seed_dir() else {
         // A bare harness engine registers no seed dir. That is not "no
         // identity" — it is "not here", and naming it that way is what stopped
@@ -340,20 +358,23 @@ pub async fn for_owned_node_in(
     node_key_id: &str,
     seed_dir: std::path::PathBuf,
 ) -> Result<OwnerSignerCapsule, CapsuleRefusal> {
-    let owner = match ciris_persist::federation::admission::owner_of(
-        engine.federation_directory().as_ref(),
-        node_key_id,
-    )
-    .await
-    {
-        Ok(Some(owner)) => owner,
-        Ok(None) => return Err(CapsuleRefusal::Unowned),
-        Err(e) => return Err(CapsuleRefusal::Unavailable(e.to_string())),
-    };
+    let owner = owner_of(engine, node_key_id).await?;
     let default_alias = crate::node_key::held_user_seed_dir()
         .map(|(_, a)| a)
         .unwrap_or_default();
     open_owned(engine, &owner, seed_dir, &default_alias).await
+}
+
+/// The node's owner by the kernel's owner reading
+/// ([`crate::auth::ownership::node_owner`]). 0.6 rev 11: persist 62's
+/// `federation::admission::owner_of` answers `Unsupported`, so every
+/// caller-less pen (this module's two `for_owned_node*` doors) refused.
+async fn owner_of(engine: &Arc<Engine>, node_key_id: &str) -> Result<String, CapsuleRefusal> {
+    match crate::auth::ownership::node_owner(engine, node_key_id).await {
+        Ok(Some(owner)) => Ok(owner),
+        Ok(None) => Err(CapsuleRefusal::Unowned),
+        Err(e) => Err(CapsuleRefusal::Unavailable(e)),
+    }
 }
 
 async fn open_owned(
@@ -363,6 +384,8 @@ async fn open_owned(
     default_alias: &str,
 ) -> Result<OwnerSignerCapsule, CapsuleRefusal> {
     let alias = crate::active_user_alias(&seed_dir, default_alias);
+    // Counted with a request's opens: the mail loop opens the key here.
+    let _timed = KeyOpenTimer::start();
     match crate::compose::resolve_user_signers(
         engine,
         crate::compose::FedIdUse::OwnerSession,
@@ -372,6 +395,20 @@ async fn open_owned(
     .await
     {
         Ok(Some((signer, edge_signer))) if crate::peer::signer_holds(&signer, owner) => {
+            Ok(OwnerSignerCapsule {
+                signer,
+                edge_signer,
+            })
+        }
+        // 0.6 rev 11: the owner reading (`auth::ownership::node_owner`) names
+        // the owner by the identity reference of their composite key
+        // (`urn:ietf:params:oauth:ckt:sha-256:…`), not by the key's alias id,
+        // so the same key is asked for by that reference too.
+        Ok(Some((signer, edge_signer)))
+            if crate::rooms::Writer::of(Arc::clone(&signer))
+                .await
+                .is_ok_and(|w| w.iss() == owner) =>
+        {
             Ok(OwnerSignerCapsule {
                 signer,
                 edge_signer,

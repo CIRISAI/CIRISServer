@@ -50,7 +50,91 @@ pub fn reverse_proxy_router(prefix: &str, upstream: &str) -> Router {
         .with_state(state)
 }
 
+/// 0.6 rev 21 (CIRISServer#917): reverse-proxy only the WRITE methods
+/// (`POST`, `PUT`, `PATCH`, `DELETE`) of each exact `path` to `upstream`, for a
+/// prefix the node splits by method (`/v1/memory`: `GET` is the node's own read,
+/// writes are the brain's). Merge beside the node's `GET` routes on the same
+/// paths; axum joins the two method sets.
+pub fn reverse_proxy_writes(paths: &[&str], upstream: &str) -> Router {
+    let state = ProxyState {
+        upstream: upstream.trim_end_matches('/').to_string(),
+        client: reqwest::Client::new(),
+    };
+    let mut r = Router::new();
+    for p in paths {
+        r = r.route(p, axum::routing::post(proxy).put(proxy).patch(proxy).delete(proxy));
+    }
+    r.with_state(state)
+}
+
+/// The header a node puts on every request it forwards to its brain. A
+/// request that comes back to the node carrying it was bounced by the brain
+/// (an agent that still forwards unknown paths to the node): it is answered
+/// 404 here instead of being forwarded again, so the two never loop.
+pub const FORWARDED_BY: &str = "x-ciris-forwarded-by";
+
+/// The brain fallback: every request the node does not serve itself (no
+/// route, or a route without that method) goes to the brain at `upstream`,
+/// streamed both ways, a WebSocket upgrade included ([`BrainProxy`]).
+///
+/// Until 0.7.4 the node forwarded only the prefixes the brain declared, and a
+/// prefix that overlapped a node route was refused at boot so the node's route
+/// could not shadow the brain's. So a brain route in a namespace the node also
+/// serves (`/v1/setup/llm`, `/v1/system/llm`, users) could never be declared,
+/// and the app had to reach the brain on its own port. The node serves its own
+/// routes first by construction (axum matches them before the fallback), so a
+/// fallback needs no list and has nothing to shadow.
+/// The word a node names in `features` of `GET /v1/federation/conformance`
+/// while it passes the routes it does not serve to a folded agent: the app
+/// sends every route to the node's port when it reads it (CIRISClient#587
+/// gates on the word, never on the version).
+pub const FEATURE_FORWARDS_AGENT: &str = "node:forwards-agent-routes";
+
+static FORWARDS_AGENT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Say whether this serve passes unserved routes to a folded agent (set when
+/// the fallback is mounted; a serve without an agent leaves it false).
+pub fn set_forwards_agent(on: bool) {
+    FORWARDS_AGENT.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether this serve passes unserved routes to a folded agent.
+#[must_use]
+pub fn forwards_agent() -> bool {
+    FORWARDS_AGENT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[derive(Clone)]
+pub struct BrainProxy(ProxyState);
+
+impl BrainProxy {
+    /// The brain at `upstream` (e.g. `http://127.0.0.1:8080`).
+    #[must_use]
+    pub fn new(upstream: &str) -> Self {
+        Self(ProxyState {
+            upstream: upstream.trim_end_matches('/').to_string(),
+            client: reqwest::Client::new(),
+        })
+    }
+
+    /// Forward one request (the fallback's handler).
+    pub async fn forward(self, req: Request) -> Response {
+        proxy(State(self.0), req).await
+    }
+}
+
 async fn proxy(State(st): State<ProxyState>, req: Request) -> Response {
+    if req.headers().contains_key(FORWARDED_BY) {
+        return (StatusCode::NOT_FOUND, "no such route on this node or its brain").into_response();
+    }
+    let is_ws = req
+        .headers()
+        .get(header::UPGRADE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.eq_ignore_ascii_case("websocket"));
+    if is_ws {
+        return proxy_ws(st, req).await;
+    }
     let path = req.uri().path().to_string();
     let query = req
         .uri()
@@ -63,17 +147,18 @@ async fn proxy(State(st): State<ProxyState>, req: Request) -> Response {
     // Forward all request headers except Host (reqwest sets the upstream Host).
     let mut fwd_headers = req.headers().clone();
     fwd_headers.remove(header::HOST);
+    fwd_headers.insert(FORWARDED_BY, header::HeaderValue::from_static("node"));
 
-    let body_bytes = match axum::body::to_bytes(req.into_body(), usize::MAX).await {
-        Ok(b) => b,
-        Err(e) => return gateway_err(format!("read request body: {e}")),
-    };
-
+    // Streamed both ways: a request body is passed on as it arrives, and the
+    // response body as the upstream sends it. A server-sent event stream (the
+    // brain's reasoning stream) or a long download reaches the client as it
+    // happens; buffering held each one until it ended.
+    let body = reqwest::Body::wrap_stream(req.into_body().into_data_stream());
     let upstream_resp = st
         .client
         .request(method, &url)
         .headers(fwd_headers)
-        .body(body_bytes.to_vec())
+        .body(body)
         .send()
         .await;
 
@@ -84,10 +169,6 @@ async fn proxy(State(st): State<ProxyState>, req: Request) -> Response {
 
     let status = resp.status();
     let resp_headers: HeaderMap = resp.headers().clone();
-    let bytes = match resp.bytes().await {
-        Ok(b) => b,
-        Err(e) => return gateway_err(format!("read upstream body: {e}")),
-    };
 
     let mut builder = Response::builder().status(status);
     // Headers that describe the UPSTREAM HOP, not the resource, must not be
@@ -121,8 +202,80 @@ async fn proxy(State(st): State<ProxyState>, req: Request) -> Response {
         builder = builder.header(k, v);
     }
     builder
-        .body(Body::from(bytes))
+        .body(Body::from_stream(resp.bytes_stream()))
         .unwrap_or_else(|e| gateway_err(format!("re-frame upstream response: {e}")))
+}
+
+/// A WebSocket upgrade, relayed to the same path on the upstream: each
+/// message is passed on as it comes, both ways, until either side closes.
+async fn proxy_ws(st: ProxyState, req: Request) -> Response {
+    use axum::extract::{ws::WebSocketUpgrade, FromRequestParts};
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message as TMsg};
+    let path_q = req.uri().path_and_query().map(|p| p.as_str().to_owned()).unwrap_or_else(|| "/".into());
+    let ws_url = format!(
+        "{}{}",
+        st.upstream.replacen("https://", "wss://", 1).replacen("http://", "ws://", 1),
+        path_q
+    );
+    let headers = req.headers().clone();
+    let (mut parts, _body) = req.into_parts();
+    let upgrade = match WebSocketUpgrade::from_request_parts(&mut parts, &()).await {
+        Ok(u) => u,
+        Err(e) => return e.into_response(),
+    };
+    let mut up_req = match ws_url.as_str().into_client_request() {
+        Ok(r) => r,
+        Err(e) => return gateway_err(format!("websocket upstream {ws_url}: {e}")),
+    };
+    // The caller's credentials and the app's subprotocol go with it; the
+    // handshake's own headers are the client library's to write.
+    for name in [header::AUTHORIZATION, header::COOKIE, header::SEC_WEBSOCKET_PROTOCOL, header::ORIGIN] {
+        if let Some(v) = headers.get(&name) {
+            up_req.headers_mut().insert(name, v.clone());
+        }
+    }
+    up_req.headers_mut().insert(FORWARDED_BY, header::HeaderValue::from_static("node"));
+    let upstream = match tokio_tungstenite::connect_async(up_req).await {
+        Ok((s, _)) => s,
+        Err(e) => return gateway_err(format!("websocket upstream {ws_url}: {e}")),
+    };
+    upgrade.on_upgrade(move |client| async move {
+        use axum::extract::ws::Message as AMsg;
+        let (mut c_tx, mut c_rx) = client.split();
+        let (mut u_tx, mut u_rx) = upstream.split();
+        let to_up = async {
+            while let Some(Ok(m)) = c_rx.next().await {
+                let m = match m {
+                    AMsg::Text(t) => TMsg::Text(t.as_str().into()),
+                    AMsg::Binary(b) => TMsg::Binary(b),
+                    AMsg::Ping(b) => TMsg::Ping(b),
+                    AMsg::Pong(b) => TMsg::Pong(b),
+                    AMsg::Close(_) => break,
+                };
+                if u_tx.send(m).await.is_err() {
+                    break;
+                }
+            }
+            let _ = u_tx.close().await;
+        };
+        let to_client = async {
+            while let Some(Ok(m)) = u_rx.next().await {
+                let m = match m {
+                    TMsg::Text(t) => AMsg::Text(t.as_str().into()),
+                    TMsg::Binary(b) => AMsg::Binary(b),
+                    TMsg::Ping(b) => AMsg::Ping(b),
+                    TMsg::Pong(b) => AMsg::Pong(b),
+                    TMsg::Close(_) | TMsg::Frame(_) => break,
+                };
+                if c_tx.send(m).await.is_err() {
+                    break;
+                }
+            }
+            let _ = c_tx.close().await;
+        };
+        tokio::select! { () = to_up => {}, () = to_client => {} }
+    })
 }
 
 fn gateway_err(msg: String) -> Response {
@@ -179,5 +332,106 @@ mod tests {
             r.json::<serde_json::Value>().await.unwrap(),
             serde_json::json!({"k": "v"})
         );
+    }
+
+    /// THE BRAIN FALLBACK, end to end over real sockets: a "node" with two
+    /// routes of its own, the fallback to a "brain" behind it.
+    #[tokio::test]
+    async fn the_node_passes_every_route_it_does_not_serve_to_the_brain() {
+        use axum::extract::ws::{Message as AMsg, WebSocketUpgrade};
+        use futures_util::{SinkExt, StreamExt};
+        // The brain: a route in a namespace the node shares, the same path
+        // the node serves (it must never answer it), a slow event stream, a
+        // WebSocket echo, and a catch-all that bounces unknown paths back to
+        // the node the way an agent's node proxy does.
+        let node_slot: std::sync::Arc<std::sync::OnceLock<String>> = Default::default();
+        let ns = std::sync::Arc::clone(&node_slot);
+        let brain = Router::new()
+            .route("/v1/setup/llm", axum::routing::put(|body: String| async move { format!("brain llm {body}") }))
+            .route("/v1/setup/status", get(|| async { "brain status (must not be reached)" }))
+            .route(
+                "/v1/system/runtime/reasoning-stream",
+                get(|| async {
+                    let s = futures_util::stream::unfold(0u8, |n| async move {
+                        if n >= 3 {
+                            return None;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                        Some((Ok::<_, std::convert::Infallible>(format!("data: {n}\n\n")), n + 1))
+                    });
+                    Response::builder()
+                        .header(header::CONTENT_TYPE, "text/event-stream")
+                        .body(Body::from_stream(s))
+                        .unwrap()
+                }),
+            )
+            .route(
+                "/v1/agent/stream",
+                get(|ws: WebSocketUpgrade| async move {
+                    ws.on_upgrade(|mut s| async move {
+                        while let Some(Ok(AMsg::Text(t))) = s.next().await {
+                            let _ = s.send(AMsg::Text(format!("echo {t}").into())).await;
+                        }
+                    })
+                }),
+            )
+            .fallback(move |req: Request| {
+                let ns = std::sync::Arc::clone(&ns);
+                async move {
+                    // Bounce to the node, carrying every header it was given.
+                    let url = format!("{}{}", ns.get().unwrap(), req.uri().path());
+                    let mut h = req.headers().clone();
+                    h.remove(header::HOST);
+                    let r = reqwest::Client::new().get(url).headers(h).send().await.unwrap();
+                    (StatusCode::from_u16(r.status().as_u16()).unwrap(), r.text().await.unwrap()).into_response()
+                }
+            });
+        let bl = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let brain_url = format!("http://{}", bl.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(bl, brain).await.unwrap() });
+
+        // The node: its own GET at a path the brain also has, and its own GET
+        // where the brain has a PUT.
+        let (fa, fb) = (BrainProxy::new(&brain_url), BrainProxy::new(&brain_url));
+        let node = Router::new()
+            .route("/v1/setup/status", get(|| async { "node status" }))
+            .route("/v1/setup/llm", get(|| async { "node llm read" }))
+            .fallback(move |req: Request| fa.clone().forward(req))
+            .method_not_allowed_fallback(move |req: Request| fb.clone().forward(req));
+        let nl = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let node_url = format!("http://{}", nl.local_addr().unwrap());
+        node_slot.set(node_url.clone()).unwrap();
+        tokio::spawn(async move { axum::serve(nl, node).await.unwrap() });
+        let http = reqwest::Client::new();
+
+        // 1. The node's own route answers, never the brain's.
+        assert_eq!(http.get(format!("{node_url}/v1/setup/status")).send().await.unwrap().text().await.unwrap(), "node status");
+        // 2. A brain route under a path the node serves with another method.
+        let r = http.put(format!("{node_url}/v1/setup/llm")).body("key").send().await.unwrap();
+        assert_eq!(r.text().await.unwrap(), "brain llm key");
+        assert_eq!(http.get(format!("{node_url}/v1/setup/llm")).send().await.unwrap().text().await.unwrap(), "node llm read");
+        // 3. A stream reaches the client as it is sent, not when it ends.
+        let t0 = std::time::Instant::now();
+        let mut s = http.get(format!("{node_url}/v1/system/runtime/reasoning-stream")).send().await.unwrap().bytes_stream();
+        let first = s.next().await.unwrap().unwrap();
+        let first_at = t0.elapsed();
+        assert!(String::from_utf8_lossy(&first).contains("data: 0"), "{first:?}");
+        assert!(first_at < std::time::Duration::from_millis(800), "the first event waited for the end: {first_at:?}");
+        let mut rest = Vec::new();
+        while let Some(c) = s.next().await {
+            rest.extend_from_slice(&c.unwrap());
+        }
+        assert!(String::from_utf8_lossy(&rest).contains("data: 2"));
+        // 4. A WebSocket on the brain, through the node, both ways.
+        let (mut ws, _) = tokio_tungstenite::connect_async(format!("{}/v1/agent/stream", node_url.replacen("http", "ws", 1)))
+            .await
+            .expect("the upgrade passes through the node");
+        ws.send(tokio_tungstenite::tungstenite::Message::Text("hi".into())).await.unwrap();
+        let back = ws.next().await.unwrap().unwrap();
+        assert_eq!(back.to_text().unwrap(), "echo hi");
+        // 5. A path neither serves: the brain bounces it to the node, which
+        //    answers 404 instead of forwarding it again.
+        let r = http.get(format!("{node_url}/v1/nowhere")).send().await.unwrap();
+        assert_eq!(r.status().as_u16(), 404);
     }
 }

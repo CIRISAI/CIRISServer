@@ -162,3 +162,23 @@ fn reusable_workflows_report_their_callers() {
         );
     }
 }
+
+/// Every wheel and the iOS slice prove `jcs_canonicalize` is in the library
+/// (0.7.2): the agent calls it on every platform and its old C symbol is gone.
+/// The installable legs import it; the cross-built ones (Android, cross macOS,
+/// iOS) must grep its error text, or a platform ships without it unseen.
+#[test]
+fn every_wheel_lane_checks_jcs_canonicalize() {
+    const TEXT: &str = "jcs_canonicalize: input is not valid JSON";
+    let root = repo_root();
+    let read = |f: &str| std::fs::read_to_string(root.join(".github/workflows").join(f)).expect(f);
+    let wheels = read("build-wheels.yml");
+    let static_branches = wheels.matches("using a static symbol dump instead").count();
+    assert!(static_branches >= 1, "build-wheels.yml has no static branch any more: re-read this gate");
+    assert!(
+        wheels.matches(TEXT).count() >= static_branches + 1,
+        "build-wheels.yml: each static branch ({static_branches}) and the Android leg must grep {TEXT:?}"
+    );
+    assert!(wheels.contains("name: jcs_canonicalize present (static)"), "the Android leg's check is gone");
+    assert!(read("ios-asset.yml").contains(TEXT), "ios-asset.yml: the iOS slice must grep {TEXT:?}");
+}

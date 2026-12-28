@@ -4,7 +4,7 @@
 #
 # WHY THIS EXISTS
 #
-# `tests/genesis_bundle_validate.rs` defaults to `sqlite::memory:` when
+# The trust-root release gates open a sqlite store when
 # CIRIS_TEST_DSN is unset — which is the right default for a fixture and the
 # wrong one for a check whose entire purpose is to ask the OTHER backend.
 # CIRISServer#381 shipped because the genesis validation only ever ran on
@@ -16,7 +16,7 @@
 # that prints `ok` is the precise failure mode this repo keeps paying for: "did
 # not check" and "checked, fine" must never be the same result.
 #
-#   scripts/with_test_postgres.sh cargo test --test genesis_bundle_validate -- --test-threads=1
+#   scripts/with_test_postgres.sh cargo test --test release_gates trust_root -- --test-threads=1
 #
 # Bring your own:      CIRIS_TEST_DSN=postgres://... scripts/with_test_postgres.sh <cmd>
 # Otherwise it starts a throwaway container and removes it on the way out.

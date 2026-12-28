@@ -50,7 +50,7 @@ fn cfg() -> ciris_server::config::ServerConfig {
 }
 
 async fn get(uri: &str) -> (StatusCode, serde_json::Value) {
-    let router = ciris_server::system_data::router(node().await, cfg());
+    let router = ciris_server::system_data::router(node().await, cfg(), false);
     let resp = router
         .oneshot(
             Request::builder()
