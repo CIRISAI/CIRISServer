@@ -1077,14 +1077,15 @@ async fn login(State(st): State<SessionState>, ext: axum::http::Extensions, head
         Err(wait) => {
             // Rounded up: a try at the second named is let through.
             let secs = wait.as_secs() + u64::from(wait.subsec_nanos() > 0);
-            let mut answer = super::refusal::refuse_with(
+            // No `Retry-After`: app 0.8.2 takes every 429 for the assistant's
+            // request limit and holds everything it asks of this node for as
+            // long as that header says, the next sign-in among it.
+            return super::refusal::refuse_with(
                 StatusCode::TOO_MANY_REQUESTS,
                 "auth.login.too_many_tries",
                 "Too many wrong passwords in a row. Wait a moment, then try again.",
                 serde_json::json!({ "retry_after_secs": secs }),
             );
-            answer.headers_mut().insert(axum::http::header::RETRY_AFTER, secs.into());
-            return answer;
         }
     };
 

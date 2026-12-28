@@ -1678,6 +1678,9 @@ impl MeshRuntime {
             ("stall_retired_direct", c.stall_retired_direct),
             ("direct_unknown_link", c.direct_unknown_link),
             ("direct_probed", c.direct_probed),
+            // Addresses that flooded this node and are shut out for a while
+            // (edge 47.11.0). Which ones is told nowhere.
+            ("address_blocked", c.address_blocked),
         ]
     }
 

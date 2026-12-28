@@ -2,10 +2,15 @@
 //!
 //! Edge waits longer after each failed attempt to reach a peer, up to an hour.
 //! What failed on one network may work on the next, so the wait ends when the
-//! host says the network changed (`MeshHandle::resume`, which on a running
-//! mesh announces and dials again every peer without a link). Before this, only
-//! a phone app coming to the foreground said so: a laptop that changed Wi-Fi or
-//! woke from sleep waited the hour out.
+//! host says the network changed (`MeshHandle::network_changed`: every link over
+//! the old network is closed and opened again at once, those of a running call
+//! first). Before this, only a phone app coming to the foreground said so: a
+//! laptop that changed Wi-Fi or woke from sleep waited the hour out.
+//!
+//! Until 0.7.10 it was told by `resume`, which leaves alone what still looks
+//! alive. On the way from Wi-Fi to mobile data in the middle of a call everything
+//! does, for 15 s and more, and the others heard nothing for 11 to 24 s (four
+//! real devices, 2026-12-27).
 //!
 //! The server finds out by itself, the same way on every platform: it asks the
 //! operating system which of its addresses traffic to the internet would leave
@@ -25,18 +30,11 @@ use std::time::{Duration, Instant, SystemTime};
 
 use ciris_edge::mesh::MeshHandle;
 
-/// Between two looks.
-const EVERY: Duration = Duration::from_secs(5);
+/// Between two looks. The same way has to be seen twice, so a change is known
+/// after two to four seconds. A look asks the system and sends nothing.
+const EVERY: Duration = Duration::from_secs(2);
 /// Time that passed only on the wall clock before it is taken for a sleep.
 const SLEPT_AFTER: Duration = Duration::from_secs(30);
-
-/// Edge is told a second time this long after the first. Its links over the old
-/// network still count as alive at first (the TCP connection about 24 s, the
-/// link on it about 65 s), and `resume` dials only peers without a link.
-///
-/// UNTIL edge has `MeshHandle::network_changed()` (announced 12-16), which
-/// tests every link at once: then call that here, and drop the second telling.
-const AGAIN_AFTER: Duration = Duration::from_secs(70);
 
 /// Why edge is told.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -47,8 +45,6 @@ pub enum Why {
     Back,
     /// The machine slept.
     Slept,
-    /// The second telling ([`AGAIN_AFTER`]).
-    Again,
 }
 
 impl Why {
@@ -57,7 +53,6 @@ impl Why {
             Self::Moved => "another network",
             Self::Back => "the network is back",
             Self::Slept => "the machine slept",
-            Self::Again => "again, now that links over the old network count as dead",
         }
     }
 }
@@ -103,10 +98,6 @@ impl Way {
     }
 }
 
-/// [`AGAIN_AFTER`] in looks.
-#[allow(clippy::cast_possible_truncation)]
-const AGAIN_LOOKS: u32 = (AGAIN_AFTER.as_secs() / EVERY.as_secs()) as u32;
-
 /// What was seen, and what edge was told last.
 struct Watch {
     /// The way edge knows about.
@@ -117,8 +108,6 @@ struct Watch {
     lost: bool,
     /// The machine slept since edge was told.
     slept: bool,
-    /// Looks left until edge is told a second time.
-    again_in: Option<u32>,
 }
 
 impl Watch {
@@ -128,7 +117,6 @@ impl Watch {
             seen: way,
             lost: !way.any(),
             slept: false,
-            again_in: None,
         }
     }
 
@@ -150,21 +138,9 @@ impl Watch {
         } else if self.slept {
             Why::Slept
         } else {
-            // Counted in looks, so it does not run while the node is paused.
-            return match self.again_in {
-                Some(0 | 1) => {
-                    self.again_in = None;
-                    Some(Why::Again)
-                }
-                Some(n) => {
-                    self.again_in = Some(n - 1);
-                    None
-                }
-                None => None,
-            };
+            return None;
         };
         *self = Self::new(way);
-        self.again_in = Some(AGAIN_LOOKS);
         Some(why)
     }
 }
@@ -205,7 +181,7 @@ pub fn spawn(cell: std::sync::Weak<tokio::sync::RwLock<Option<MeshHandle>>>) {
             };
             // A background that starts now waits for this pass to end before it
             // closes the transport; one that has started is left alone, because
-            // a resume would open the transport again.
+            // this would open the transport again.
             let _pass = crate::node_lifecycle::PassGuard::begin();
             if crate::node_lifecycle::phase() == crate::node_lifecycle::Phase::Background {
                 continue;
@@ -213,12 +189,12 @@ pub fn spawn(cell: std::sync::Weak<tokio::sync::RwLock<Option<MeshHandle>>>) {
             let Some(cell) = cell.upgrade() else { break };
             let g = cell.read().await;
             let Some(h) = g.as_ref() else { break };
-            h.resume().await;
+            h.network_changed().await;
             crate::rooms::redial::changed();
             // The addresses themselves are not logged.
             tracing::info!(
                 why = why.as_str(),
-                "network changed: edge announces and dials again every peer without a link"
+                "network changed: every link over the old one is opened again, a running call's first"
             );
         }
     });
@@ -251,7 +227,6 @@ mod tests {
         assert_eq!(w.look(way(PHONE), false), None, "seen once");
         assert_eq!(w.look(way(PHONE), false), Some(Why::Moved));
         assert_eq!(w.look(way(PHONE), false), None, "told already");
-        w.again_in = None;
         // Wi-Fi that comes and goes: each address is seen once, none is told.
         for _ in 0..3 {
             assert_eq!(w.look(way(HOME), false), None);
@@ -259,40 +234,6 @@ mod tests {
         }
         // Back on the one edge knows: nothing to tell.
         assert_eq!(w.look(way(PHONE), false), None);
-    }
-
-    #[test]
-    fn edge_is_told_a_second_time_once_the_old_links_count_as_dead() {
-        let mut w = Watch::new(way(HOME));
-        w.look(way(PHONE), false);
-        assert_eq!(w.look(way(PHONE), false), Some(Why::Moved));
-        for _ in 1..AGAIN_LOOKS {
-            assert_eq!(w.look(way(PHONE), false), None);
-        }
-        assert_eq!(
-            w.look(way(PHONE), false),
-            Some(Why::Again),
-            "{AGAIN_AFTER:?} after the first"
-        );
-        for _ in 0..3 * AGAIN_LOOKS {
-            assert_eq!(w.look(way(PHONE), false), None, "twice, and no more");
-        }
-    }
-
-    #[test]
-    fn a_further_change_starts_the_second_telling_anew() {
-        let mut w = Watch::new(way(HOME));
-        w.look(way(PHONE), false);
-        assert_eq!(w.look(way(PHONE), false), Some(Why::Moved));
-        for _ in 0..AGAIN_LOOKS - 2 {
-            assert_eq!(w.look(way(PHONE), false), None);
-        }
-        w.look(way(HOME), false);
-        assert_eq!(w.look(way(HOME), false), Some(Why::Moved));
-        for _ in 1..AGAIN_LOOKS {
-            assert_eq!(w.look(way(HOME), false), None);
-        }
-        assert_eq!(w.look(way(HOME), false), Some(Why::Again));
     }
 
     #[test]
@@ -353,9 +294,9 @@ mod tests {
     #[test]
     fn a_late_look_is_no_sleep_where_the_clock_tells_them_apart() {
         let s = Duration::from_secs;
-        assert!(!slept(s(5), s(5)));
-        assert!(slept(s(3600), s(5)), "an hour on the wall clock alone");
-        assert!(!slept(s(0), s(5)), "the wall clock was set back");
+        assert!(!slept(EVERY, EVERY));
+        assert!(slept(s(3600), EVERY), "an hour on the wall clock alone");
+        assert!(!slept(s(0), EVERY), "the wall clock was set back");
         if cfg!(windows) {
             assert!(slept(s(90), s(90)));
         } else {

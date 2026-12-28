@@ -271,5 +271,24 @@ pub fn metrics(mesh: Option<&MeshRuntime>) -> Value {
             }),
         );
     }
+    if let Some(m) = mesh {
+        // The transport's own counters, `address_blocked` among them.
+        let layer: Map<String, Value> = m.layer_counts().into_iter().map(|(k, v)| (k.to_owned(), json!(v))).collect();
+        data.insert("transport".into(), Value::Object(layer));
+        // What strangers' rows may take on this node's disk, and what they do
+        // (CIRISEdge#1280): the limit's size is the host's, so the host says it.
+        if let Some(s) = m.with_handle(ciris_edge::mesh::MeshHandle::stranger_rows) {
+            data.insert(
+                "stranger_rows".into(),
+                json!({
+                    "size": s.size,
+                    "used": s.used,
+                    "known_used": s.known_used,
+                    "reserve_size": s.reserve_size,
+                    "reserve_used": s.reserve_used,
+                }),
+            );
+        }
+    }
     json!({ "data": Value::Object(data) })
 }
