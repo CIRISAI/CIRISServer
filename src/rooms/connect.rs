@@ -1213,11 +1213,13 @@ impl RoomsHost {
 
     /// Whether the other person of `group` said yes and is not in it yet: only
     /// this person is in the room, and their key has let nobody in. After a
-    /// leave it has, and connecting again is a new invitation.
+    /// leave it has, and connecting again is a new invitation. Whoever came into the
+    /// room by the other's invitation waits for nobody there: they are alone in it
+    /// because the other left.
     pub(crate) async fn seat_on_its_way(&self, owner: &str, group: &str) -> bool {
         let Ok(Some(room)) = self.view(group).await else { return false };
         let Ok(Some(me)) = self.speaker(&room, owner).await else { return false };
-        if room.roster.len() != 1 || room.roster[0] != me {
+        if room.roster.len() != 1 || room.roster[0] != me || !room.founders.contains(&me) {
             return false;
         }
         matches!(self.wrote_in(&me, |_, dimension| dimension.starts_with(WIDENING)).await, Some(false))

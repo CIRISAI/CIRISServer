@@ -233,6 +233,7 @@ async fn a_chat_of_two_goes_on_when_its_founder_has_left() {
     let second = sent["community_id"].as_str().expect("a room").to_owned();
     assert_ne!(second, old, "nobody can come into the old one");
     assert_eq!(rows_with(&b, &a.person).await, [second.clone()], "one chat with one person");
+    // (B came into the old one by a yes of their own, moments ago.)
     assert!(said_in(&b, &second, "in the first room").await, "what was said before stays above it");
     let asked = rooms_support::until(120, || async {
         let _ = a.get("/v1/self/invites").await;

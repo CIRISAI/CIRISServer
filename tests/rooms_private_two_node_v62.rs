@@ -1230,7 +1230,15 @@ async fn a_group_goes_on_with_its_second_moderator_and_is_locked_without_one() {
     }
     let (st, v) = c.post(&format!("/v1/chat/{id}/messages"), json!({ "body": "still here" })).await;
     assert_eq!(st.as_u16(), 200, "{v}");
-    assert!(reads(&b, &id, "still here", 120).await);
+    // Neither node has a mail loop here: C's key for B goes with C's next pass.
+    let read = rooms_support::until(120, || async {
+        for n in [&c, &b] {
+            let _ = n.rooms.read_mail(&n.pen).await;
+        }
+        reads(&b, &id, "still here", 0).await.then_some(())
+    })
+    .await;
+    assert!(read.is_some(), "B never read what C wrote; B's notes {:?}", b.rooms.notes());
 
     // The last moderator leaves all the same: what is there stays readable, and
     // nothing new is taken.
