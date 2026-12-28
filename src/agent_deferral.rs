@@ -19,6 +19,10 @@
 //! is not on the row (CC 3.1.9, CC 4.3; persist 63.7.0): "a hard case goes up the
 //! chain it came down and to nobody outside it". Until 0.7.10 a request that
 //! named one was refused at the door, and the question never reached its person.
+//! For now they stay on the device the agent runs on: that the agent is this
+//! person's is stated nowhere yet (`auth::ownership::ensure_agent_owned`, not
+//! called before CIRISServer#1148), so another device of theirs is not given what
+//! the agent signs (Agent, 2026-12-28). The person's answer does cross.
 //! - `identity_amendment:v1`: the agent's own row: `amendment_digest`, the
 //!   approving response under `refs.also.cites`, the previous amendment under
 //!   `refs.prev` (absent on the base link).
