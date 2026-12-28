@@ -127,6 +127,9 @@ struct Owed {
     kept: bool,
     /// When it last got a slow look, and how long the next one waits.
     slow: Option<(Instant, Duration)>,
+    /// Rows landed while that wait was on: the look is made up for when it is
+    /// over ([`NamesOwed::late_looks`]).
+    missed: bool,
 }
 
 impl Owed {
@@ -201,12 +204,36 @@ impl NamesOwed {
     pub(super) fn rows_landed(&mut self, now: Instant) {
         for o in self.rooms.values_mut().filter(|o| o.left == 0) {
             let next = match o.slow {
-                Some((at, wait)) if now.duration_since(at) < wait => continue,
+                Some((at, wait)) if now.duration_since(at) < wait => {
+                    o.missed = true;
+                    continue;
+                }
                 Some((_, wait)) => (wait * 2).min(SLOW_LOOK),
                 None => FIRST_SLOW_LOOK,
             };
             o.again(1);
             o.slow = Some((now, next));
+            o.missed = false;
+        }
+    }
+
+    /// When the first look is due that rows asked for too early.
+    fn next_late_look(&self) -> Option<Instant> {
+        self.rooms.values().filter(|o| o.missed && o.left == 0).filter_map(|o| o.slow).map(|(at, wait)| at + wait).min()
+    }
+
+    /// The looks that rows asked for too early and that are due at `now`. Until
+    /// 0.7.11 such a look was refused and forgotten: where the last missing row
+    /// came within those seconds and nothing after it, a contact on a new device
+    /// had no name until somebody wrote (Agent, 2026-12-28).
+    fn late_looks(&mut self, now: Instant) {
+        for o in self.rooms.values_mut().filter(|o| o.missed && o.left == 0) {
+            let Some((at, wait)) = o.slow else { continue };
+            if now.duration_since(at) >= wait {
+                o.again(1);
+                o.slow = Some((now, (wait * 2).min(SLOW_LOOK)));
+                o.missed = false;
+            }
         }
     }
 
@@ -337,11 +364,14 @@ impl RoomsHost {
                     rows = mesh.rows_admitted().await;
                 }
             }
+            let late = self.names_owed().next_late_look();
             tokio::select! {
                 r = stop.changed() => if r.is_err() || *stop.borrow() { return },
                 () = self.names_look.wake.notified() => {}
                 () = row_came(&mut rows) => {}
+                () = at_last(late) => {}
             }
+            self.names_owed().late_looks(Instant::now());
             if !self.names_owed().any_due() {
                 continue;
             }
@@ -497,6 +527,14 @@ impl RoomsHost {
             }
         }
         Err(held.into_iter().map(|(node, _)| node).collect())
+    }
+}
+
+/// Resolves at `when`, or never.
+async fn at_last(when: Option<Instant>) {
+    match when {
+        Some(at) => tokio::time::sleep_until(at.into()).await,
+        None => std::future::pending().await,
     }
 }
 
@@ -705,6 +743,32 @@ mod tests {
         owed.due();
         assert_eq!(owed.read("room-c", Unread::default()), None);
         assert!(owed.due().is_empty());
+    }
+
+    /// The missing row comes a moment after a slow look, and then nothing.
+    #[test]
+    fn a_look_asked_for_too_early_is_made_up_for() {
+        let t0 = Instant::now();
+        let waits = || Unread { names: BTreeSet::from(["bens-node".to_owned()]), key: false };
+        let mut owed = NamesOwed::default();
+        owed.at_start("room", false);
+        owed.read("room", waits());
+        assert_eq!(owed.next_late_look(), None, "nothing landed");
+        owed.rows_landed(t0);
+        assert_eq!(owed.due(), ["room"], "the first slow look");
+        owed.read("room", waits());
+        let soon = t0 + Duration::from_millis(900);
+        owed.rows_landed(soon);
+        assert!(!owed.any_due(), "too early");
+        assert_eq!(owed.next_late_look(), Some(t0 + FIRST_SLOW_LOOK));
+        owed.late_looks(soon);
+        assert!(!owed.any_due());
+        owed.late_looks(t0 + FIRST_SLOW_LOOK);
+        assert_eq!(owed.due(), ["room"], "with no further row");
+        owed.read("room", waits());
+        assert_eq!(owed.next_late_look(), None, "once");
+        owed.late_looks(t0 + SLOW_LOOK * 9);
+        assert!(!owed.any_due());
     }
 
     /// What a room waits for is not always a row that names it. While rows
