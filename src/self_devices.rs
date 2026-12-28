@@ -779,9 +779,10 @@ async fn as_todays_rows_have_it(st: &SelfState, caller: &OwnerCaller, node: &str
         Ok(d) => d,
         Err(e) => return Some(store_unavailable(e)),
     };
-    if dev.on.contains_key(node) || dev.some_key_has_no_node(person) {
-        tracing::info!(node, "self: a device of the person's was asked to be taken off; nothing is done before that ends its reading too (#1157)");
-        return Some(not_yet(node));
+    let is = dev.is(person, node);
+    if is != crate::own_devices::Is::Server {
+        tracing::info!(node, ?is, "self: a device of the person's was asked to be taken off; nothing is done before that ends its reading too (#1157)");
+        return Some(not_yet(node, is == crate::own_devices::Is::Device));
     }
     let capsule = match pen(st, caller).await {
         Ok(c) => c,
@@ -820,13 +821,18 @@ async fn as_todays_rows_have_it(st: &SelfState, caller: &OwnerCaller, node: &str
 
 /// A 4xx with a reason of its own: app 0.8.2 shows the sentence then, and takes
 /// anything else for "no answer came back".
-pub(crate) fn not_yet(key: &str) -> Response {
-    refuse_with(
-        StatusCode::CONFLICT,
-        "self.device_removal_not_yet",
-        "This device wasn't removed. It can still read your messages.",
-        key.to_owned(),
-    )
+///
+/// `it_reads`: it is known to hold a live key of the person's. The second sentence
+/// is said only then (Eric, 2026-12-28: "that is fine if true"): a server the
+/// person owns reads no private message, and neither does a device that was erased
+/// and whose key is still on the list.
+pub(crate) fn not_yet(key: &str, it_reads: bool) -> Response {
+    let (id, says) = if it_reads {
+        ("self.device_removal_not_yet", "This device wasn't removed. It can still read your messages.")
+    } else {
+        ("self.device_not_removed", "This device wasn't removed.")
+    };
+    refuse_with(StatusCode::CONFLICT, id, says, key.to_owned())
 }
 
 /// **Release a node — an eviction** (0.5.218). The owner's signed `withdraws`
@@ -1005,8 +1011,11 @@ async fn revoke_occurrence(
         let own_key = rooms.own_device_key(&caller.owner_key_id).await.ok().flatten();
         let this = own_key.as_deref().map(|k| (caller.node_key_id.as_str(), k));
         if let Ok(dev) = crate::own_devices::read(&st.engine, &caller.owner_key_id, &nodes, this).await {
-            if dev.live.contains(&req.occurrence_key_id) || nodes.contains(&req.occurrence_key_id) {
-                return not_yet(&req.occurrence_key_id);
+            let what = &req.occurrence_key_id;
+            if dev.live.contains(what) || nodes.contains(what) {
+                let it_reads = dev.is_on_a_node_of(what, &nodes)
+                    || (nodes.contains(what) && dev.is(&caller.owner_key_id, what) == crate::own_devices::Is::Device);
+                return not_yet(what, it_reads);
             }
         }
     }

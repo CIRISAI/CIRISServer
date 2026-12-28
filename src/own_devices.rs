@@ -98,6 +98,33 @@ impl OwnDevices {
     pub(crate) fn some_key_has_no_node(&self, person: &str) -> bool {
         self.live.iter().any(|k| k != person && !self.on.values().any(|v| v == k))
     }
+
+    /// What `node` is to `person`, as far as this store tells.
+    pub(crate) fn is(&self, person: &str, node: &str) -> Is {
+        match self.on.get(node) {
+            Some(k) if self.live.contains(k) => Is::Device,
+            Some(_) => Is::Unclear,
+            None if self.some_key_has_no_node(person) => Is::Unclear,
+            None => Is::Server,
+        }
+    }
+
+    /// Whether `key` is a live device key whose node is known and still among
+    /// `nodes`, the person's: then that device reads what is written.
+    pub(crate) fn is_on_a_node_of(&self, key: &str, nodes: &[String]) -> bool {
+        self.live.contains(key) && self.on.iter().any(|(n, k)| k == key && nodes.contains(n))
+    }
+}
+
+/// See [`OwnDevices::is`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Is {
+    /// It holds a live key of the person's: it can read what they write and get.
+    Device,
+    /// It holds none: a server they own.
+    Server,
+    /// It cannot be told.
+    Unclear,
 }
 
 /// Read them. `this` is this node and its own device key.
@@ -192,6 +219,16 @@ mod tests {
         };
         assert!(!of(&["alice", "computer-key"], &[("computer", "computer-key")]).some_key_has_no_node("alice"));
         assert!(of(&["alice", "computer-key", "phone-key"], &[("computer", "computer-key")]).some_key_has_no_node("alice"));
+        // "It can still read your messages" is said of a device alone.
+        let all = of(&["alice", "computer-key", "phone-key"], &[("computer", "computer-key"), ("phone", "phone-key")]);
+        assert_eq!((all.is("alice", "phone"), all.is("alice", "server")), (Is::Device, Is::Server));
+        let some = of(&["alice", "computer-key", "phone-key"], &[("computer", "computer-key")]);
+        assert_eq!((some.is("alice", "computer"), some.is("alice", "server")), (Is::Device, Is::Unclear));
+        let ended = of(&["alice", "computer-key"], &[("computer", "computer-key"), ("phone", "phone-key")]);
+        assert_eq!(ended.is("alice", "phone"), Is::Unclear, "its key is off the list");
+        // A key whose device was erased stays on the list; its node is the person's no more.
+        let mine = ["computer".to_owned()];
+        assert!(all.is_on_a_node_of("computer-key", &mine) && !all.is_on_a_node_of("phone-key", &mine) && !all.is_on_a_node_of("alice", &mine));
     }
 
     #[test]

@@ -762,8 +762,9 @@ KNOWN_UNLOCALIZED: Tuple[str, ...] = (
     # QUEUED 0.7.2, read by ceremony tools and test builds only (no client
     # screen shows them):
     # QUEUED 0.7.11 (#1150, #1157): for the client's next version, which shows
-    # the server's sentence until then. The second one is Eric's to approve.
+    # the server's sentence until then.
     "auth.login.too_many_tries",
+    "self.device_not_removed",
     "self.device_removal_not_yet",
     # QUEUED 0.7.10 (#1064, #981), not in the client's 0.8.2 yet.
     "auth.oauth.link_last_way_in",

@@ -181,7 +181,7 @@ pub(crate) async fn remove(State(st): State<ChatState>, headers: HeaderMap, Path
         return refuse(StatusCode::FORBIDDEN, "device.removal_delegated", "Only you can remove one of your devices.");
     }
     if !OFFERED {
-        return crate::self_devices::not_yet(key.trim());
+        return crate::self_devices::not_yet(key.trim(), false);
     }
     match advance(&st, &owner.key_id, key.trim(), true).await {
         Ok(v) => {
