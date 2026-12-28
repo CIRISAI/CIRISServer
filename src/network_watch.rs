@@ -192,6 +192,7 @@ pub fn spawn(cell: std::sync::Weak<tokio::sync::RwLock<Option<MeshHandle>>>) {
             if crate::node_lifecycle::phase() == crate::node_lifecycle::Phase::Background {
                 // Coming to the foreground tells edge by itself.
                 crate::node_lifecycle::foreground().await;
+                crate::rooms::redial::changed();
                 watch = Watch::new(Way::now());
                 at = (SystemTime::now(), Instant::now());
                 continue;
@@ -213,6 +214,7 @@ pub fn spawn(cell: std::sync::Weak<tokio::sync::RwLock<Option<MeshHandle>>>) {
             let g = cell.read().await;
             let Some(h) = g.as_ref() else { break };
             h.resume().await;
+            crate::rooms::redial::changed();
             // The addresses themselves are not logged.
             tracing::info!(
                 why = why.as_str(),

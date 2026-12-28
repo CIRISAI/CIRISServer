@@ -3037,6 +3037,7 @@ async fn join(
         Err(r) => return r,
     };
     let body = body.map(|Json(b)| b).unwrap_or_default();
+    st.rooms.reach_now(&room);
     match st.rooms.calls().join(&room, &pen, &body, Vec::new()).await {
         Ok(v) => (StatusCode::OK, Json(v)).into_response(),
         Err(r) => r.response(),

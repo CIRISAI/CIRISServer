@@ -311,6 +311,8 @@ mod let_in;
 // 0.7.7: mail that a mail node holds goes again until something comes of it.
 mod held;
 mod pass_steps;
+// 0.7.11: when a contact that could not be reached is dialled again (#1152).
+pub(crate) mod redial;
 // 0.7.7: who an invitation is from; the claim is proven first.
 mod inviter_proof;
 // 0.7.7: which held content row is of which room.
@@ -1911,6 +1913,8 @@ pub struct RoomsHost {
     device_placed: Arc<crate::shared_read::KeptReadings<bool>>,
     /// The dials by code, by node ([`DialTurn`]).
     dials: Arc<Mutex<BTreeMap<String, Arc<DialTurn>>>>,
+    /// The contacts that could not be reached ([`redial`]).
+    redials: Arc<Mutex<redial::Redials>>,
     /// One yes to a room's invitation at a time, by room ([`Self::answer_as`]).
     yeses: Arc<Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<()>>>>>,
 }
@@ -2287,6 +2291,7 @@ impl RoomsHost {
         let voices = self.voices().await?;
         for n in nodes {
             voices.put_contact_code(n, code).await.map_err(store)?;
+            self.dial_anew(n);
         }
         Ok(())
     }
@@ -2526,29 +2531,6 @@ impl RoomsHost {
             });
         }
         Some(out)
-    }
-
-    /// **Dial every contact this node holds no link to**, by the code each
-    /// was added by. A node dials nobody on its own after a restart, and an
-    /// incoming message makes no one dial, so without this a restarted
-    /// device is unreachable until someone invites it again. Run at boot and
-    /// on a slow tick (the room mail loop). Answers how many were dialled
-    /// and how many of those opened a link.
-    pub async fn redial_contacts(&self, wait: std::time::Duration) -> (usize, usize) {
-        let Ok(voices) = self.voices().await else {
-            return (0, 0);
-        };
-        let nodes = voices.contact_code_nodes().await.unwrap_or_default();
-        let (mut tried, mut opened) = (0, 0);
-        for node in nodes {
-            if let Some(out) = self.dial_contact(&node, wait).await {
-                tried += 1;
-                if out.is_ok() {
-                    opened += 1;
-                }
-            }
-        }
-        (tried, opened)
     }
 
     /// **Keep and read back this node's opened bindings** (Client 12-06 /
@@ -3509,6 +3491,7 @@ impl RoomsHost {
             installed: Arc::default(),
             device_placed: Arc::default(),
             dials: Arc::default(),
+            redials: Arc::default(),
             yeses: Arc::default(),
         }
     }

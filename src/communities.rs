@@ -1477,6 +1477,8 @@ async fn send_message(
     };
     match st.rooms.send(&room, &pen, &inner, answers).await {
         Ok(sent) => {
+            // Whoever it is for may be away and be tried only now and then.
+            st.rooms.reach_now(&room.group);
             let id_hex = rooms::hex_of(&sent.id);
             let mut message = match st.rooms.just_sent(&room, &sent.id).await {
                 Ok(Some(m)) => Some(message_json(&st.rooms, &room, &owner, &m)),
