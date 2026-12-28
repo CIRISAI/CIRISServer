@@ -3760,6 +3760,8 @@ async fn pump(socket: WebSocket, calls: Arc<Calls>, room: String, j: Arc<Joined>
         let _ = (&mut watch_task).await;
         tokio::time::sleep(SOCKET_CLOSE_GRACE).await;
     });
+    // When the client heard last that there is no stream to publish into yet.
+    let mut not_yet: Option<std::time::Instant> = None;
     loop {
         let msg = tokio::select! {
             m = rx.next() => m,
@@ -3793,7 +3795,14 @@ async fn pump(socket: WebSocket, calls: Arc<Calls>, room: String, j: Arc<Joined>
                 Err(r) if r == "call_frame_too_large" || r.contains("too_large") => Some(json!({
                     "type": "publish_refused", "reason": "over_budget",
                     "budget": lock(&j.limits).frame_budget() })),
-                Err(r) => Some(json!({ "type": "publish_refused", "reason": "call_error", "detail": r })),
+                // Before this device is let in there is nothing to publish into: said
+                // once a second, not for each of 25 to 40 frames, on a device that
+                // has its hands full just then (Agent, 2026-12-28).
+                Err(r) if r == "not_published" && not_yet.is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(1)) => None,
+                Err(r) => {
+                    not_yet = (r == "not_published").then(std::time::Instant::now);
+                    Some(json!({ "type": "publish_refused", "reason": "call_error", "detail": r }))
+                }
             },
         };
         if let Some(r) = refusal {
