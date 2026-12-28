@@ -12,7 +12,13 @@
 //!   signed by the WA's OWN key: on this node, the node owner's key through
 //!   an owner session (`owner_signer_capsule::acquire`). Never the node key,
 //!   never a delegated session. `sub` = the agent, `refs.answers` = the
-//!   request; `deferral_id` and the room are the request's.
+//!   request; `deferral_id` is the request's.
+//!
+//! Every one of these rows is placed at the steward's own devices
+//! ([`CELL`]): who answers here is this node's owner. The room a matter arose in
+//! is not on the row (CC 3.1.9, CC 4.3; persist 63.7.0): "a hard case goes up the
+//! chain it came down and to nobody outside it". Until 0.7.10 a request that
+//! named one was refused at the door, and the question never reached its person.
 //! - `identity_amendment:v1`: the agent's own row: `amendment_digest`, the
 //!   approving response under `refs.also.cites`, the previous amendment under
 //!   `refs.prev` (absent on the base link).
@@ -30,7 +36,7 @@
 
 use std::sync::Arc;
 
-use ciris_persist::ask::produce::{self as pr, DeferralAnswer, Pen};
+use ciris_persist::ask::produce::{self as pr, DeferralAnswer, DeferralCell, Pen};
 use ciris_persist::ask::rows;
 use ciris_persist::federation::edition2::emit::Draft;
 use ciris_persist::federation::edition2::names::RowId;
@@ -216,6 +222,9 @@ fn row_id_hex(field: &str, v: &str) -> Result<RowId, AgentRowError> {
     digest_hex(field, v).map(RowId)
 }
 
+/// Where the rows of a deferral are placed (the module header).
+const CELL: DeferralCell<'static> = DeferralCell::Steward;
+
 fn room_of(payload: &ciris_verify_core::cde::Value) -> Option<String> {
     payload.get_text("community_id").and_then(|v| v.as_text()).map(str::to_owned)
 }
@@ -233,9 +242,11 @@ pub async fn emit_deferral_request(
 ) -> Result<String, AgentRowError> {
     nonempty("deferral_id", deferral_id)?;
     let reason = digest_hex("reason_digest", reason_digest)?;
-    let room = room.map(str::trim).filter(|r| !r.is_empty());
+    if room.is_some_and(|r| !r.trim().is_empty()) {
+        tracing::debug!(deferral_id, "deferral: the room it arose in is not written on the row");
+    }
     let pen = engine_pen(engine).await?;
-    let d = pr::deferral_request(&pen, deferral_id, &reason, room, now_ms())
+    let d = pr::deferral_request(&pen, deferral_id, &reason, CELL, now_ms())
         .map_err(|e| AgentRowError::BadInput(format!("deferral_request: {e}")))?;
     let id = sign_as_engine(engine, &d, DEFERRAL_REQUEST).await?;
     tracing::info!(row = %row_hex(&id), agent = %pen.iss, deferral_id, "deferral:request:v1 signed");
@@ -274,7 +285,6 @@ pub async fn sign_deferral_response(
         .and_then(|v| v.as_text())
         .ok_or_else(|| AgentRowError::UnknownDeferral(format!("{request_id} names no deferral_id")))?
         .to_owned();
-    let room = room_of(&req.payload);
     let answer = if approved {
         DeferralAnswer::Approved { amendment_digest: amendment.as_ref() }
     } else {
@@ -284,7 +294,7 @@ pub async fn sign_deferral_response(
     // held and concludes after whatever seats the WA for this agent, so the
     // seat reading (kernel `amendment::profile`) sees it; with no head the
     // answer reads unseated and an amendment it approves is refused.
-    let d = pr::deferral_response(&wa.pen, &req.sub, &req_id.0, Some(&req_id.0), &deferral_id, answer, room.as_deref(), now_ms())
+    let d = pr::deferral_response(&wa.pen, &req.sub, &req_id.0, Some(&req_id.0), &deferral_id, answer, CELL, now_ms())
         .map_err(|e| AgentRowError::BadInput(format!("deferral_response: {e}")))?;
     let st = wa.sign(&d).await.map_err(|e| AgentRowError::Store(format!("sign the response: {e}")))?;
     let dimension = if approved { DEFERRAL_APPROVED } else { DEFERRAL_REJECTED };
@@ -327,7 +337,7 @@ pub async fn emit_deferral_response(
 /// **Sign and store `identity_amendment:v1`** with this engine's (the
 /// agent's) key: `amendment_digest` (opaque), the approving response
 /// `authorized_by` (a held `deferral:response:approved:v1`), and `prev`, the
-/// amendment it follows (`None` = the base link). The room is the response's.
+/// amendment it follows (`None` = the base link).
 /// No authorisation verdict is made here (the kernel's; see the module docs).
 ///
 /// # Errors
@@ -357,15 +367,14 @@ pub async fn emit_identity_amendment(
         }
         Some(p) => Some(row_id_hex("prev", p)?),
     };
-    let (resp, dim) = held_row(engine, &by)
+    let (_, dim) = held_row(engine, &by)
         .await?
         .ok_or_else(|| AgentRowError::UnknownDeferral(format!("{authorized_by} is not a held row")))?;
     if dim.as_deref() != Some(DEFERRAL_APPROVED) {
         return Err(AgentRowError::UnknownDeferral(format!("{authorized_by} is {dim:?}, not {DEFERRAL_APPROVED}")));
     }
-    let room = room_of(&resp.payload);
     let pen = engine_pen(engine).await?;
-    let d = pr::identity_amendment(&pen, &digest, &by.0, prev.as_ref().map(|p| &p.0), room.as_deref(), now_ms())
+    let d = pr::identity_amendment(&pen, &digest, &by.0, prev.as_ref().map(|p| &p.0), CELL, now_ms())
         .map_err(|e| AgentRowError::BadInput(format!("identity_amendment: {e}")))?;
     let id = sign_as_engine(engine, &d, IDENTITY_AMENDMENT).await?;
     tracing::info!(row = %row_hex(&id), agent = %pen.iss, authorized_by, "identity_amendment:v1 signed");

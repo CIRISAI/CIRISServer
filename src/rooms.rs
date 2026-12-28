@@ -464,6 +464,11 @@ pub struct ContactEndsRead {
 
 // ─── Small helpers ──────────────────────────────────────────────────────────
 
+/// The head a counted change names and its further ones, as one list.
+fn all_heads(head: &Digest32, further: &[Digest32]) -> Vec<Digest32> {
+    std::iter::once(*head).chain(further.iter().copied()).collect()
+}
+
 fn now_ms() -> u64 {
     u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or(0)
 }
@@ -2031,8 +2036,8 @@ impl RoomsHost {
     }
 
     /// **What a counted row names under `refs.also.cites`** (persist 63.1,
-    /// 63.3.1): what `ask::seats::counted_cites` answers over the SAME head
-    /// the row names in `head`, in every room: in a private room the voices'
+    /// 63.3.1): what `ask::seats::counted_cites` answers over the SAME heads
+    /// the row names, in every room: in a private room the voices'
     /// key list entries, so a second device's vote counts; in every room each
     /// concluded resignation of the room (CC 3.1.3.2: "A counted widening,
     /// removal or roster version names in `refs.also.cites` every resignation
@@ -2043,7 +2048,7 @@ impl RoomsHost {
     /// vote would then silently not count). Rows of a member's key list
     /// that can't be read yet are left out and noted; the row may still be
     /// written.
-    async fn counted_cites(&self, room: &RoomView, head: &Digest32) -> Result<Vec<Digest32>, Refusal> {
+    async fn counted_cites(&self, room: &RoomView, heads: &[Digest32]) -> Result<Vec<Digest32>, Refusal> {
         let unreadable = |diag: String| {
             said(
                 503,
@@ -2056,7 +2061,8 @@ impl RoomsHost {
             return Err(unreadable(format!("counted_cites: {} is no group id", room.group)));
         };
         let dir = self.engine.federation_directory();
-        let c = seats::counted_cites(dir.as_ref(), &g, &[RowId(*head)])
+        let heads: Vec<RowId> = heads.iter().copied().map(RowId).collect();
+        let c = seats::counted_cites(dir.as_ref(), &g, &heads)
             .await
             .map_err(|e| unreadable(format!("counted_cites({}): {e}", room.group)))?;
         if !c.left_out.is_empty() {
@@ -3896,6 +3902,14 @@ impl RoomsHost {
     }
 
     async fn head(&self, group: &str) -> Result<Digest32, Refusal> {
+        self.heads(group).await.map(|(head, _)| head)
+    }
+
+    /// The room's roster head, and its other heads where it has more than one
+    /// (two changes counted over one head at the same moment). A counted change
+    /// names them all and is the one head after it (`Change::further_heads`,
+    /// persist 63.7.0; #1124).
+    async fn heads(&self, group: &str) -> Result<(Digest32, Vec<Digest32>), Refusal> {
         let gid = seats::group_id32(group)
             .ok_or_else(|| Refusal::new(404, "community.not_found", group.to_owned()))?;
         let dir = self.engine.federation_directory();
@@ -3906,10 +3920,11 @@ impl RoomsHost {
                 format!("persist seats::roster_heads({group}): {e}"),
             )
         })?;
-        h.heads
-            .first()
-            .map(|r| r.0)
-            .ok_or_else(|| said(503, "community.undecided", "The room has no member list yet.", "the room has no roster head"))
+        let mut heads = h.heads.into_iter().map(|r| r.0);
+        let first = heads
+            .next()
+            .ok_or_else(|| said(503, "community.undecided", "The room has no member list yet.", "the room has no roster head"))?;
+        Ok((first, heads.collect()))
     }
 
     /// The key that speaks for `person` in `room`: the person in a public
@@ -4777,7 +4792,10 @@ impl RoomsHost {
                 }
             }
             let axis = GrantAxis::Epoch { community: &room.group, minter: &name.minter, epoch: name.epoch };
-            let placement = GrantAt::PrivateRoom { kind: GroupKind::Community, id: &room.group, head: &head.0, voice: vhead };
+            // Two people let in at the same moment are seated at no one head: the
+            // grant names them all then (persist 63.7.0, #1124).
+            let further: Vec<Digest32> = r.further_heads.iter().map(|h| h.0).collect();
+            let placement = GrantAt::PrivateRoom { kind: GroupKind::Community, id: &room.group, head: &head.0, further_heads: &further, voice: vhead };
             let to = pr::GrantTo { voice: &r.to.voice, key: &r.to.key, roster: &cited };
             let d = match &m.entitling {
                 None => pr::key_grant_signed(&w.pen, signer_roster, &to, &axis, &placement, g.algorithm, &g.wrapped_dek, now_ms()),
@@ -6932,7 +6950,7 @@ impl RoomsHost {
         let head = self.head(&room.group).await?;
         let vhead = voice.map(Voice::head).transpose().map_err(store)?;
         let speaks = self.speaks_as(w, vhead.as_ref()).await?;
-        let cites = self.counted_cites(room, &head).await?;
+        let cites = self.counted_cites(room, &[head]).await?;
         let d = pr::propose_member(
             &w.pen,
             invitee,
@@ -8244,7 +8262,7 @@ impl RoomsHost {
         pass_steps::mark("answer:let_in");
         let (w, voice) = self.writer_in(&room, person).await?;
         pass_steps::mark("answer:writer_in");
-        let head = self.head(&room.group).await?;
+        let (head, further_heads) = self.heads(&room.group).await?;
         pass_steps::mark("answer:head");
         let at = now_ms();
         if at >= proposed.expires_at_ms {
@@ -8259,13 +8277,14 @@ impl RoomsHost {
         pass_steps::mark("answer:speaks_as");
         // Persist names every resignation of the room here too (CC 3.1.3.2,
         // CIRISServer#1071), in every room kind.
-        let cites = self.counted_cites(&room, &head).await?;
+        let cites = self.counted_cites(&room, &all_heads(&head, &further_heads)).await?;
         pass_steps::mark("answer:cites");
         let change = Change {
             kind: GroupKind::Community,
             group: &room.group,
             member: &joiner,
             head: &head,
+            further_heads: &further_heads,
             effective_at_ms: at,
             asserted_at_ms: at,
             voice: speaks.room_voice(),
@@ -9562,18 +9581,19 @@ impl RoomsHost {
         if !room.roster.iter().any(|k| k == member) {
             return Err(Refusal::new(404, "community.not_a_member", member.to_owned()));
         }
-        let head = self.head(&room.group).await?;
+        let (head, further_heads) = self.heads(&room.group).await?;
         let at = now_ms();
         let vhead = voice.as_ref().map(Voice::head).transpose().map_err(store)?;
         let speaks = self.speaks_as(&w, vhead.as_ref()).await?;
         // Persist names every resignation of the room here too (CC 3.1.3.2,
         // CIRISServer#1071), in every room kind.
-        let cites = self.counted_cites(&room, &head).await?;
+        let cites = self.counted_cites(&room, &all_heads(&head, &further_heads)).await?;
         let change = Change {
             kind: GroupKind::Community,
             group: &room.group,
             member,
             head: &head,
+            further_heads: &further_heads,
             effective_at_ms: at,
             asserted_at_ms: at,
             voice: speaks.room_voice(),
@@ -9985,10 +10005,11 @@ impl RoomsHost {
         if list.is_empty() {
             return Ok(None);
         }
-        let backend = self.engine.sqlite_backend().ok_or_else(|| fail("the blob plane reads a sqlite store".into()))?;
         let mut out = Vec::with_capacity(list.len());
         for c in list {
-            match ciris_persist::ask::chunks::chunk(backend.as_ref(), row, c.seq)
+            match self
+                .engine
+                .file_chunk(row, c.seq)
                 .await
                 .map_err(|e| fail(format!("chunk {}: {e}", c.seq)))?
             {

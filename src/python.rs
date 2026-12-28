@@ -769,8 +769,9 @@ fn agent_row_err(e: crate::agent_deferral::AgentRowError) -> PyErr {
 /// Signs `deferral:request:v1` with this engine's (the agent's) key, about
 /// itself. Persist 62's row carries only `deferral_id` and `reason_digest`:
 /// `task_id`, `thought_id` and `domain_hint` are accepted for the 0.5 call
-/// shape and stay with the agent (not written). `room_id` places the row in
-/// that room (`community_id`).
+/// shape and stay with the agent (not written). So does `room_id`: where a
+/// matter arose is not on the row (persist 63.7.0), which goes to the owner's own
+/// devices.
 #[pyfunction]
 #[pyo3(signature = (deferral_id, task_id=None, thought_id=None, reason_digest=None, domain_hint=None, room_id=None))]
 fn emit_deferral_request(
