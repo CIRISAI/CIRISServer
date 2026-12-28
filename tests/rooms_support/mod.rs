@@ -1,0 +1,349 @@
+//! 0.6 rev 6 test support: one claimed node on a temp home, in process,
+//! with an owner session and the chat router (rooms on persist's producers).
+
+#![allow(dead_code)]
+
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use axum::body::Body;
+use axum::extract::ConnectInfo;
+use axum::http::{Request, StatusCode};
+use base64::Engine as _;
+use ciris_persist::prelude::{Engine, LocalSigner};
+use ciris_persist::wa_cert::{TokenType, WaCert, WaRole};
+use http_body_util::BodyExt as _;
+use serde_json::{json, Value};
+use tower::ServiceExt as _;
+
+const PIN: &str = "424242";
+
+pub struct Node {
+    pub name: &'static str,
+    pub home: PathBuf,
+    pub engine: Arc<Engine>,
+    pub node_key: String,
+    pub person: String,
+    pub token: String,
+    pub chat: axum::Router,
+    pub mesh: Option<Arc<ciris_server::mesh_runtime::MeshRuntime>>,
+    pub inbox: Arc<ciris_server::rooms::Inbox>,
+    /// The room verbs below the HTTP owner gate.
+    pub rooms: ciris_server::rooms::RoomsHost,
+    /// The person's pen (their minted software key).
+    pub pen: ciris_server::rooms::Writer,
+    /// The claim's answer: `Err` names why the node has no owner.
+    pub claimed: Result<(), String>,
+}
+
+pub fn temp_home(tag: &str) -> PathBuf {
+    let dir = PathBuf::from("/tmp/claude-1000").join(format!(
+        "rooms-v62-{tag}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).expect("temp home");
+    dir
+}
+
+pub async fn call(
+    router: &axum::Router,
+    method: &str,
+    path: &str,
+    token: Option<&str>,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    let mut b = Request::builder()
+        .method(method)
+        .uri(path)
+        .header("content-type", "application/json");
+    if let Some(t) = token {
+        b = b.header("authorization", format!("Bearer {t}"));
+    }
+    let mut req = b
+        .body(Body::from(body.map(|v| v.to_string()).unwrap_or_default()))
+        .unwrap();
+    req.extensions_mut()
+        .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 40000))));
+    let resp = router.clone().oneshot(req).await.expect("route");
+    let status = resp.status();
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let json = serde_json::from_slice(&bytes)
+        .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into()));
+    (status, json)
+}
+
+pub async fn call_raw(router: &axum::Router, path: &str, token: &str) -> (StatusCode, Vec<u8>) {
+    let mut req = Request::get(path)
+        .header("authorization", format!("Bearer {token}"))
+        .body(Body::empty())
+        .unwrap();
+    req.extensions_mut()
+        .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 40000))));
+    let resp = router.clone().oneshot(req).await.expect("route");
+    let status = resp.status();
+    (status, resp.into_body().collect().await.unwrap().to_bytes().to_vec())
+}
+
+impl Node {
+    pub async fn get(&self, path: &str) -> (StatusCode, Value) {
+        call(&self.chat, "GET", path, Some(&self.token), None).await
+    }
+    pub async fn post(&self, path: &str, body: Value) -> (StatusCode, Value) {
+        call(&self.chat, "POST", path, Some(&self.token), Some(body)).await
+    }
+    pub async fn delete(&self, path: &str) -> (StatusCode, Value) {
+        call(&self.chat, "DELETE", path, Some(&self.token), None).await
+    }
+}
+
+/// A node on a fresh home, claimed by a person minted on it, with an owner
+/// session. `mesh`: `(listen, bootstrap)` starts edge 47's mesh in process.
+pub async fn node(name: &'static str, seed: u8, mesh: Option<(SocketAddr, Vec<SocketAddr>)>) -> Node {
+    node_with(name, seed, mesh, None).await
+}
+
+/// [`node`], with the call wire's ports handed in (0.6 rev 7 tests).
+pub async fn node_with(
+    name: &'static str,
+    seed: u8,
+    mesh: Option<(SocketAddr, Vec<SocketAddr>)>,
+    call_ports: Option<ciris_server::call_wire::CallPorts>,
+) -> Node {
+    node_full(name, seed, mesh, call_ports, None).await
+}
+
+/// [`node_with`], with the first-run choices the mesh starts under (0.6 rev 16:
+/// the shaped file leg).
+#[allow(dead_code)]
+pub async fn node_full(
+    name: &'static str,
+    seed: u8,
+    mesh: Option<(SocketAddr, Vec<SocketAddr>)>,
+    call_ports: Option<ciris_server::call_wire::CallPorts>,
+    choices: Option<(ciris_server::setup_options::SetupChoices, ciris_server::setup_options::NodeClass)>,
+) -> Node {
+    node_inner(name, seed, mesh, call_ports, choices, true).await
+}
+
+/// 0.6 rev 20: a node whose person is minted but which nobody claimed (a new
+/// device at first run): no owner binding, `claimed` is `Err`.
+#[allow(dead_code)]
+pub async fn node_unclaimed(name: &'static str, seed: u8, mesh: Option<(SocketAddr, Vec<SocketAddr>)>) -> Node {
+    node_inner(name, seed, mesh, None, None, false).await
+}
+
+async fn node_inner(
+    name: &'static str,
+    seed: u8,
+    mesh: Option<(SocketAddr, Vec<SocketAddr>)>,
+    call_ports: Option<ciris_server::call_wire::CallPorts>,
+    choices: Option<(ciris_server::setup_options::SetupChoices, ciris_server::setup_options::NodeClass)>,
+    claim: bool,
+) -> Node {
+    let home = temp_home(name);
+    std::env::set_var("CIRIS_HOME", &home);
+    let seed_dir = home.join("user_seeds");
+    std::fs::create_dir_all(&seed_dir).unwrap();
+
+    use ciris_keyring::MlDsa65SoftwareSigner;
+    use ed25519_dalek::SigningKey;
+    let ed = SigningKey::from_bytes(&[seed; 32]);
+    let node_ed_b64 = base64::engine::general_purpose::STANDARD.encode(ed.verifying_key().to_bytes());
+    let alias = format!("qa-{name}-node");
+    let pqc = Arc::new(
+        MlDsa65SoftwareSigner::from_seed_bytes(&[seed ^ 0x55; 32], format!("{alias}-pqc"))
+            .expect("pqc seed"),
+    );
+    let signer = Arc::new(LocalSigner::from_parts(
+        ed,
+        alias.clone(),
+        Some(pqc),
+        Some(format!("{alias}-pqc")),
+    ));
+    let dsn = format!("sqlite:///{}", home.join("ciris.db").display());
+    let engine = Arc::new(Engine::with_signer(signer, &dsn).await.expect("engine"));
+    let node_key = engine.local_derived_key_id().await.expect("node id");
+    let mut cfg = ciris_server::ServerConfig::defaults().expect("cfg");
+    cfg.key_id = node_key.clone();
+    ciris_server::register_self_key(&engine, &cfg)
+        .await
+        .expect("register_self_key");
+
+    let setup = ciris_server::identity::router(Arc::clone(&engine), alias.clone(), seed_dir.clone())
+        .merge(ciris_server::auth::bootstrap::router(
+            Arc::clone(&engine),
+            Default::default(),
+            node_key.clone(),
+            node_ed_b64.clone(),
+            Some(PIN.into()),
+            None,
+        ));
+    let owner_alias = format!("qa-{name}-owner");
+    let (st, minted) = call(
+        &setup,
+        "POST",
+        "/v1/self/identity",
+        None,
+        Some(json!({ "backend": "software", "key_id": owner_alias })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{name}: mint the person: {minted}");
+    let person = minted["key_id"].as_str().expect("key_id").to_owned();
+    let person_signer = ciris_server::identity::hardware_user_local_signer(
+        ciris_server::identity::UserIdentityBackend::Software,
+        &owner_alias,
+        seed_dir.clone(),
+    )
+    .await
+    .expect("re-open the person's key");
+    let scopes: Vec<String> = ciris_server::auth::ownership::OWNER_BINDING_INFRA_SCOPES
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    let binding = ciris_server::auth::ownership::build_signed_owner_binding(
+        &engine,
+        &person_signer,
+        &node_key,
+        &scopes,
+        "self",
+    )
+    .await
+    .expect("owner binding");
+    let (st, claimed) = if !claim {
+        (StatusCode::NOT_FOUND, json!("not claimed (node_unclaimed)"))
+    } else {
+        call(
+        &setup,
+        "POST",
+        "/v1/setup/root",
+        None,
+        Some(json!({
+            "key_id": node_key,
+            "pubkey_ed25519_base64": node_ed_b64,
+            "cohort_scope": "self",
+            "claim_pin": PIN,
+            "owner_binding": binding,
+        })),
+    )
+    .await
+    };
+    let claimed = if st == StatusCode::CREATED {
+        Ok(())
+    } else {
+        Err(format!("POST /v1/setup/root answered {st}: {claimed}"))
+    };
+    let pen = ciris_server::rooms::Writer::of(Arc::new(person_signer))
+        .await
+        .expect("the person's pen");
+
+    // The owner session.
+    let wa = format!("wa-{name}");
+    let now = chrono::Utc::now();
+    let cert = WaCert {
+        wa_id: wa.clone(),
+        name: wa.clone(),
+        role: WaRole::Root,
+        pubkey: base64::engine::general_purpose::STANDARD.encode([0u8; 32]),
+        jwt_kid: format!("kid-{wa}"),
+        password_hash: None,
+        api_key_hash: None,
+        oauth_provider: None,
+        oauth_external_id: None,
+        oauth_links: None,
+        veilid_id: None,
+        auto_minted: false,
+        parent_wa_id: None,
+        parent_signature: None,
+        scopes: json!([]),
+        custom_permissions: None,
+        adapter_id: None,
+        adapter_name: None,
+        adapter_metadata: None,
+        token_type: TokenType::Session,
+        created: now,
+        last_login: None,
+        active: true,
+    };
+    ciris_server::auth::store::upsert(&engine, cert)
+        .await
+        .expect("wa cert");
+    let token = ciris_server::auth::session::test_support_issue_session_token(&wa);
+
+    let inbox = ciris_server::rooms::Inbox::new();
+    let mesh = match mesh {
+        None => None,
+        Some((listen, bootstrap)) => {
+            let start = ciris_server::mesh_runtime::MeshStart {
+                identity_dir: home.join("identity"),
+                data_dir: home.join("data"),
+                key_id: node_key.clone(),
+                listen: Some(listen),
+                bootstrap,
+                announced: true,
+                owned: claim,
+                mail_host: Some(Arc::clone(&inbox) as Arc<dyn ciris_edge::mesh::wire::mailbox::MailHost>),
+                call_ports: call_ports.clone(),
+                choices,
+                interfaces: Vec::new(),
+            };
+            Some(
+                ciris_server::mesh_runtime::MeshRuntime::start(Arc::clone(&engine), start)
+                    .await
+                    .expect("mesh start step")
+                    .unwrap_or_else(|| panic!("{name}: edge refused the mesh start (see the log)")),
+            )
+        }
+    };
+    let rooms = ciris_server::rooms::RoomsHost::new(
+        Arc::clone(&engine),
+        home.join("data"),
+        mesh.clone(),
+        Arc::clone(&inbox),
+    );
+    let chat_rooms = rooms.clone();
+    let chat = ciris_server::contacts_chat::router(
+        Arc::clone(&engine),
+        Arc::new(ciris_server::gone::edge::identity::LocalSigner),
+        seed_dir.clone(),
+        chat_rooms,
+    )
+    // The person's contact code (#921: a contact is added by code).
+    .merge(ciris_server::self_devices::router(Arc::clone(&engine), seed_dir));
+    Node {
+        name,
+        home,
+        engine,
+        node_key,
+        person,
+        token,
+        chat,
+        mesh,
+        inbox,
+        rooms,
+        pen,
+        claimed,
+    }
+}
+
+/// Poll `f` until it answers `Some`, up to `secs`.
+pub async fn until<T, F, Fut>(secs: u64, mut f: F) -> Option<T>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Option<T>>,
+{
+    let t0 = std::time::Instant::now();
+    loop {
+        if let Some(v) = f().await {
+            return Some(v);
+        }
+        if t0.elapsed().as_secs() >= secs {
+            return None;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
+}

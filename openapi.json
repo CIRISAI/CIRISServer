@@ -13598,7 +13598,7 @@
             }
           },
           "409": {
-            "description": "Refusal \u2014 self.contact_code_owner_key_absent, self.contact_code_not_a_person, self.contact_code_key_not_derived, self.contact_code_no_pqc_half, self.contact_code_unencodable",
+            "description": "Refusal \u2014 self.contact_code_unencodable, self.node_not_announced",
             "content": {
               "application/json": {
                 "schema": {

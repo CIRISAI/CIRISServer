@@ -39,6 +39,10 @@ pub mod accord_duty;
 /// HUMANITY_ACCORD operational halt (CIRISServer#41) — the disk-latched full halt
 /// + the startup gate that makes the 2-of-3 kill-switch enforceable (CC 4.2.3).
 pub mod accord_halt;
+pub mod accord_halt_status;
+pub mod accord_invoke;
+pub mod not_in_0_6;
+pub mod self_age;
 pub mod accord_provision;
 /// HUMANITY_ACCORD reactivation (CIRISServer#41, CC 4.2.1 §69) — the offline
 /// `accord reactivate` op: a verified 2/3 `accord:lifecycle:active` clears the halt
@@ -58,15 +62,6 @@ pub mod accord_sign_bytes;
 /// lifecycle to the SAME shared core, instead of re-composing the substrate.
 pub mod adapter;
 pub mod add_device;
-/// The **graded admin-op ladder, tiers 0–4** (CIRISServer#346) — owner-gated
-/// `POST /v1/admin/{preview,annotate,throttle,quarantine,descend,deadmit,refuse-writes}`
-/// (+ the four reversals) over persist's removal primitives, every mutating call
-/// committing the hash its preview returned. `refuse-writes` is tier 4's write
-/// door (CIRISServer#375): it emits persist's AV-77 row, which is the one
-/// primitive that stops a hostile admitted peer's NEXT write — `deadmit`'s
-/// revocation is evidence a reader folds. Public so the integration test
-/// (`tests/admin_ops.rs`) can drive the router directly.
-pub mod admin_ops;
 /// **One author per row** — the single door every attestation this server
 /// produces goes through (CIRISServer#402). Stamp → sign → assemble, with every
 /// column that must agree with the signed envelope derived FROM it by persist's
@@ -75,27 +70,6 @@ pub mod admin_ops;
 /// it.
 pub mod attest;
 pub mod attestation_reads;
-/// HUMANITY_ACCORD server surface (CIRISServer#41, CC 4.2 / §9.2) — the
-/// accord-holder registry + the 2-of-3 invocation kill-switch (the safe-mesh
-/// floor that gates cutting 0.6 / bootstrapping the canonical mesh).
-pub mod call_frames;
-pub mod call_ring;
-pub mod call_routes;
-pub mod qa_call;
-
-/// CC 5.4.6 (CIRISServer#655) — a node that serves infrastructure relays the
-/// Key and IdentityOccurrence rows of every announced device and its owner,
-/// through edge's per-kind `SelfOwn` publish selector (CIRISEdge#678).
-pub mod announced_relay;
-
-/// **An agent's deferral and the identity amendment it authorises, as signed
-/// rows** (CIRISAgent#1316): `deferral:request:v1` and `identity_amendment:v1`
-/// with CC 3.1.5's admission rule at the authoring door. Public so the
-/// integration test (`tests/agent_deferral.rs`) drives it directly.
-pub mod agent_deferral;
-/// The v39 tier crossing (`enter_mesh` + `widen_audience`) composed in one
-/// place, replacing `attestation_promote`.
-pub mod attestation_crossing;
 /// The fabric auth subsystem — CIRISServer as the single auth authority
 /// (CIRISServer#9): one hybrid request contract, the CEG role-set, self-at-login
 /// (so consent/erasure are user-signed in 3.x, not agent-signed in 2.x), the
@@ -107,8 +81,6 @@ pub mod auth;
 pub mod backend;
 /// Retry backoff — decay a failing operation instead of running it flat out.
 pub mod backoff;
-/// Operator-facing holonomic federation scoreboard (CIRISServer#12/#13).
-pub mod benchmarks;
 /// Claim remote ownership — the SUBSTRATE-NATIVE, node-to-node claiming side of
 /// the 1-phase owner-binding (`POST /v1/setup/claim-remote`). The local node
 /// decodes the target NodeCode, builds + hybrid-signs the `delegates_to(user →
@@ -116,27 +88,15 @@ pub mod benchmarks;
 /// to the target's `POST /v1/setup/root`. The app does NO crypto. Public so the
 /// integration test (`tests/claim_remote.rs`) can drive build + apply directly.
 pub mod claim_remote;
-/// **The commons surface** (CIRISServer#367) — the owner-gated read and the
-/// three write doors onto persist's
-/// [`reverse_quorum`](ciris_persist::federation::reverse_quorum) plane:
-/// `GET /v1/commons/standing` plus `POST /v1/commons/{objections,ballots,dismissals}`.
-/// One member raises the brake, the cohort's m-of-n lifts it, and silence
-/// escalates to a quorum of respondents rather than of the roster. Every
-/// threshold is persist's, folded at read time; this module encodes none.
-/// Public so the integration test (`tests/commons_surface.rs`) can drive the
-/// router directly.
-pub mod commons_surface;
+/// The command line the binary and the wheel's `main` share.
+pub mod cli_entry;
+/// The read API's backstop: a panicking route answers a flat refusal.
+pub mod panic_refusal;
 /// **Communities and affiliations** — N-member rooms (CIRISServer#594): found,
 /// list, read, widen, remove, leave, re-role, dissolve, and the two-phase
 /// quorum flow, all owner-signed and all read through persist v48's roster
 /// fold. Routes merge into [`contacts_chat::router`].
 pub mod communities;
-/// **CC 4.5.2.2 `compliance-vertical`** — the machine-readable vertical/statutory
-/// compliance map (CIRISServer#159). Bakes `evidence/cc_compliance_map.tsv` (a faithful
-/// transcription of CC 4.5.2.2 + CC 8.8.5 Annex C) into the binary and parses it into
-/// typed rows. Mappings the Constitution does not state are `unmapped`, never invented.
-/// Gated by `tests/compliance_map.rs`.
-pub mod compliance;
 mod compose;
 /// **Contacts + user chat** — the owner-facing surface over CEG objects that
 /// already existed: a contact is a `consent:replication:v1` grant, a chat is a
@@ -145,9 +105,9 @@ mod compose;
 /// The read gate is persist's own §4.3 predicate (`CallerScope::admits`), so a
 /// non-member is refused even when they own the node.
 /// One line per contact transition, owner-binding resolution and chat readiness.
-pub mod contact_trace;
 pub mod contacts_chat;
-pub mod mls_state;
+/// 0.6 rev 20: one log line per contact transition.
+pub mod contact_trace;
 pub mod owner_requests;
 pub mod owner_signer_capsule;
 mod roster_rows;
@@ -213,13 +173,13 @@ pub mod config_reconcile;
 /// Both fail closed. Public so the integration test (`tests/conformance_gate.rs`)
 /// can drive the gate + the negotiation directly.
 pub mod conformance;
-/// Server health — the fabric node's own liveness endpoint (`/health`,
-/// `/v1/health`, `/v1/system/health`). Mandatory base health; the agent enriches
-/// `/v1/system/health` with optional cognitive health.
 pub mod degradation;
-/// Delegation-transparency middleware — stamps a `dgrant:` caller's full grant
-/// characteristics onto every response (the "no silent authority" layer).
+/// 0.6 rev 20: the `X-CIRIS-Delegation` header on every response served under a
+/// `dgrant:` bearer (CIRISServer#912).
 pub mod delegation_transparency;
+/// 0.6 rev 20: the transport sleep and load-pressure seams to edge (binding
+/// point EDGE-47.0.1).
+pub mod edge_hooks;
 pub mod deployment;
 pub mod device_release;
 /// Operator diagnostics — runtime-gated (`--diagnostics` / `CIRIS_DIAGNOSTICS`),
@@ -230,12 +190,6 @@ pub mod device_release;
 pub mod diag;
 pub mod drive;
 pub mod drive_auth;
-/// **Same-key equivocation detection** (CIRISServer#350, CC 6.1.1 N4) — the
-/// periodic pass that compares the rows this node holds and emits a
-/// `hard_case:attestation_equivocation` when ONE key has signed two different
-/// claims about one subject at one signed instant. Local detection only: no
-/// consensus, and no automatic penalty on a signal that can be manufactured.
-pub mod equivocation;
 /// Generic CEWP **family operations** over persist's family CEG DX
 /// (`federation_families` + membership revocations) — create / add / live-roster /
 /// swap, NOT accord-aware. The HUMANITY_ACCORD kill-switch is one specialization.
@@ -257,6 +211,7 @@ pub mod federation_admin;
 /// drives the compose delivery machinery (ReplicationRuntime + consent:replication
 /// reconcile + announce logger) against the baked canonical peer — in-process, via
 /// `current_rust_engine()` + `current_edge()`.
+pub mod field_log;
 pub mod federation_delivery;
 /// THIS node's own NodeCode (the QR-able federation-key bootstrap handle, CEG
 /// §0.10): `GET /v1/federation/node-code` — the PUBLIC bootstrap code an operator
@@ -269,27 +224,15 @@ pub mod federation_nodecode;
 /// `LocalPeerState` wire contract so the desktop/mobile Network card works in
 /// server mode.
 pub mod federation_peers;
-/// **The agent-compat federation edge surface** (CIRISServer#261): `GET
-/// /v1/federation/identity` + `GET /v1/federation/metrics` + `POST
-/// /v1/federation/content/{content_id}` + the `GET
-/// /v1/federation/events/{channel}` SSE bridge over the edge event bus — the
-/// four routes the CIRISAgent wave-2 DRY purge deletes from Python that need
-/// the live `Arc<Edge>`. The deleted agent route files are the wire spec.
+/// 0.6 rev 22: `GET /v1/federation/identity` + `GET /v1/federation/metrics`,
+/// 0.5's shape over 0.6's node key and edge 47's counters.
 pub mod federation_surface;
-pub mod field_conformance;
 /// **Config-as-CEG** (Server 0.5 Phase 1) — a signed, owner-gated GraphConfig
 /// service over the CEG, mirroring CIRISAgent's `GraphConfigService` but
 /// hybrid-signed + owner-gated. Config entries are self-attested `config:{key}:v1`
 /// `scores` rows (latest-wins by version). Public so the integration test
 /// (`tests/graph_config.rs`) can drive the store directly.
 pub mod graph_config;
-/// HTTP trace-ingest endpoint (the `listen+1` relay runbook §3.4 promised) — the
-/// legacy lens-python path `POST /lens-api/api/v1/accord/events` (+ a canonical
-/// alias) re-opened on the read-API listener. Deserializes the agent emitter's
-/// signed `AccordEventsBatch` JSON and feeds it to the SAME verify-before-persist
-/// path the Reticulum relay uses (`Engine::receive_and_persist`); the CEG
-/// signature is the auth, so it is unauthenticated like the relay. Public so the
-/// integration test (`tests/ingest_http.rs`) can drive the router directly.
 pub mod halt_gate;
 /// **CC 4.2.2.1** (CIRISServer#159, closes CC 8.3.1 R5) — the hardware-class
 /// admission gate. `federation_keys.hardware_class` (which rides inside
@@ -323,8 +266,6 @@ pub mod identity_ttl;
 /// A single cosmetic-id helper (`new_id`) shared by the attestation builders —
 /// replaces the per-module hand-rolled `new_uuid_v4` copies.
 pub mod ids;
-mod import;
-pub mod ingest_http;
 /// **`revoked_after` enforcement** (CIRISServer#355) — the consumer-side read of
 /// persist's time-bounded de-admission. One place decides whether a key's claim
 /// still stands, dated by the SIGNED envelope instant rather than the unsigned
@@ -333,32 +274,24 @@ pub mod ingest_http;
 pub mod key_standing;
 pub mod key_tier;
 pub mod local_shutdown;
-/// Directed-consent federation peering (CIRISServer federation Round 2): mutual
-/// key registration + the `consent:replication:v1` grant that authorizes
-/// bidirectional replication with an out-of-group peer (Node B / `ciris-status`).
-/// Public so the integration test (`tests/peer_replication.rs`) can drive the
-/// admission + consent-emit logic directly.
-pub mod location;
 pub mod membership_invites;
-pub mod pair_intents;
 
-/// **The capacity READ surface** — `GET /v1/my-data/capacity`. The scorer
-/// emitted `capacity:*` attestations that nothing served back (CIRISServer#580);
-/// this serves them by SUBJECT, for every key this operator is responsible for,
-/// with the attester of each row visible (CC 3.4.5 no-self-emit).
-pub mod capacity_read;
 /// Rendering an error with its whole cause chain, for the one line an operator
 /// reads (CIRISServer#586).
 pub mod error_chain;
-pub mod file_custody;
-/// Where each file is — the custody view (`FSD/FILE_CUSTODY.md`): the person's
-/// devices against persist's custody and edge's delivery receipts.
-/// The final genesis ceremony routes (`FSD/FINAL_GENESIS.md`).
-pub mod final_genesis;
 pub mod media_gate;
-#[forbid(unsafe_code)]
+/// Image canonicalize / render (0.5.255, restored at 0.6 rev 7; not wired to a route yet).
 pub mod media_render;
-pub mod mls_guard;
+/// The call frames socket's binary layout, v1 (0.5.246, restored at 0.6 rev 7).
+pub mod call_frames;
+/// The server's side of edge 47's call wire (0.6 rev 7).
+pub mod call_wire;
+/// Ringing (0.5.255, restored at 0.6 rev 7): sealed RoomBody envelopes.
+pub mod call_ring;
+/// The member call routes (0.5.246-0.5.255, restored at 0.6 rev 7).
+pub mod call_routes;
+pub mod capacity_consent;
+pub mod emergency_compose;
 /// The owner's own devices (`FSD/ROSTER_AND_DRIVE_CRUD.md` §2): release a node
 /// from its owner (a signed `withdraws` of the owner-binding) and relabel a
 /// device key.
@@ -381,25 +314,6 @@ pub mod loop_cadence;
 
 /// Repetition-collapsing log layer — "event X occurred Y times in past Z".
 pub mod log_dedup;
-/// **Memory READ surface** — agent-compat Memory + GraphMemory card endpoints
-/// (`GET /v1/memory/stats`, `GET /v1/memory/timeline`, `POST /v1/memory/query`,
-/// `GET /v1/memory/{node_id}`, `GET /v1/memory/{node_id}/edges`). Projects the
-/// `cirisgraph_nodes` / `cirisgraph_edges` SQLite tables onto the client's
-/// wire contract so both cards work in server mode.
-pub mod memory_api;
-/// CIRISServer#365 — **the mesh-config CONSUMERS**: the loops in this build
-/// that read persist's `mesh_config` plane and change what they do, plus the
-/// registry the read surface's `consumed` flag is DERIVED from. A plane with no
-/// consumer confirms; this is the module that stops it lying and the module
-/// that stops it being empty.
-pub mod mesh_config_effect;
-/// CIRISServer#346 — **the Mesh Configuration surface** (the fourth tab): the
-/// owner-gated read of persist's `mesh_config:{key}` plane (effective values,
-/// provenance, counting-down TTLs, full signed history) plus the two write
-/// paths, durable and emergency relief. The key registry, the emergency TTL
-/// bound and the durability ruling are all READ from the substrate — none is
-/// restated here.
-pub mod mesh_config_surface;
 pub mod mesh_genesis;
 
 /// **The two-or-three keys a node holds** — the single source of truth for the
@@ -407,16 +321,9 @@ pub mod mesh_genesis;
 /// that keep them from fusing or being re-derived (CIRISServer#511).
 /// **The background-work bound** — `load.ceiling`'s consumer, the graded
 /// "do less work" tier a trust root drives under CC 4.2.1.
-pub mod background_scheduler;
 pub mod key_convention;
-/// **Mesh control-plane relay** (CIRISServer#128 Phase D): `POST /v1/mesh/relay`
-/// (the local RNS-gateway endpoint) + the remote `MeshControlResponder` riding
-/// edge v8.0.0's generic opaque RPC on CIRISServer's CC 0.7 Tier-2 kind
-/// `0x0000_0001` (`WIRE_VOCABULARY_KINDS.md`). An owner administers an IP-less
-/// owned node by federation `key_id`, authorized by the owner fed-ID signature
-/// (`FSD/RNS_CONTROL_RELAY.md` + `FSD/EDGE_8_0_OPAQUE_MIGRATION.md` §6). Public
-/// so the mesh-seed TDD gate (`tests/mesh_seed_e2e.rs`) can drive both halves.
-pub mod mesh_relay;
+pub mod held_key;
+pub mod mesh_runtime;
 /// Public mesh status — counts, cached, with an `as_of`.
 pub mod mesh_status;
 /// In-process node lifecycle control — the `shutdown_node()` stop handle that
@@ -432,10 +339,9 @@ pub mod node_control;
 pub mod node_identity;
 pub mod node_key;
 pub mod serve_marker;
+pub mod prior_mesh;
+pub mod setup_options;
 
-/// Host pressure, sampled agent-style, for edge's load shedding (steward 2026-11-01).
-pub mod capacity_monitor;
-pub mod edge_hooks;
 /// Foreground / background: the node sleeps with its phone (steward 2026-11-01).
 pub mod node_lifecycle;
 /// The node's tokio runtime, with a worker floor (CIRISServer#446 / #501).
@@ -445,64 +351,47 @@ pub mod node_runtime;
 /// byte-identically with the agent so a code shared from one app decodes on the
 /// other. Public so the node-code endpoint + the founder's client can use it.
 pub mod nodecode;
+// 0.6 rev 4a — the THIN `ciris_server` Python module (persist's Engine +
+// the server's few functions). Feature-gated: the binary never links libpython.
+#[cfg(feature = "python")]
+mod python;
+// 0.6 rev 20: the node's log lines into the host's Python `logging`.
+#[cfg(feature = "python")]
+mod py_log_sink;
+/// 0.6 rev 20: sign any bytes with the node's key (a manifest, never the bytes).
+pub mod sign_object;
 /// The graded-act ladder, enumerated — so adding an operation is adding a row,
 /// not a development cycle across four places.
 pub mod operations_catalogue;
-/// CIRISServer#356 — **the operator surface**: one owner-gated read composing
-/// persist's node-state signals with edge's carriage counters, where every zero
-/// names its own cause. `GET /v1/node/state` + `ciris_server.node_state()`.
+/// 0.6 rev 20: `GET /v1/node/state`, the operator's read over 0.6's planes.
 pub mod operator_surface;
 pub mod peer;
 /// Mount-by-proxy router (CIRISServer#80) — reverse-proxy a path prefix to a
 /// sibling service's upstream base URL, so an out-of-process brain folds onto the
-/// node's one read-API. Used by the Python adapter bridge ([`py_adapter`]).
+/// node's one read-API. Used by the Python adapter bridge (`py_adapter`).
 pub mod proxy;
-/// PyO3 adapter bridge (CIRISServer#80) — wrap a Python adapter object as an
-/// [`adapter::Adapter`] so a Python brain folds into the node's router via
-/// [`serve_with_adapter`] (`ciris_server.serve_with_python_adapter`).
+/// 0.6 rev 21: a folded brain's proxy prefixes against the node's own routes (CIRISServer#917).
+pub mod brain_fold;
+/// 0.6 rev 21: memory READS on the node over persist 62's graph reads (CIRISServer#916).
+pub mod memory_api;
+/// 0.6 rev 21: the host's load, sampled into `edge_hooks::report_pressure`.
+pub mod capacity_monitor;
+/// 0.6 rev 21: the Python adapter bridge for agent 3.0's fold (CIRISServer#917).
 #[cfg(feature = "python")]
 mod py_adapter;
-/// The node's tracing lines as records on the host's Python `logging`.
-#[cfg(feature = "python")]
-mod py_log_sink;
-/// Serial-attached RNode LoRa radio driver for the edge packet-radio transport
-/// (CIRISServer LoRa medium). Desktop-only (the `serialport` crate is not
-/// available on the android/ios wheels), so the whole module is gated off the
-/// mobile targets.
-// Serial-capable targets only (matches the `serialport` dep gate in Cargo.toml):
-// macOS, Windows, linux-gnu x86_64/aarch64. Excludes armv7/musl (no cross libudev)
-// + android/ios (sandboxed).
-#[cfg(any(
-    target_os = "macos",
-    target_os = "windows",
-    all(
-        target_os = "linux",
-        target_env = "gnu",
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    )
-))]
+/// 0.6 rev 20: an RNode LoRa radio joins the mesh when `net.radio.*` asks
+/// (leviculum's RNode interface through edge 47's Reticulum layer).
 pub mod radio;
-/// The **CEG-driven replication reconciler** (the controller loop): the corpus's
-/// `consent:replication` objects ARE the desired replication topology, and this
-/// loop converges the live `ReplicationRuntime` to them. The API never touches
-/// the runtime — it writes CEG and nudges this loop. Public so the integration
-/// test (`tests/replication_reconcile.rs`) can drive `reconcile_once` directly.
-pub mod receive_axis;
-pub mod replication_reconcile;
-/// The **retention / eviction control loop** (CIRISServer#348) — the periodic
-/// pass that enforces the node's `RetentionPolicy` against the local store.
-/// lens-core has shipped the eviction stack (`plan_eviction` / `execute_plan` /
-/// `evict_per_retention_policy`) since v0.4 with nothing calling it, so the store's
-/// only bound was the disk. Bounds + cadence are HOT from `config:* retention.*`.
-/// Public so the integration test (`tests/retention_loop.rs`) can drive a single
-/// deterministic pass.
-pub mod retention_loop;
-/// A room's moderation decisions applied where its content is read (CC 4.5.5).
-pub mod room_moderation;
-pub mod room_seat;
-pub mod room_takedown;
-pub mod safety;
-pub mod scorer;
+/// 0.6 rev 10: the agent's deferral rows on persist 62's drafts.
+pub mod agent_deferral;
+/// 0.6 rev 15: an agent's amendment profile (kernel 0.6.2 `amendment::profile`).
+pub mod amendment_profile;
+/// Rooms and chat on persist v62 producers and edge 47 room keys (0.6 rev 6).
+pub mod rooms;
+/// 0.6 rev 8: a room key reaches a node only by a binding this node opened (CC 2.6.1.11).
+pub mod room_binding;
+/// 0.6 rev 11: the room mail loop (binding flows and answers with no route read).
+pub mod room_mail;
 pub mod scrub;
 /// **This node's own signing identity, resolved from the engine rather than
 /// accepted as a parameter** (CIRISServer#372 Level 2). The `--key-id` CLI flag
@@ -511,33 +400,21 @@ pub mod scrub;
 /// acts or signs as this node asks [`self_identity::resolve`] instead of taking
 /// a `node_key_id` argument a caller could disagree with.
 pub mod self_identity;
-/// The substrate **safety foundation** (CIRISServer#20) — moderation +
-/// child-safety as first-class fabric primitives, built AHEAD of content
-/// features: age-assurance + the protective age-gate, moderation as a delegable
-/// DUTY (composing persist v9.0.0's §11.10 admit-iff gate), the CC 4.5.4
-/// named-moderator existence invariant (fail-secure + merit auto-promotion), and
-/// the opt-in per-group watchlist config + duty/authority gate + publish-seam
-/// hook (the matcher defers to the NodeCore content seam). Public so the
-/// integration test (`tests/safety.rs`) can drive the modules + routers directly.
-/// The capacity score→emit pipeline — a periodic task that derives per-agent
-/// N_eff from ingested traces and emits federation-tier `capacity:*` attestations
-/// (CIRISServer federation Round 1, deliverable 2). Public so the integration
-/// test (`tests/capacity_scorer.rs`) can drive a single deterministic pass.
-pub mod sign_object;
 pub mod system_data;
 pub mod telemetry_logs;
+/// 0.6 rev 20: `GET /v1/node/telemetry/otlp/metrics` over edge 47's mesh and call counters.
 pub mod telemetry_otlp;
 #[cfg(feature = "test-anchor")]
 mod test_bless;
-/// CIRISServer#369 follow-on — **the periodic reader for the trace-plane band.**
-/// #369 built the signal and `GET /v1/node/state` renders it, but that surface is
-/// PULL: this process runs seven periodic loops and not one of them asks whether
-/// the plane this node exists to receive on is alive. This is the eighth, and it
-/// writes the verdict to the node log — edge-triggered, so it cannot become the
-/// log volume nobody read.
-pub mod trace_plane_watch;
-pub mod trace_receipt;
+/// 0.6 rev 12: the TEST-ONLY in-process claim for an agent probe home
+/// (`ciris_server._test_claim`). Never in a release build.
+#[cfg(feature = "test-anchor")]
+pub mod test_claim;
 pub mod trust_root_api;
+/// 0.6: the agent's reasoning traces on the node's own store (FSD/SERVER_0_6_TRACES_LOCAL.md).
+pub mod scorer;
+pub mod traces;
+pub mod canonical_reads;
 /// The wire vocabularies, served to the operator UI so no picker ever
 /// hardcodes a member (CIRISPersist#625).
 pub mod vocabulary_surface;
@@ -589,7 +466,7 @@ pub(crate) fn software_only_test_marker() -> serde_json::Value {
 #[cfg(test)]
 pub(crate) fn assert_test_anchor_disarmed(context: &str) {
     assert!(
-        !ciris_verify_core::test_anchor::test_anchor_active(),
+        !crate::gone::verify::test_anchor::test_anchor_active(),
         "{context}: the test-anchor override is ARMED in this process, so persist \
          will boot this engine against the synthesized QA roster and SKIP the baked \
          canonical genesis seed. This is a test-harness env race, NOT a genesis \
@@ -600,13 +477,6 @@ pub(crate) fn assert_test_anchor_disarmed(context: &str) {
          tests/trust_root_qa.rs). CIRISServer#362."
     );
 }
-/// **CC 4.1.4** — the `withdraws`:`recants` arbitrage countermeasure
-/// (CIRISServer#159). Consumer-policy behavioral analysis: per-attester
-/// precedence-collapsed `withdraws:recants` ratio over a rolling window, with a
-/// fail-closed refusal to consume from an over-threshold (default 5:1) attester.
-/// Gates federation peering + the replication reconciler; it does NOT touch
-/// substrate admission (CC 2.4.1.1 MUST-admit stays intact).
-pub mod withdraws_arbitrage;
 /// Workload attribution (`FSD/WORKLOAD_ATTRIBUTION.md`): the persist caller scope for every
 /// request and loop, the route and loop series, and quiet repeats.
 pub mod workload;
@@ -646,8 +516,8 @@ pub use config::{Mode, PeerB, ServerConfig, Slices};
 /// );
 /// assert!(FederationKeyId::parse("ciris-agent-bootstrap-25uzoxtlro").is_ok());
 /// ```
-pub use ciris_lens_core::key_id;
-pub use ciris_lens_core::key_id::{
+pub use crate::gone::lens::key_id;
+pub use crate::gone::lens::key_id::{
     classify as classify_key_id, FederationKeyId, KeyIdNamespace, KeyIdNamespaceError, NotEd25519,
 };
 
@@ -662,7 +532,7 @@ pub use config_reconcile::ResolvedConfig;
 // The adapter seam's public surface — what a downstream crate (CIRISStatus)
 // imports to be "ciris-server + an adapter".
 pub use adapter::{Adapter, AdapterConfig, AdapterContext, AdapterStatus, NoopAdapter};
-pub use compose::{serve, serve_with_adapter};
+pub use compose::{register_self_key, serve, serve_with_adapter, set_bootstrap_override, set_listen_override};
 
 /// The console-trusted `config set`/`config get` CLI ops (Server 0.5.73) — open the
 /// node's Engine offline + read/write a signed `config:{key}:v1` CEG object, so a HEADLESS
@@ -681,7 +551,7 @@ pub use compose::local_identity_json;
 /// The shared persist `Engine` (re-exported so a downstream adapter crate gets
 /// the EXACT type [`AdapterContext::engine`] carries, without depending on
 /// `ciris-persist` directly or guessing its path).
-pub use ciris_persist::prelude::Engine;
+pub use crate::gone::persist::prelude::Engine;
 
 /// **The whole persist crate, at the version THIS server was built against.**
 ///
@@ -707,6 +577,8 @@ pub use ciris_persist::prelude::Engine;
 /// than requesting its own. A consumer that needs a feature the server does not
 /// enable should add it HERE, so every consumer agrees.
 pub use ciris_persist;
+/// 0.6 rev1: placeholders for substrate names that are gone (FSD/SERVER_0_6_REV1_PARKED.md).
+pub mod gone;
 
 use anyhow::Result;
 
@@ -795,9 +667,34 @@ pub fn parse_serve_flags(
             "--home" => home = Some(take_value("--home", eq_value, &mut it)?),
             "--key-id" => key_id = Some(take_value("--key-id", eq_value, &mut it)?),
             "--diagnostics" if eq_value.is_none() => diagnostics = true,
+            // 0.6: `config set` (the config:* writer) is not ported, so a
+            // harness cannot move `net.listen_addr` off the baked default.
+            // `--listen <host:port>` overrides it for this process; the read
+            // API binds the next port, as always.
+            "--listen" => {
+                let v = take_value("--listen", eq_value, &mut it)?;
+                let addr: std::net::SocketAddr = v
+                    .parse()
+                    .map_err(|e| anyhow::anyhow!("--listen {v}: not a host:port ({e})"))?;
+                crate::compose::set_listen_override(addr);
+            }
+            // 0.6 rev 5: `--bootstrap <host:port>[,<host:port>...]|none` IS the
+            // mesh dial set for this process (no baked canonical hints).
+            "--bootstrap" => {
+                let v = take_value("--bootstrap", eq_value, &mut it)?;
+                let mut peers = Vec::new();
+                if v != "none" {
+                    for p in v.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+                        peers.push(p.parse::<std::net::SocketAddr>().map_err(|e| {
+                            anyhow::anyhow!("--bootstrap {p}: not a host:port ({e})")
+                        })?);
+                    }
+                }
+                crate::compose::set_bootstrap_override(peers);
+            }
             other => {
                 return Err(anyhow::anyhow!(
-                    "unknown serve arg: {other} (usage: ciris-server [--home <path>] [--key-id <name>] [--diagnostics])"
+                    "unknown serve arg: {other} (usage: ciris-server [--home <path>] [--key-id <name>] [--diagnostics] [--listen <host:port>] [--bootstrap <host:port,...|none>])"
                 ))
             }
         }
@@ -815,11 +712,6 @@ pub fn parse_serve_flags(
     Ok((home, key_id, diagnostics))
 }
 
-/// Import the legacy CIRISLens TimescaleDB trace dump into the persist corpus as
-/// CEG objects (the `import-traces <dump-dir>` subcommand). See `src/import.rs`.
-pub async fn import_traces(dump_dir: &str) -> Result<()> {
-    import::run(dump_dir).await
-}
 
 /// The user-identity seed directory — DISTINCT from the node steward's
 /// `identity_dir` (the human's signing key must NOT be co-resident with the node
@@ -935,48 +827,8 @@ pub async fn provision_user_identity(
     .await
 }
 
-/// Emit the **modeled** holonomic federation scoreboard (CIRISServer#12/#13) as
-/// JSON — the operator surface for measured-vs-modeled capacity/survival. The
-/// storage tier is fully grounded (binomial survival reproduces scale_model v0.7);
-/// substrate/holonomic tiers are honest "gated" stubs until their data lands.
-pub fn scoreboard_json() -> String {
-    benchmarks::Scoreboard::modeled(benchmarks::FountainPolicy::REFERENCE).to_json()
-}
 
-/// Emit the holonomic federation scoreboard with the **substrate tier promoted to
-/// MEASURED** from a criterion output directory (`target/criterion`). Reads
-/// criterion's own `estimates.json` per bench and derives `aead_throughput_per_core`,
-/// `alm_tree_depth_vs_n`, `replication_ingest_per_sec`, and `stream_fanout_core_frac`
-/// from the real median time/iter — "numbers through the fabric." Any metric whose
-/// bench didn't run falls back to gated; `mls_commit_barrier`/`cold_join_burst_latency`
-/// and the whole holonomic tier stay gated (no bench grounds them).
-pub fn scoreboard_json_with_criterion(criterion_dir: &str) -> String {
-    benchmarks::Scoreboard::modeled(benchmarks::FountainPolicy::REFERENCE)
-        .with_criterion_dir(criterion_dir)
-        .to_json()
-}
 
-/// Emit the unified **`bench_results.json`** (schema v2) — the honest source of truth
-/// for the public bench page. EVERY entry is `"measured"` or `"gated"` (never
-/// `modeled`/`attested`): substrate throughput/scoring/KEX/fanout/signature metrics from
-/// real criterion medians (`criterion_dir`), the EMPIRICAL erasure-survival curve from
-/// the `erasure_survival` bench sidecar (`erasure_sidecar`; GATED if absent), and live
-/// in-process MESH measurements (cohort propagation + isolation + A↔B replication) over
-/// the real `FountainSwarmRuntime`.
-pub fn bench_results_json(
-    commit: &str,
-    date: &str,
-    criterion_dir: &str,
-    erasure_sidecar: &str,
-) -> String {
-    benchmarks::build_bench_results(
-        commit,
-        date,
-        std::path::Path::new(criterion_dir),
-        std::path::Path::new(erasure_sidecar),
-    )
-    .to_json()
-}
 
 /// Arm the RNG SP 800-90B startup health-check latch ONCE per process
 /// (CIRISServer#283 finding 2). Until this runs, `ciris_crypto::random::fill`'s
@@ -1896,6 +1748,11 @@ pub struct TracingInitStatus {
 /// import (`py_log_sink`). Empty in the standalone binary.
 static PYTHON_SINK: std::sync::OnceLock<fn() -> ErasedFileLayer> = std::sync::OnceLock::new();
 
+/// The host's Python `logging` holds the sink slot (set when
+/// `init_tracing(python_logging=True)` installed it). Later file-sink requests
+/// leave it there.
+static PY_SINK_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// The file sink slot, kept hot-swappable behind a `reload` handle so LATER
 /// init calls can retrofit/replace the file layer on the live subscriber.
 type ErasedFileLayer =
@@ -1922,7 +1779,7 @@ static FILE_RELOAD: std::sync::OnceLock<
 /// re-serve, and process-reuse all end with a LIVE file sink. Only a FOREIGN
 /// subscriber (installed by something other than this fn) is unfixable, and
 /// that is now REPORTED in the returned status instead of swallowed.
-fn install_or_reattach_tracing(
+pub(crate) fn install_or_reattach_tracing(
     log_dir: Option<&std::path::Path>,
     filter: tracing_subscriber::EnvFilter,
     python_logging: bool,
@@ -1947,17 +1804,30 @@ fn install_or_reattach_tracing(
         })
     };
     // The python sink has no file of its own to probe.
-    let log_dir = if python_logging && PYTHON_SINK.get().is_some() {
-        None
-    } else {
-        log_dir
-    };
+    let to_python = python_logging && PYTHON_SINK.get().is_some();
+    let log_dir = if to_python { None } else { log_dir };
 
     // Our subscriber already live → hot-swap the file slot (the reattach path).
     if let Some(handle) = FILE_RELOAD.get() {
+        // The host chose ONE log file (python_logging): a later call that asks
+        // for the node's own dated file (serve_with_python_adapter's
+        // `init_tracing_with(home/logs)`) must not take the slot back. It did,
+        // and every node line after the first seconds of boot left latest.log
+        // for ciris-server.log.<date> (two installs, 2026-12-02).
+        if !to_python && PY_SINK_ON.load(std::sync::atomic::Ordering::Relaxed) {
+            return TracingInitStatus {
+                fresh_subscriber: false,
+                file_layer_attached: true,
+                first_write_ok: None,
+                log_path: None,
+            };
+        }
         let layer = build_file_layer(log_dir);
         let built = layer.is_some();
         let attached = built && handle.modify(|slot| *slot = layer).is_ok();
+        if to_python && attached {
+            PY_SINK_ON.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         return probe_first_write(false, attached, log_dir);
     }
 
@@ -1979,12 +1849,18 @@ fn install_or_reattach_tracing(
         .with(dedup_layer)
         // The open-span table the memory-burst sampler names (diag.rs).
         .with(crate::diag::LiveSpans)
-        .with(fmt::layer()) // stdout/console
+        // The console sink is STDERR, never stdout: an embedding host (the
+        // agent) may own stdout for its own output, and `init_tracing()` with
+        // no log_dir must not write a byte there (0.6 rev 12).
+        .with(fmt::layer().with_writer(std::io::stderr))
         // CIRISServer#264 — MUST NOT panic when a subscriber is already set:
         // `.init()`'s panic crossed pyo3 as PanicException and killed
         // `serve_with_python_adapter` silently. try_init + explicit handling.
         .try_init()
         .is_ok();
+    if fresh && to_python && built {
+        PY_SINK_ON.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
     if fresh {
         // Only when this call actually installed the subscriber — a foreign owner
         // means our layer never ran, and a flusher for an empty map would print
@@ -2001,6 +1877,9 @@ fn install_or_reattach_tracing(
         let layer = build_file_layer(log_dir);
         let built = layer.is_some();
         let attached = built && handle.modify(|slot| *slot = layer).is_ok();
+        if to_python && attached {
+            PY_SINK_ON.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         return probe_first_write(false, attached, log_dir);
     }
     eprintln!(
@@ -2054,6 +1933,31 @@ fn probe_first_write(
         );
     }
     status
+}
+
+#[cfg(test)]
+mod one_log_file_tests {
+    /// Once the host chose its Python `logging` (one log file), a later
+    /// request for the node's own dated file (what `serve_with_python_adapter`
+    /// asks for) must leave the sink where it is: no dated file appears.
+    #[test]
+    fn a_later_file_sink_request_keeps_the_hosts_python_sink() {
+        fn stub() -> super::ErasedFileLayer {
+            Box::new(tracing_subscriber::layer::Identity::new())
+        }
+        let _ = super::PYTHON_SINK.set(stub);
+        let filter = || tracing_subscriber::EnvFilter::new("info");
+        let first = super::install_or_reattach_tracing(None, filter(), true);
+        assert!(first.file_layer_attached, "the python sink must install: {first:?}");
+        let dir = std::env::temp_dir().join(format!("one-log-file-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let later = super::install_or_reattach_tracing(Some(&dir), filter(), false);
+        assert!(later.log_path.is_none(), "the file sink took the slot back: {later:?}");
+        tracing::info!("one log file");
+        let made = std::fs::read_dir(&dir).map(|d| d.count()).unwrap_or(0);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(made, 0, "a dated node log was created beside the host's");
+    }
 }
 
 pub fn init_tracing_with(log_dir: Option<&std::path::Path>) {
@@ -2268,1587 +2172,6 @@ pub fn parse_config_value(raw: &str) -> ConfigValue {
     }
 }
 
-// ── PyO3 abi3 wheel surface (the shape CIRISAgent consumes) ──────────────────
-// Gated behind the `python` feature so the binary never links libpython.
-#[cfg(feature = "python")]
-mod python {
-    use pyo3::prelude::*;
-
-    // ── Verify-FFI keep-alive (CIRISServer#232 / CIRISVerify#189) ────────────
-    // We fold `ciris-verify-ffi` (rlib) into `_native.so` so the agent rides us
-    // for verify and drops its standalone `ciris-verify` wheel. But NOTHING in
-    // our Rust code calls the FFI's `#[no_mangle] extern "C"` fns (the agent
-    // reaches them via `ctypes`/`dlopen` at runtime), so the linker's
-    // `--gc-sections` would dead-strip all ~84 `ciris_verify_*` symbols out of
-    // the final cdylib — per-platform-silently. Referencing the crate's
-    // `ciris_verify_ffi_link_anchor()` from a `#[used]` static transitively pins
-    // every FFI object file; the anchor takes the address of every export, which
-    // the compiler cannot resolve without keeping the symbol. `verify_ffi_path()`
-    // (python/ciris_server/__init__.py) resolves `_native`'s own path for the
-    // agent's ctypes loader. A cross-platform `nm`/`dumpbin` CI smoke asserts the
-    // surface is actually present in the built artifact (never trust cargo-green).
-    #[used]
-    static _KEEP_VERIFY_FFI: extern "C" fn() -> usize =
-        ciris_verify_ffi::ciris_verify_ffi_link_anchor;
-
-    /// An error as a Python exception **with its whole cause chain**
-    /// (CIRISServer#586).
-    ///
-    /// `e.to_string()` renders only the OUTERMOST context and silently drops
-    /// every `source()` beneath it. So a boot that failed deep in the substrate
-    /// reached an operator as the one line we happened to wrap it in —
-    /// `build shared persist Engine (hybrid hardware signer)`, which names a
-    /// requirement and not one fact about what was missing. The cause WAS
-    /// produced; we threw it away at the FFI boundary, and the node crash-looped
-    /// sixteen times without ever saying why.
-    ///
-    /// Every PyO3 boundary that surfaces a Rust error goes through here:
-    /// [`crate::error_chain::render`] walks the chain outermost-first and says
-    /// each distinct fact once. Takes anything convertible to `anyhow::Error`, so
-    /// a plain `std::error::Error` keeps its `source()` chain too.
-    fn py_err(e: impl Into<anyhow::Error>) -> pyo3::PyErr {
-        pyo3::exceptions::PyRuntimeError::new_err(crate::error_chain::render(&e.into()))
-    }
-
-    /// Plain block_on for the CLI-shaped entries (`import-traces`, `config`,
-    /// console serve) — always fresh processes with no ambient runtime, and
-    /// their futures need not be `Send` (import_traces holds a `dyn io::Read`
-    /// across awaits). The EMBEDDED entry uses [`rt_block_on_reentrant`].
-    fn rt_block_on<F: std::future::Future<Output = anyhow::Result<()>>>(fut: F) -> PyResult<()> {
-        // FLOORED (CIRISServer#501). This hosts `serve_with_python_adapter` — the
-        // embedded agent/fold topology, on exactly the small hosts the floor exists
-        // for. `Runtime::new()` here would have given them two workers while the
-        // fix reported success.
-        let rt = crate::node_runtime::build(&crate::node_runtime::label()).map_err(py_err)?;
-        rt.block_on(fut).map_err(py_err)
-    }
-
-    fn rt_block_on_reentrant<F>(fut: F) -> PyResult<()>
-    where
-        F: std::future::Future<Output = anyhow::Result<()>> + Send + 'static,
-    {
-        // ONE multi-thread runtime; the node spawns onto it (never a second
-        // runtime around the Engine — the persist dual-runtime-deadlock rule).
-        //
-        // REENTRANCY-SAFE (CIRISServer#264 must-fix): on the agent-EMBEDDED
-        // topology the calling thread can carry an ambient tokio context (live
-        // asyncio + the reused `current_rust_engine()`'s runtime enters context
-        // through pyo3 callbacks), and `Runtime::new()`/`block_on` there panics
-        // `Cannot start a runtime from within a runtime` — the true root cause
-        // of the entire configured-home fold saga (the panic crossed FFI as a
-        // silent PanicException before 0.5.116's catch_unwind). When a handle
-        // is current, HOP to a fresh OS thread: it has NO ambient context, so
-        // the nested-runtime rule cannot fire — topology-independent by
-        // construction, and the same shield covers every inner persist/lens
-        // sync helper reached from this entry.
-        let run = || -> PyResult<()> {
-            // FLOORED for the same reason as `rt_block_on` — this is the reentrant
-            // serve path, same hosts, same two-worker exposure.
-            let rt = crate::node_runtime::build(&crate::node_runtime::label()).map_err(py_err)?;
-            // ── RUNTIME-TOPOLOGY PROBE (#315 field diagnosis) ────────────────
-            // Prove the SERVE runtime's time driver independently of any task
-            // spawned onto it: if this heartbeat logs, timers work HERE; a
-            // timer-dead task elsewhere therefore lives on a DIFFERENT runtime.
-            // If this heartbeat itself never logs, the embedded-fold runtime is
-            // the broken one. One line decides the bisect.
-            tracing::info!(
-                thread = %std::thread::current().name().unwrap_or("<unnamed>"),
-                flavor = ?rt.handle().runtime_flavor(),
-                "serve runtime created (embedded entry) — 2s timer heartbeat armed"
-            );
-            rt.spawn(async {
-                let t0 = std::time::Instant::now();
-                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-                tracing::info!(
-                    elapsed_ms = t0.elapsed().as_millis() as u64,
-                    "serve runtime timer heartbeat OK — time driver delivering"
-                );
-            });
-            rt.block_on(fut).map_err(py_err)
-        };
-        if tokio::runtime::Handle::try_current().is_err() {
-            tracing::info!(
-                thread = %std::thread::current().name().unwrap_or("<unnamed>"),
-                "rt_block_on_reentrant: NO ambient runtime — serving directly on the calling thread (#315 probe)"
-            );
-            return run();
-        }
-        tracing::info!(
-            thread = %std::thread::current().name().unwrap_or("<unnamed>"),
-            "rt_block_on_reentrant: ambient runtime detected — hopping to dedicated 'ciris-serve-rt' thread (#264 shield, #315 probe)"
-        );
-        eprintln!(
-            "ciris-server: ambient tokio runtime detected on the calling thread — \
-             hopping to a dedicated OS thread (embedded-fold reentrancy shield, #264)"
-        );
-        std::thread::Builder::new()
-            .name("ciris-serve-rt".into())
-            .spawn(run)
-            .map_err(|e| {
-                pyo3::exceptions::PyRuntimeError::new_err(format!("spawn serve thread: {e}"))
-            })?
-            .join()
-            .unwrap_or_else(|panic| {
-                Err(pyo3::exceptions::PyRuntimeError::new_err(format!(
-                    "serve thread panicked: {}{}",
-                    panic_message(&panic),
-                    last_panic_detail()
-                )))
-            })
-    }
-
-    /// Best-effort string from a panic payload.
-    fn panic_message(p: &(dyn std::any::Any + Send)) -> String {
-        p.downcast_ref::<&str>()
-            .map(|s| (*s).to_string())
-            .or_else(|| p.downcast_ref::<String>().cloned())
-            .unwrap_or_else(|| "non-string panic payload".to_string())
-    }
-
-    /// CIRISServer#264 must-have 3 — a process-wide panic hook that CAPTURES the
-    /// panic location + backtrace so the catch_unwind sites can attach file:line
-    /// to the error a Python caller sees (RUST_BACKTRACE on the Python side
-    /// yields zero rust frames otherwise; tonight's field diagnosis took four
-    /// instrumented boots for want of one line). The hook also eprintln!s the
-    /// full detail immediately — competent logging on every platform even when
-    /// the exception path is swallowed upstream. Chains the previous hook.
-    static PANIC_DETAIL: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
-    static PANIC_HOOK_ONCE: std::sync::Once = std::sync::Once::new();
-
-    fn install_panic_capture() {
-        PANIC_HOOK_ONCE.call_once(|| {
-            let prev = std::panic::take_hook();
-            std::panic::set_hook(Box::new(move |info| {
-                let loc = info
-                    .location()
-                    .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
-                    .unwrap_or_else(|| "<unknown location>".to_string());
-                let bt = std::backtrace::Backtrace::force_capture();
-                let detail = format!(" [at {loc}]\nbacktrace:\n{bt}");
-                eprintln!("ciris-server PANIC{detail}");
-                if let Ok(mut slot) = PANIC_DETAIL.lock() {
-                    *slot = Some(detail);
-                }
-                prev(info);
-            }));
-        });
-    }
-
-    /// The last captured panic's `[at file:line]` + backtrace (consumed), or "".
-    fn last_panic_detail() -> String {
-        PANIC_DETAIL
-            .lock()
-            .ok()
-            .and_then(|mut s| s.take())
-            .unwrap_or_default()
-    }
-
-    /// Console entry point: `pip install ciris-server` → the `ciris-server`
-    /// command (pyproject `[project.scripts]`). Mirrors the binary's CLI:
-    /// `ciris-server import-traces <dump-dir>` runs the legacy-trace import;
-    /// otherwise boots a zero-setup node (mode = server, trusts `ciris-canonical`).
-    #[pyfunction]
-    #[pyo3(name = "main")]
-    fn py_main(py: Python<'_>) -> PyResult<()> {
-        // Read PYTHON's `sys.argv`, NOT Rust's `std::env::args()`. Under the
-        // pip console-script the OS process is `python <script-path> <args…>`, so
-        // `std::env::args()` carries the interpreter + the script path as spurious
-        // leading positionals — `skip(1)` drops only the interpreter, leaving the
-        // script path to land as `unknown serve arg: /usr/local/bin/ciris-server`
-        // (CIRISServer#32; every wheel invocation, incl. --help, crashed). Python
-        // sets `sys.argv[0]` = the program and `sys.argv[1:]` = the real args, so
-        // `skip(1)` here yields exactly the user args — matching the binary path.
-        let argv: Vec<String> = py.import("sys")?.getattr("argv")?.extract()?;
-        // `ciris-server --version`: before anything else, as the binary does.
-        if crate::is_version_request(&argv[1.min(argv.len())..]) {
-            println!("{}", crate::version_line());
-            println!("{}", crate::substrate_line());
-            return Ok(());
-        }
-        // File logging to <home>/logs (the node serve paths); resolved from argv so
-        // it targets the same --home the node boots against.
-        crate::init_tracing_with(Some(&crate::log_dir_from_args(&argv)));
-        let mut args = argv.into_iter().skip(1);
-        let first = args.next();
-        match first.as_deref() {
-            Some("import-traces") => {
-                let dir = args.next().ok_or_else(|| {
-                    pyo3::exceptions::PyRuntimeError::new_err(
-                        "usage: ciris-server import-traces <dump-dir>",
-                    )
-                })?;
-                rt_block_on(crate::import_traces(&dir))
-            }
-            // `ciris-server config set/get <key> [value] …` — node-signed
-            // `config:*` write/read from the console. This arm MUST live here (not
-            // just in the binary's `main()`) so the pip WHEEL/image `ciris-server`
-            // can set boot-structural knobs (e.g. `net.announce_ownership`,
-            // `net.bootstrap_peers`) on a headless node with no app/owner session.
-            Some("config") => {
-                let sub = args.next();
-                match sub.as_deref() {
-                    Some("set") => rt_block_on(crate::run_config_set_cli(args)),
-                    Some("get") => rt_block_on(crate::run_config_get_cli(args)),
-                    other => Err(pyo3::exceptions::PyRuntimeError::new_err(format!(
-                        "usage: ciris-server config set <key> <json-value> [--home <path>] [--key-id <name>]\n\
-                         \x20      ciris-server config get <key> [--home <path>] [--key-id <name>] (got {other:?})"
-                    ))),
-                }
-            }
-            // Default-serve path. `first` is the already-consumed first token (a
-            // leading flag like `--home`/`--key-id`, or `None` for a bare boot).
-            // Parse it the SAME way the binary does so the WHEEL honors the flags
-            // — without this it fell through to run_default() and ignored
-            // --home/--key-id, minting the bare "ciris-server" label (CIRISServer#27).
-            _ => {
-                let (home, key_id, diagnostics) =
-                    crate::parse_serve_flags(first, args).map_err(py_err)?;
-                rt_block_on(crate::run(home, key_id, diagnostics))
-            }
-        }
-    }
-
-    /// `ciris_server.import_traces(dump_dir)` — programmatic legacy-trace import
-    /// for a pip-only bridge (the CIRISLens TimescaleDB dump → persist corpus as
-    /// CEG objects). Uses the baked-default home convention, same as the node.
-    #[pyfunction]
-    #[pyo3(name = "import_traces")]
-    fn py_import_traces(dump_dir: String) -> PyResult<()> {
-        crate::init_tracing_with(Some(
-            &std::path::PathBuf::from(crate::config::DEFAULT_CIRIS_HOME).join("logs"),
-        ));
-        rt_block_on(crate::import_traces(&dump_dir))
-    }
-
-    /// The Python-facing mirror of [`crate::scrub::ScrubbedBatch`] — same five
-    /// fields, with the envelope as a Python dict rather than a JSON string.
-    type PyScrubbedBatch = (pyo3::Py<PyAny>, usize, bool, Option<String>, String);
-
-    /// `ciris_server.egress_scrub` — the scrubber to hand persist's `Engine`.
-    ///
-    /// ```python
-    /// from ciris_server import Engine, egress_scrub
-    /// engine = Engine(dsn, signing_key_id, scrubber=egress_scrub, ...)
-    /// ```
-    ///
-    /// Passing `scrubber=None` (the constructor default) installs persist's
-    /// `NullScrubber`, which redacts NOTHING and, since persist v32.1.0, has its
-    /// `full_traces` batches REFUSED outright (CIRISServer#418). This crate's
-    /// scrubber was already wired into both Rust ingest paths; the agent reaches
-    /// persist through PYTHON, so it never saw one. One binding, same shape as
-    /// `resolve_bearer` (#396).
-    ///
-    /// Returns persist's **5-tuple** `(envelope, fields_modified, ner_ran,
-    /// model_digest, applied_trace_level)` (persist v32.3.0, CIRISPersist#701).
-    /// The 4- and 2-tuple shapes it still accepts are deliberately unused: both
-    /// report a level equal to the incoming label, which is the exact claim the
-    /// refusal turns on.
-    ///
-    /// The fifth element is what makes the downgrade honest — `full_traces`
-    /// without a model is treated at `detailed` and SAYS so, and persist
-    /// performs the relabel. Before v32.3.0 that remedy existed only for Rust
-    /// scrubbers; we reported the gap as #701. See
-    /// [`crate::scrub::scrub_envelope_json`].
-    #[pyfunction]
-    #[pyo3(name = "egress_scrub")]
-    fn py_egress_scrub(py: Python<'_>, envelope: &Bound<'_, PyAny>) -> PyResult<PyScrubbedBatch> {
-        // persist hands us a real dict and wants one back, so round-trip through
-        // `json` exactly as it does on its side rather than inventing a second
-        // conversion that could disagree about number/None handling.
-        let json_mod = py.import("json")?;
-        let as_str: String = json_mod
-            .call_method1("dumps", (envelope,))?
-            .extract()
-            .map_err(|e| {
-                pyo3::exceptions::PyValueError::new_err(format!("envelope is not JSON: {e}"))
-            })?;
-
-        let (out, modified, ner_ran, digest, applied) = crate::scrub::scrub_envelope_json(&as_str)
-            .map_err(|e| {
-                pyo3::exceptions::PyValueError::new_err(format!(
-                    "egress_scrub: {}",
-                    crate::error_chain::render(&anyhow::Error::new(e))
-                ))
-            })?;
-
-        let obj = json_mod.call_method1("loads", (out,))?;
-        Ok((obj.unbind(), modified, ner_ran, digest, applied))
-    }
-
-    /// Boot the node with a Python adapter folded in (CIRISServer#80) — the seam
-    /// that lets a Python "brain" mount onto the node's router without
-    /// re-composing the substrate. `adapter` is a duck-typed Python object (see
-    /// [`crate::py_adapter`]); its declared `proxy_routes()` are reverse-proxied
-    /// onto the node's read-API and its `start`/`stop` hooks fire around the
-    /// lifecycle. `home`/`key_id` default to the bare-node values, matching the
-    /// flagless boot.
-    #[pyfunction]
-    #[pyo3(
-        name = "serve_with_python_adapter",
-        signature = (adapter, home=None, key_id=None, worker_threads=None)
-    )]
-    fn py_serve_with_python_adapter(
-        py: Python<'_>,
-        adapter: Py<pyo3::PyAny>,
-        home: Option<String>,
-        key_id: Option<String>,
-        worker_threads: Option<usize>,
-    ) -> PyResult<()> {
-        // BEFORE anything builds a runtime (CIRISServer#577). An embedded host
-        // on a phone caps this; tokio cannot resize a runtime afterwards, which
-        // is why it is an argument here rather than a call the host could make
-        // too late. The #501 floor still applies underneath.
-        if worker_threads.is_some() {
-            crate::node_runtime::set_worker_override(worker_threads);
-        }
-        let home = home
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| std::path::PathBuf::from(crate::config::DEFAULT_CIRIS_HOME));
-        // FIRST BREATH (CIRISServer#264 ask 1) — emitted via eprintln (NOT tracing:
-        // the subscriber may not exist yet, or belong to the host) BEFORE any call
-        // that can block or die, so a field hang is attributable to a phase instead
-        // of reading as silence. Tonight's four instrumented boots = this one line.
-        install_panic_capture();
-        eprintln!(
-            "ciris-server: serve_with_python_adapter entered (home={}) — init tracing → adapter \
-             config → ServerConfig::from_home → compose",
-            home.display()
-        );
-        crate::init_tracing_with(Some(&home.join("logs")));
-        // Read the Python adapter's static config under the GIL.
-        let adapter = crate::py_adapter::build(py, adapter)?;
-        // NOT `home_key_id`: on this path the configured key is the AGENT's (the
-        // actor), and the home rule would hand it the node key. The agent passes
-        // its own; a host that passes none keeps the old default.
-        let key_id = key_id.unwrap_or_else(|| crate::config::DEFAULT_KEY_ID.to_string());
-        let mut cfg = crate::config::ServerConfig::from_home(home, key_id).map_err(py_err)?;
-        // The embedded fold has no CLI; the environment is its switch
-        // (`CIRIS_DIAGNOSTICS=1`, CIRISServer#549/#550).
-        cfg.diagnostics = crate::diag::arm(false);
-        tracing::info!(
-            key_id = %cfg.key_id,
-            "serve_with_python_adapter: config resolved — entering the blocking serve \
-             (next log lines come from compose)"
-        );
-        // Release the GIL while the (blocking) server runs so the adapter's
-        // start/stop hooks can re-acquire it on their blocking threads.
-        // catch_unwind (#264): a rust panic here crosses pyo3 as PanicException —
-        // a BaseException the agent fold's `except Exception` does NOT catch, so
-        // the fold thread dies silently and 4243 never binds with zero log output.
-        // Convert to a normal RuntimeError the fold catches + logs as node_error.
-        py.detach(|| {
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                rt_block_on_reentrant(crate::serve_with_adapter(cfg, adapter))
-            }))
-            .unwrap_or_else(|p| {
-                // #264 must-have 3: the hook captured location + backtrace —
-                // attach it so the Python-side error names file:line.
-                Err(pyo3::exceptions::PyRuntimeError::new_err(format!(
-                    "serve_with_python_adapter panicked: {}{}",
-                    panic_message(&p),
-                    last_panic_detail()
-                )))
-            })
-        })
-    }
-
-    /// `ciris_server.start_federation_delivery(cadence_seconds=None,
-    /// announce_logger=True)` — CIRISServer#205 (subsuming #204). The ONE entry a
-    /// bare AGENT calls AFTER its embedded edge is up (`init_edge_runtime`) so the
-    /// edge actually DELIVERS its CEG traces to the canonical mesh.
-    ///
-    /// It drives the SAME delivery machinery ciris-server's compose node runs, but
-    /// against the in-process embedded handles rather than a freshly-composed node:
-    /// grabs `current_rust_engine()` + `current_edge()`, ROOTS the baked canonical
-    /// key_ids for reachability (reading their transport hints — subsumes #204),
-    /// starts the `ReplicationRuntime` + the reconcile loop, and subscribes the
-    /// announce logger. Returns the number of admitted canonical targets rooted.
-    /// Idempotent per process (a second call is a no-op).
-    ///
-    /// It authors NO consent: a canonical only enters the REPLICATION topology
-    /// once an owner has authored a `consent:replication` grant to it (explicit,
-    /// via `POST /v1/federation/consent`, which the agent wizard calls post-claim
-    /// on owner opt-in). Rooting makes the canonical dialable; it moves nothing
-    /// until that owner consent exists.
-    ///
-    /// The controller + its driving runtime are held in a process static, so the
-    /// caller need not retain the return value for delivery to keep running.
-    /// A clear Python error is raised if the engine or edge is not yet initialized,
-    /// or the embedded edge carries no Reticulum transport.
-    /// Initialize the rust tracing subscriber inside a Python-embedded process
-    /// (stdout, `RUST_LOG`-filtered) — the same `init_tracing` the binary paths
-    /// use. Without this a Python host (e.g. the harness `agent_boot.py`) sees
-    /// NO rust-side logs at all. Idempotent (`try_init` inside — a second call
-    /// is a no-op).
-    /// `log_dir` (CIRISServer#264 ask 5): also attach the `<log_dir>/ciris-server.log`
-    /// daily file sink — the ONE subscriber a Python host installs should carry the
-    /// file layer, because a later `serve_with_python_adapter` cannot retrofit it
-    /// onto an existing subscriber (its `init_tracing_with` falls through, #264).
-    /// `filter` overrides the env filter (e.g. `"info,ciris_edge=debug"`) — on
-    /// Android the host env whitelist can drop `RUST_LOG` before this runs, so an
-    /// explicit arg beats the env round-trip. Both optional; bare call unchanged.
-    /// `set_process_label(label)` — name this node on the host. Sets
-    /// `CIRIS_NODE_LABEL` (the node's runtime threads take it when serve starts)
-    /// and names the CALLING thread, which on the host's main thread is the
-    /// process name `ps` / `top` / `pgrep` show (Linux; 15 bytes). Call it
-    /// before serving, e.g. `set_process_label("ciris-agent")` or
-    /// `"ciris-manager"`, so two nodes on one box can be told apart.
-    #[pyfunction]
-    #[pyo3(name = "set_process_label")]
-    fn py_set_process_label(label: String) -> PyResult<String> {
-        // SAFETY: called by the host before it starts the node; no other
-        // thread of ours reads the environment concurrently at that point.
-        unsafe { std::env::set_var("CIRIS_NODE_LABEL", label.trim()) };
-        let applied = crate::node_runtime::label();
-        crate::node_runtime::set_process_name(&applied);
-        tracing::info!(label = %applied, "node label set — this node's threads and process carry it");
-        Ok(applied)
-    }
-
-    #[pyfunction]
-    #[pyo3(name = "init_tracing", signature = (log_dir=None, filter=None, python_logging=false))]
-    fn py_init_tracing(
-        py: Python<'_>,
-        log_dir: Option<String>,
-        filter: Option<String>,
-        python_logging: bool,
-    ) -> PyResult<pyo3::Py<pyo3::types::PyDict>> {
-        use tracing_subscriber::EnvFilter;
-        let filter = filter
-            .map(EnvFilter::new)
-            .or_else(|| EnvFilter::try_from_default_env().ok())
-            .unwrap_or_else(|| EnvFilter::new("info"));
-        install_panic_capture();
-        // #279 ask 1: route through the reload-handle installer, so a LATER call
-        // with a log_dir retrofits the file sink onto the live subscriber (the
-        // old try_init lost that race silently — the 0-byte dated log on every
-        // Android boot). Return the verdict so the host detects a dark sink at
-        // t=0: {"fresh_subscriber", "file_layer_attached", "first_write_ok",
-        // "log_path"}. Existing callers that ignore the return are unchanged.
-        // `python_logging=True`: the node's lines become records on the
-        // `ciris_node.<crate>` loggers, written by the host's own handlers —
-        // one file, one rotation (`py_log_sink`). `log_dir` is then unused.
-        let status = crate::install_or_reattach_tracing(
-            log_dir.map(std::path::PathBuf::from).as_deref(),
-            filter,
-            python_logging,
-        );
-        let d = pyo3::types::PyDict::new(py);
-        d.set_item("fresh_subscriber", status.fresh_subscriber)?;
-        d.set_item("file_layer_attached", status.file_layer_attached)?;
-        d.set_item("first_write_ok", status.first_write_ok)?;
-        d.set_item("log_path", status.log_path)?;
-        d.set_item(
-            "sink",
-            if python_logging {
-                "python_logging"
-            } else {
-                "file"
-            },
-        )?;
-        Ok(d.into())
-    }
-
-    /// **Provision this node's own federation identity** (CC 3.4.7.3) — mint
-    /// `<alias>-node` and register it as `identity_type = node`. Returns the
-    /// registered `key_id`.
-    ///
-    /// CALL THIS AFTER BUILDING THE ENGINE AND BEFORE `init_edge_runtime(...,
-    /// use_node_identity=True)`. Edge resolves the node key by `open_existing`
-    /// and refuses when it is absent (CIRISEdge#541) — correct, because a key
-    /// edge minted would be registered by no directory and owner-bound by
-    /// nobody. In the embedded fold edge inits before CIRISServer's compose
-    /// folds on, so without this call a first boot has nothing to open.
-    ///
-    /// No key material crosses this boundary: a `key_id` comes back, the signer
-    /// stays in Rust. Same property `resolve_user_signer` and
-    /// `ConsentGrantOptions::author_signer` hold.
-    ///
-    /// Idempotent — every boot after the first re-opens and re-registers to the
-    /// same row, so it is safe to call unconditionally.
-    #[pyfunction]
-    #[pyo3(name = "provision_node_identity", signature = (keystore_alias, identity_dir, actor_key_id=None))]
-    fn py_provision_node_identity(
-        py: Python<'_>,
-        keystore_alias: String,
-        identity_dir: String,
-        actor_key_id: Option<String>,
-    ) -> PyResult<String> {
-        py.detach(move || {
-            let engine = ciris_persist::ffi::pyo3::current_rust_engine().ok_or_else(|| {
-                pyo3::exceptions::PyRuntimeError::new_err(
-                    "provision_node_identity: no in-process persist Engine — build the \
-                     Engine before provisioning the node identity",
-                )
-            })?;
-            let dir = std::path::PathBuf::from(identity_dir);
-            // This runs BEFORE federation delivery is started, so there is no
-            // held runtime to borrow — and the calling thread may carry an
-            // ambient tokio context through pyo3, where `Runtime::new()` panics
-            // `Cannot start a runtime from within a runtime` (#264). Same shield
-            // as the serve entry: when a handle is current, hop to a fresh OS
-            // thread that has none.
-            let work = move || -> anyhow::Result<String> {
-                let rt = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()?;
-                rt.block_on(crate::node_key::provision_node_identity(
-                    &engine,
-                    &keystore_alias,
-                    &dir,
-                    actor_key_id.as_deref(),
-                ))
-            };
-            let out = if tokio::runtime::Handle::try_current().is_ok() {
-                std::thread::Builder::new()
-                    .name("ciris-provision-node".into())
-                    .spawn(work)
-                    .map_err(|e| {
-                        pyo3::exceptions::PyRuntimeError::new_err(format!(
-                            "spawn provisioning thread: {e}"
-                        ))
-                    })?
-                    .join()
-                    .map_err(|_| {
-                        pyo3::exceptions::PyRuntimeError::new_err(
-                            "provision_node_identity: worker thread panicked",
-                        )
-                    })?
-            } else {
-                work()
-            };
-            out.map_err(py_err)
-        })
-    }
-
-    #[pyfunction]
-    /// `ciris_server.sign_object(path, label="")` — hybrid-sign any file with
-    /// this node's key. Returns the detached signature document as a JSON
-    /// string; writes NOTHING to the graph.
-    ///
-    /// For the research harness: `tools/qa_runner/server.py` writes the full
-    /// trace — components, prompts, the reasoning under test — to
-    /// `trace_{task}_{hash}.json`, and that file is deliberately NOT a CEG
-    /// trace. The CEG carries the structural summary; the dump carries the
-    /// material a reviewer needs and a subject may not want federated. Signing
-    /// makes it attestable without replicating it.
-    ///
-    /// `label` rides INSIDE the signed manifest, so a dump cannot be relabelled
-    /// after the fact — put the run id and arm there. For a campaign with hidden
-    /// and visible arms that is the property that matters most.
-    ///
-    /// It signs BYTES and claims only: this key saw exactly these bytes at this
-    /// instant. Not that the artifact is true, complete, or conformant.
-    /// Provenance, not warrant.
-    ///
-    /// Verify with `ciris_server.verify_object(path, signature_json)`.
-    #[pyo3(name = "sign_object", signature = (path, label = ""))]
-    fn py_sign_object(py: Python<'_>, path: String, label: &str) -> PyResult<String> {
-        let label = label.to_owned();
-        py.detach(move || {
-            let engine = ciris_persist::ffi::pyo3::current_rust_engine().ok_or_else(|| {
-                pyo3::exceptions::PyRuntimeError::new_err(
-                    "sign_object: no in-process persist Engine",
-                )
-            })?;
-            let (rt, _c) = crate::federation_delivery::held().ok_or_else(|| {
-                pyo3::exceptions::PyRuntimeError::new_err(
-                    "sign_object: federation delivery not started",
-                )
-            })?;
-            let bytes = std::fs::read(&path).map_err(|e| {
-                pyo3::exceptions::PyRuntimeError::new_err(format!("sign_object: read {path}: {e}"))
-            })?;
-            let doc = rt
-                .block_on(crate::sign_object::sign_object_bytes(
-                    &engine, &bytes, &label,
-                ))
-                .map_err(py_err)?;
-            serde_json::to_string(&doc).map_err(py_err)
-        })
-    }
-
-    #[pyfunction]
-    /// `ciris_server.verify_object(path, signature_json)` — does this signature
-    /// document cover exactly these bytes, and does it verify against the named
-    /// key's REGISTERED pubkeys?
-    ///
-    /// `False` is an honest mismatch (the artifact changed, or the signature is
-    /// bad). An exception means the check could not be PERFORMED — a verifier
-    /// that cannot tell "forged" from "I could not look" admits both.
-    #[pyo3(name = "verify_object", signature = (path, signature_json))]
-    fn py_verify_object(py: Python<'_>, path: String, signature_json: String) -> PyResult<bool> {
-        py.detach(move || {
-            let engine = ciris_persist::ffi::pyo3::current_rust_engine().ok_or_else(|| {
-                pyo3::exceptions::PyRuntimeError::new_err(
-                    "verify_object: no in-process persist Engine",
-                )
-            })?;
-            let (rt, _c) = crate::federation_delivery::held().ok_or_else(|| {
-                pyo3::exceptions::PyRuntimeError::new_err(
-                    "verify_object: federation delivery not started",
-                )
-            })?;
-            let bytes = std::fs::read(&path).map_err(|e| {
-                pyo3::exceptions::PyRuntimeError::new_err(format!(
-                    "verify_object: read {path}: {e}"
-                ))
-            })?;
-            let doc: serde_json::Value = serde_json::from_str(&signature_json).map_err(|e| {
-                pyo3::exceptions::PyRuntimeError::new_err(format!(
-                    "verify_object: bad signature json: {e}"
-                ))
-            })?;
-            rt.block_on(crate::sign_object::verify_object_bytes(
-                &engine, &bytes, &doc,
-            ))
-            .map_err(py_err)
-        })
-    }
-
-    #[pyfunction]
-    /// `ciris_server.mint_location_proof(latitude, longitude, resolution=None)`
-    /// — mint, sign and store this node's H3 `location_proof`. Returns the
-    /// signed proof as JSON.
-    ///
-    /// **This exists because the agent cannot do it.** Minting an H3 cell in
-    /// Python needs the `h3` package, which publishes no Android wheel and is a
-    /// C extension, so Chaquopy cannot load it. `ciris-server` ships Android
-    /// wheels for all three ABIs and persist already implements H3 — including
-    /// the resolution bound (CIRISServer#341).
-    ///
-    /// `resolution` omitted ⇒ this build's default, read from persist's
-    /// `MAX_LOCATION_PROOF_RESOLUTION`. Do not restate the bound; a caller that
-    /// hardcodes 7 has made a copy that can silently disagree with the
-    /// substrate. Read it from `consent_disclosure()["location"]["max_resolution"]`
-    /// if you need to display it, and pass `None` if you just want the default.
-    ///
-    /// Anything finer than the bound is refused by `validate_location_cell` —
-    /// the substrate is the second line of defence after client UI gating, so a
-    /// producer cannot over-share precise location even when the client fails.
-    #[pyo3(name = "mint_location_proof", signature = (latitude, longitude, resolution = None))]
-    fn py_mint_location_proof(
-        py: Python<'_>,
-        latitude: f64,
-        longitude: f64,
-        resolution: Option<u8>,
-    ) -> PyResult<String> {
-        py.detach(|| {
-            let engine = ciris_persist::ffi::pyo3::current_rust_engine().ok_or_else(|| {
-                pyo3::exceptions::PyRuntimeError::new_err(
-                    "mint_location_proof: no in-process persist Engine",
-                )
-            })?;
-            let (rt, _c) = crate::federation_delivery::held().ok_or_else(|| {
-                pyo3::exceptions::PyRuntimeError::new_err(
-                    "mint_location_proof: federation delivery not started",
-                )
-            })?;
-            rt.block_on(crate::location::mint_location_proof(
-                &engine, latitude, longitude, resolution,
-            ))
-            .map_err(py_err)
-        })
-    }
-
-    #[pyfunction]
-    /// `ciris_server.consent_disclosure()` — **the copy a setup wizard SHOWS the
-    /// operator**, as JSON, single-sourced from the substrate.
-    ///
-    /// Render this; do not compose your own. It carries the two grants and which
-    /// is optional, the three costs of declining `analyze`, and the announce
-    /// requirement. Every time something here was restated instead of read it
-    /// forked — the harness restated the prefixes and hid a dead trace plane for
-    /// eight releases; a docstring restated the consent route and sent an in-fold
-    /// wizard to a 404.
-    ///
-    /// Shape: `{grants: [{id, required, title, permits, dimension, …}],
-    /// independent, declining_analyze: {allowed, summary, costs: [..]},
-    /// announce_requirement}`.
-    #[pyo3(name = "consent_disclosure")]
-    fn py_consent_disclosure() -> String {
-        crate::peer::consent_disclosure_json()
-    }
-
-    #[pyfunction]
-    /// `ciris_server.default_attestation_prefixes()` — the PRODUCTION default
-    /// replication-grant prefix set, as the server itself computes it.
-    ///
-    /// Exists so the harness can exercise the DEFAULT rather than restate it.
-    /// mesh-repro used to pass `["trace:","capacity:"]` explicitly and log
-    /// `scope=trace:,capacity:` from a hardcoded string, so it never exercised
-    /// the default and its log asserted a value it had not read. The default was
-    /// `["capacity:"]` for that entire period: every trace row stayed
-    /// (cohort_scope=self, tier=local), and ZERO traces reached the production
-    /// canonical from any node while the harness ran green.
-    #[pyo3(name = "default_attestation_prefixes")]
-    fn py_default_attestation_prefixes() -> Vec<String> {
-        crate::peer::default_attestation_prefixes()
-    }
-
-    #[pyfunction]
-    /// `ciris_server.author_federation_consent(peer_key_id, attestation_prefixes=None)`
-    /// — author a replication grant to one peer, in-process.
-    ///
-    /// **This is the fold's production consent path**, not a test hook. The
-    /// embedded agent boots through `start_and_hold`, which mounts NO HTTP
-    /// router, so `POST /v1/federation/consent` (and every other owner-gated
-    /// route) 404s there by construction — those are mounted in
-    /// `serve_with_adapter`, the compose path. A wizard running inside the fold
-    /// must call this.
-    ///
-    /// Authorised by the node being CLAIMED — a ROOT owner exists to consent for
-    /// — rather than by an HTTP session the fold cannot have. Unclaimed nodes are
-    /// refused unless `CIRIS_TESTING_MODE=true`.
-    ///
-    /// `attestation_prefixes` omitted ⇒ this build's production default.
-    ///
-    /// **There are TWO consents, and they are different edges.**
-    ///
-    /// | | grant | what it permits |
-    /// |---|---|---|
-    /// | send traces | `consent:replication:v1` (this call) | the peer may **hold** our traces |
-    /// | be scored | `consent:state:granted:v1` scope `analyze` (`analyze=True`) | the peer may **score** them |
-    ///
-    /// Authoring one implies nothing about the other — different dimension,
-    /// opposite edge direction. `check_capacity_consent_admission` refuses a
-    /// `capacity:*` claim about S from P unless a live `analyze` consent S → P
-    /// sits in **P's own** corpus.
-    ///
-    /// **You MAY send traces without consenting to be analyzed.** It is allowed
-    /// and traces flow. What it costs:
-    ///
-    ///   1. **no reputation** — every `capacity:*` claim about you is refused, so
-    ///      none can ever exist;
-    ///   2. **no capability-gated streams or services** — anything requiring a
-    ///      third-party capability attestation is closed to you, because you have
-    ///      none;
-    ///   3. **some peers may refuse to interact with you at all.**
-    ///
-    /// Default `False` matches `POST /v1/federation/consent` and CC's
-    /// explicit-never-implied posture. Omitting it logs a WARN naming all three
-    /// costs, because on the production mesh 240 peers reached that state by
-    /// silence rather than by choice.
-    #[pyo3(name = "author_federation_consent", signature = (peer_key_id, attestation_prefixes = None, analyze = false))]
-    fn py_author_federation_consent(
-        py: Python<'_>,
-        peer_key_id: String,
-        attestation_prefixes: Option<Vec<String>>,
-        analyze: bool,
-    ) -> PyResult<String> {
-        // Omitting the prefixes means "whatever this build ships as the
-        // production default" — NOT a fixed list. A caller with its own policy
-        // passes one; a caller without one must not have to restate ours, because
-        // a restated default is a default that can silently diverge. mesh-repro
-        // passed ["trace:","capacity:"] as a literal and stayed green for eight
-        // releases while production shipped ["capacity:"] and moved zero traces.
-        //
-        // Peer selection is deliberately NOT part of this call. Who to consent to
-        // is the agent's policy — "canonicals blessed by a trust root I trust",
-        // "medical providers my providers trust" — and it changes per deployment.
-        // Enumerate with `engine.list_canonical_servers()` or any other predicate,
-        // filter on your own terms, then call this per peer.
-        let attestation_prefixes =
-            attestation_prefixes.unwrap_or_else(crate::peer::default_attestation_prefixes);
-        py.detach(|| {
-            // The fold's consent path. Refuses on an unclaimed node (no ROOT
-            // owner to consent for) unless CIRIS_TESTING_MODE — see
-            // federation_delivery::author_consent_embedded.
-            crate::federation_delivery::author_consent_embedded(
-                &peer_key_id,
-                &attestation_prefixes,
-                analyze,
-            )
-            .map_err(py_err)
-        })
-    }
-
-    /// Author the trace CAPTURE grant (`consent:community_trust:v1`) as the
-    /// node's OWNER — about this node, naming node, owner and agent, signed by
-    /// the owner's pen. Returns the attestation id, or `None` when the owner's
-    /// pen is not reachable (the grant is deferred, never machine-written).
-    #[pyfunction]
-    #[pyo3(name = "author_community_trust")]
-    pub fn author_community_trust_py(py: Python<'_>) -> PyResult<Option<String>> {
-        py.detach(|| crate::federation_delivery::author_community_trust_embedded().map_err(py_err))
-    }
-
-    #[pyfunction]
-    #[pyo3(
-        name = "start_federation_delivery",
-        signature = (cadence_seconds=None, announce_logger=true, worker_threads=None)
-    )]
-    fn py_start_federation_delivery(
-        py: Python<'_>,
-        cadence_seconds: Option<u64>,
-        announce_logger: bool,
-        worker_threads: Option<usize>,
-    ) -> PyResult<u64> {
-        // See `serve_with_python_adapter`: set before the delivery runtime is
-        // built (CIRISServer#577).
-        if worker_threads.is_some() {
-            crate::node_runtime::set_worker_override(worker_threads);
-        }
-        // Release the GIL: the controller bring-up awaits async engine/edge I/O on
-        // its own runtime and the spawned scheduler tasks run detached afterwards.
-        let count = py.detach(|| {
-            crate::federation_delivery::start_and_hold(cadence_seconds, announce_logger)
-                .map_err(py_err)
-        })?;
-        Ok(count as u64)
-    }
-
-    /// `ciris_server.reprime_federation_delivery(cadence_seconds=None,
-    /// announce_logger=True)` — re-drive the canonical delivery prime on a
-    /// post-restart re-serve (CIRISServer#288). Unlike `start_federation_delivery`
-    /// (which no-ops once started), this re-roots canonical as a KEX'd delivery
-    /// peer against the CURRENT embedded handles on the held runtime, so the
-    /// mobile fold's in-process restart re-establishes `peer_count_canonical`
-    /// instead of leaving the sealed trace with no peer to sail to. Idempotent;
-    /// safe every restart. Returns the re-seeded canonical target count.
-    #[pyfunction]
-    #[pyo3(name = "reprime_federation_delivery", signature = (cadence_seconds=None, announce_logger=true))]
-    fn py_reprime_federation_delivery(
-        py: Python<'_>,
-        cadence_seconds: Option<u64>,
-        announce_logger: bool,
-    ) -> PyResult<u64> {
-        let count = py.detach(|| {
-            crate::federation_delivery::reprime_and_hold(cadence_seconds, announce_logger)
-                .map_err(py_err)
-        })?;
-        Ok(count as u64)
-    }
-
-    /// `ciris_server.delivery_status()` (CIRISServer#294) — a one-shot JSON
-    /// snapshot of federation-delivery state so "why isn't the trace sailing for
-    /// peer X?" is one query, not log archaeology: `{delivery_started, edge_up,
-    /// node_key_id, transport_present, canonical_targets, peers:[{key_id,
-    /// knows_peer, kex_present, deliverable}]}`. `knows_peer=false` ⇒ never primed;
-    /// `deliverable=true` but no delivery ⇒ driver-layer frame loss (grep the log
-    /// for the edge FramesDropped WARN, leviculum#25). In-process only, never over
-    /// the wire; GIL released.
-    /// `ciris_server.test_anchor_compiled() -> bool`: whether THIS extension was
-    /// built with the `test-anchor` feature — the synthetic trust root,
-    /// `CIRIS_TEST_GENESIS_BUNDLE`, `CIRIS_TEST_NO_CEREMONY`,
-    /// `CIRIS_TEST_BLESS_CANONICAL` and `CIRIS_TEST_CANONICAL_DIAL` are honoured
-    /// only there. A runner that must boot the embedded node INSIDE a test-anchor
-    /// mesh (the CSD-129 agent step, `harness/native halt_agent`) asks this
-    /// instead of scanning the .so for strings; the PyPI wheel answers `false`.
-    #[pyfunction]
-    #[pyo3(name = "test_anchor_compiled")]
-    fn py_test_anchor_compiled() -> bool {
-        cfg!(feature = "test-anchor")
-    }
-
-    #[pyfunction]
-    #[pyo3(name = "delivery_status")]
-    fn py_delivery_status(py: Python<'_>) -> String {
-        py.detach(crate::federation_delivery::delivery_status_json)
-    }
-
-    /// The receipt: what this node authored, against what each canonical says
-    /// it holds ([`crate::trace_receipt::delivery_receipt`]). Read once at the
-    /// end of a run — it makes an HTTP round-trip per canonical, which is why
-    /// it is not part of `delivery_status()`.
-    #[pyfunction]
-    #[pyo3(name = "delivery_receipt", signature = (agent_id_hash=None))]
-    fn py_delivery_receipt(py: Python<'_>, agent_id_hash: Option<String>) -> String {
-        py.detach(move || crate::federation_delivery::delivery_receipt_json(agent_id_hash))
-    }
-
-    /// `ciris_server.node_state(self_key_id=None, root_key_id=None, now=None,
-    /// sla_seconds=None)` — **CIRISServer#356: how is this node?**, as a JSON
-    /// string. Read-only on every arm; it writes NOTHING and may be polled at
-    /// any rate.
-    ///
-    /// # This is the COMPOSED view, and it has four halves
-    ///
-    /// | half | source | question |
-    /// |---|---|---|
-    /// | `node` | persist `Engine.node_state_json()` | *how is this node* — trust root + drill freshness, key standing, quarantine, consent SLA, peer quota |
-    /// | `carriage` / `receive` | edge `metrics_snapshot()` | *did anything move, and if not, what stopped it* — the withhold ledger, apply refusals |
-    /// | `trace_plane` | persist `Engine.storage_summary()` | **#369** *is the plane this node exists to receive on alive* — `last_admitted_at`, banded `live` / `quiet` / `dark` |
-    /// | `ingest` | this process's HTTP admission gate | **#370** *is the gate working overtime* — the refusal rate, the DISTINCT signers behind it, and who they are |
-    ///
-    /// `trace_plane` and `ingest` are read together. A `dark` plane beside
-    /// `stuck_producer` is a producer being correctly refused and unable to
-    /// self-correct (the 2026-08-05 condition); a `dark` plane beside `clean` or
-    /// `not_exercised` means nothing is reaching this node at all. Different
-    /// faults, different owners, same colour on the roll-up.
-    ///
-    /// Persist's `Engine.node_state_json()` is ONE HALF of this, not a
-    /// competitor to it: this call carries that value verbatim under `node` and
-    /// re-derives none of its bands.
-    ///
-    /// # Every zero names its own cause
-    ///
-    /// `withholds_total: 0` is three different facts and they carry three
-    /// different `carriage.standing` tokens: `unreadable` (the counters could
-    /// not be read), `not_exercised` (no replication round has finished, so the
-    /// ledger has never been written to), and `idle` (rounds finished and there
-    /// was nothing to send). Branch on the token, never on the count. The same
-    /// discipline holds for `receive.standing`, for `trust_root.drill`
-    /// (`never_drilled` vs `stale` — persist bands both red on purpose), and
-    /// for `peer_quota` (`no_quota` / `not_exercised` / `clean`).
-    ///
-    /// It holds hardest on the two readings added by the 2026-08-05 RCA.
-    /// `trace_plane.standing` separates `unreadable` (the corpus could not be
-    /// asked) from `never_admitted` (it was asked and holds nothing) from `dark`
-    /// (it holds traces and none is recent) — three different facts that a bare
-    /// `last_admitted_at` renders identically. `ingest.standing` does the same
-    /// for a refusal count, and adds the inverse rule: a LARGE number of
-    /// individually-correct refusals must name its cause too, which is why
-    /// `stuck_producer` (sustained, small stable signer set) is a different
-    /// token from `background` (churn) and from `unattributed` (refusals that
-    /// failed before there was an identity to record — `distinct_signers == 0`
-    /// is a state, not a small identity set).
-    ///
-    /// # A missing edge is a READING, not an exception
-    ///
-    /// If the in-process Edge is not up, this still returns: `sources.edge_metrics`
-    /// reads `present: false` with the reason, and the carriage/receive halves
-    /// read `unavailable`. An exception is raised only when there is no persist
-    /// engine or the delivery runtime has not started — i.e. when there is
-    /// nothing to compose at all.
-    ///
-    /// The same holds for `ingest`: a process that has not mounted the HTTP
-    /// ingest route has no admission gate to have refused anything, so
-    /// `ingest.standing` is `unreadable` and `sources.ingest_refusals.present`
-    /// is `false`. That is a statement about this process, not a fault — and it
-    /// is deliberately not `clean`, because a gate that was never asked and a
-    /// gate that refused nothing are different facts.
-    ///
-    /// # The return is a TRUTHY Python string on every arm
-    ///
-    /// A node whose every signal reads red still returns a non-empty `str`.
-    /// `json.loads` it and read `["band"]` and `["unknown"]`. Strings are
-    /// `{id, text}` pairs — resolve the `id`, and mark the `text` as a fallback
-    /// (`source_locale` says what it falls back TO).
-    ///
-    /// **Report it; never gate on it.** A red `band` can mean nothing worse
-    /// than a stale kill-switch drill, which is a trust signal and explicitly
-    /// not a functionality gate.
-    #[pyfunction]
-    #[pyo3(name = "node_state", signature = (self_key_id=None, root_key_id=None, now=None, sla_seconds=None))]
-    fn py_node_state(
-        py: Python<'_>,
-        self_key_id: Option<String>,
-        root_key_id: Option<String>,
-        now: Option<String>,
-        sla_seconds: Option<u64>,
-    ) -> PyResult<String> {
-        let now = match now.as_deref() {
-            None => None,
-            Some(s) => Some(
-                chrono::DateTime::parse_from_rfc3339(s)
-                    .map(|t| t.with_timezone(&chrono::Utc))
-                    .map_err(|e| {
-                        pyo3::exceptions::PyValueError::new_err(format!(
-                            "node_state: bad `now` (RFC 3339): {e}"
-                        ))
-                    })?,
-            ),
-        };
-        let opts = crate::operator_surface::OperatorStateOptions {
-            self_key_id,
-            root_key_id,
-            now,
-            sla_seconds,
-        };
-        py.detach(move || crate::operator_surface::node_state_json(&opts).map_err(py_err))
-    }
-
-    /// **CIRISConstitution#46 — read the RESOLVED `analyze` stance** (CIRISServer#331
-    /// ask 2). Read-only: this NEVER authors.
-    ///
-    /// Returns one of `"granted"` / `"revoked"` / `"expired"` / `"unspecified"` —
-    /// the verdict of persist's ONE canonical scoped fold
-    /// (`resolve_scoped_consent`: latest-wins by `asserted_at`, expiry-aware, a
-    /// grant must name its scope exactly, a scope-less revocation is blanket).
-    ///
-    /// It exists because the agent's drift detector could resolve replication
-    /// through `list_consent_peers` (a projection) but had to report the analyze
-    /// stance as UNKNOWN — no py surface reached the fold. Reporting "unknown"
-    /// was the right call over guessing, and this closes the gap so the detector's
-    /// "aligned" verdict is complete rather than two-thirds.
-    ///
-    /// Callers MUST key off this, never off row existence: a `consent:state:granted`
-    /// row that folds to `unspecified` (wrong scope shape, wrong tier, superseded)
-    /// reads as consented while the gate still refuses — the silent-false this arc
-    /// keeps curing.
-    ///
-    /// `attester_key_id` is the party that would author `capacity:*` ABOUT
-    /// `subject_key_id`. The consent is the REVERSE edge (subject → attester), so
-    /// mind the direction: passing them swapped resolves a different question and
-    /// will answer `unspecified` for a perfectly consented pair.
-    #[pyfunction]
-    #[pyo3(name = "analyze_consent_stance", signature = (attester_key_id, subject_key_id=None))]
-    fn py_analyze_consent_stance(
-        py: Python<'_>,
-        attester_key_id: String,
-        subject_key_id: Option<String>,
-    ) -> PyResult<String> {
-        py.detach(|| {
-            crate::federation_delivery::analyze_consent_stance(
-                &attester_key_id,
-                subject_key_id.as_deref(),
-            )
-            .map_err(py_err)
-        })
-    }
-
-    /// In-process accessor for the first-run ownership claim PIN (CIRISServer#277).
-    ///
-    /// On the agent-embedded (fold) topology the embedding process IS the console:
-    /// it launched the node in-process via `serve_with_python_adapter`, so it is
-    /// the party the console-only claim PIN is minted for. But on Android the
-    /// banner may never become observable bytes (0-byte rust file sink at compose;
-    /// nothing in logcat or `<home>/logs/*`), so log-scrape capture is unreliable.
-    /// `compose` stashes the PIN in memory the instant it is minted; this returns
-    /// it directly — deterministic capture with no wire exposure.
-    ///
-    /// Returns the PIN string on a fresh, UNCLAIMED first-run, or `None` once the
-    /// node has a ROOT owner (no PIN minted) — or if called before compose has
-    /// minted it (the host should poll). Non-consuming: safe to call repeatedly
-    /// and to retry the claim; the value lives only for this process.
-    /// `ciris_server.resolve_bearer(token) -> dict | None` — **is this token
-    /// valid, and who is it?** (CIRISAgent#1029 / CIRISServer#396.)
-    ///
-    /// The one binding that retires an entire parallel auth implementation. Every
-    /// mechanism this node supports — password login, Google native `id_token`,
-    /// Apple native `id_token`, the OAuth callback, and the delegated device-grant
-    /// — funnels through a single `issue_session_token(wa_id)`, so a single
-    /// VERIFIER answers for all of them, and for whatever is added next.
-    ///
-    /// # Why this had to exist
-    ///
-    /// The brain and the node minted disjoint token families and neither verified
-    /// the other's, so proxying `/v1/auth/login` to the node succeeded and then the
-    /// very next brain call refused the token it had just been handed. The only
-    /// alternative was the brain calling `/v1/auth/me` over loopback on every
-    /// authenticated request — a round trip per call, and a second code path,
-    /// which is the thing being deleted.
-    ///
-    /// # `None` means INVALID, an exception means COULD NOT CHECK
-    ///
-    /// These are different facts and a caller must be able to tell them apart. A
-    /// verifier that cannot distinguish "forged" from "I could not look" admits
-    /// both — so a store outage raises rather than returning `None`, and a
-    /// well-formed-but-unauthentic token returns `None` rather than raising. Do
-    /// NOT collapse the exception into a falsy value at the call site: that turns
-    /// an outage into a silent, total lockout that looks exactly like everyone
-    /// suddenly presenting bad tokens.
-    ///
-    /// # The returned shape
-    ///
-    /// ```python
-    /// {"wa_id": str, "name": str, "role": str, "scopes": [str], "actor": str | None}
-    /// ```
-    ///
-    /// `actor` is the ATTRIBUTION axis and is not decoration: for a delegated
-    /// device-grant the caller wields the OWNER's authority (`wa_id`, `role` and
-    /// `scopes` are the owner's) while every action is attributable to `actor`.
-    /// Logging `wa_id` alone would record the owner as having done something a
-    /// delegate did. `None` for an ordinary session, where principal and actor are
-    /// the same party.
-    ///
-    /// Authority is re-checked on EVERY call — a delegated grant re-verifies its
-    /// `delegates_to` edge is still live, so an owner who revokes it kills the
-    /// bearer immediately rather than at TTL expiry. That is why this is a
-    /// function and not a cache.
-    /// The in-process engine and runtime every #1316 function below runs on.
-    fn agent_rows_rt(
-        what: &str,
-    ) -> PyResult<(
-        std::sync::Arc<ciris_persist::prelude::Engine>,
-        &'static tokio::runtime::Runtime,
-    )> {
-        let engine = ciris_persist::ffi::pyo3::current_rust_engine().ok_or_else(|| {
-            pyo3::exceptions::PyRuntimeError::new_err(format!(
-                "{what}: no in-process persist Engine"
-            ))
-        })?;
-        let (rt, _c) = crate::federation_delivery::held().ok_or_else(|| {
-            pyo3::exceptions::PyRuntimeError::new_err(format!(
-                "{what}: federation delivery not started"
-            ))
-        })?;
-        Ok((engine, rt))
-    }
-
-    /// An [`crate::agent_deferral::AgentRowError`] as a Python exception whose
-    /// message starts with its stable `reason_id` (`<reason_id>: …`):
-    /// `ValueError` for bad input, `PermissionError` for a refusal of authority,
-    /// `RuntimeError` for a store failure (an outage, not a verdict).
-    fn agent_row_err(e: crate::agent_deferral::AgentRowError) -> pyo3::PyErr {
-        use crate::agent_deferral::AgentRowError as E;
-        let msg = e.to_string();
-        match e {
-            E::BadInput(_) | E::UnknownDeferral(_) => pyo3::exceptions::PyValueError::new_err(msg),
-            E::NotSignedIn
-            | E::Delegated
-            | E::ResolverHasNoKey
-            | E::NoIdentity
-            | E::ResponseAlreadyUsed(_)
-            | E::Unauthorized(_)
-            | E::AmendmentDigestMismatch(_) => pyo3::exceptions::PyPermissionError::new_err(msg),
-            E::Store(_) => pyo3::exceptions::PyRuntimeError::new_err(msg),
-        }
-    }
-
-    /// This node's key: the node key on a split home, the engine's otherwise.
-    fn this_node_key(
-        rt: &tokio::runtime::Runtime,
-        engine: &ciris_persist::prelude::Engine,
-    ) -> PyResult<String> {
-        match crate::node_key::wire_identity() {
-            Some(k) => Ok(k.to_owned()),
-            None => rt.block_on(engine.local_derived_key_id()).map_err(py_err),
-        }
-    }
-
-    #[pyfunction]
-    /// `ciris_server.emit_deferral_request(deferral_id, task_id, thought_id,
-    /// reason_digest, domain_hint=None, room_id=None)` → the request's
-    /// `attestation_id` (CIRISAgent#1316). Signs `deferral:request:v1` with the
-    /// agent's occurrence key, about its identity, in `room_id`'s room — or, with
-    /// `room_id=None`, the pair room of the agent and this node's owner.
-    #[pyo3(
-        name = "emit_deferral_request",
-        signature = (deferral_id, task_id, thought_id, reason_digest, domain_hint = None, room_id = None)
-    )]
-    fn py_emit_deferral_request(
-        py: Python<'_>,
-        deferral_id: String,
-        task_id: String,
-        thought_id: String,
-        reason_digest: String,
-        domain_hint: Option<String>,
-        room_id: Option<String>,
-    ) -> PyResult<String> {
-        py.detach(|| {
-            let (engine, rt) = agent_rows_rt("emit_deferral_request")?;
-            let node = this_node_key(rt, &engine)?;
-            let req = crate::agent_deferral::DeferralRequest {
-                deferral_id,
-                task_id,
-                thought_id,
-                reason_digest,
-                domain_hint,
-                room_id,
-            };
-            rt.block_on(crate::agent_deferral::emit_deferral_request(
-                &engine, &node, &req,
-            ))
-            .map_err(agent_row_err)
-        })
-    }
-
-    #[pyfunction]
-    /// `ciris_server.emit_deferral_response(request_id, approved, bearer,
-    /// amendment_digest)` → the
-    /// response's `attestation_id` (CIRISAgent#1316). Signs
-    /// `deferral:response:{approved|rejected}:v1` with the RESOLVER's own pen:
-    /// `bearer` is the resolver's `sess:` token as it reached the agent. Only the
-    /// node's owner (not delegated) has a pen here; anyone else raises
-    /// `PermissionError("deferral.resolver_has_no_key: …")`.
-    #[pyo3(
-        name = "emit_deferral_response",
-        signature = (request_id, approved, bearer = None, amendment_digest = None)
-    )]
-    fn py_emit_deferral_response(
-        py: Python<'_>,
-        request_id: String,
-        approved: bool,
-        bearer: Option<String>,
-        amendment_digest: Option<String>,
-    ) -> PyResult<String> {
-        py.detach(|| {
-            let (engine, rt) = agent_rows_rt("emit_deferral_response")?;
-            let (seed_dir, default_alias) =
-                crate::node_key::held_user_seed_dir().ok_or_else(|| {
-                    pyo3::exceptions::PyRuntimeError::new_err(
-                        "emit_deferral_response: this process registered no owner seed location",
-                    )
-                })?;
-            let alias = crate::active_user_alias(&seed_dir, &default_alias);
-            rt.block_on(crate::agent_deferral::emit_deferral_response(
-                &engine,
-                bearer.as_deref(),
-                &alias,
-                seed_dir,
-                &request_id,
-                approved,
-                amendment_digest.as_deref(),
-            ))
-            .map_err(agent_row_err)
-        })
-    }
-
-    #[pyfunction]
-    /// `ciris_server.emit_identity_amendment(amendment_digest, authorized_by,
-    /// request_id, prev=None)` → the amendment's `attestation_id`
-    /// (CIRISAgent#1316). `prev` places it in the identity profile chain (rc21
-    /// §3): `None` is the BASE link (no `refs.prev`), a row id the amendment it
-    /// follows (`refs: {"prev": id}`, signed; an admitted amendment of this
-    /// agent), or `template:<64 hex>` (a shipped template's derived base, named
-    /// by the template's checksum); anything else is
-    /// `identity_amendment_unauthorized`. Checks
-    /// CC 3.1.5 first: `authorized_by` must be an admitted
-    /// `deferral:response:approved:v1` about this agent, ANSWERING `request_id`
-    /// (this agent's deferral), signed by the node's owner (the seated WA);
-    /// otherwise `PermissionError("identity_amendment_unauthorized: …")`. One
-    /// approval authorises one amendment (`deferral.response_already_used`).
-    #[pyo3(
-        name = "emit_identity_amendment",
-        signature = (amendment_digest, authorized_by, request_id, prev=None)
-    )]
-    fn py_emit_identity_amendment(
-        py: Python<'_>,
-        amendment_digest: String,
-        authorized_by: String,
-        request_id: String,
-        prev: Option<String>,
-    ) -> PyResult<String> {
-        py.detach(|| {
-            let (engine, rt) = agent_rows_rt("emit_identity_amendment")?;
-            let node = this_node_key(rt, &engine)?;
-            rt.block_on(crate::agent_deferral::emit_identity_amendment_after(
-                &engine,
-                &node,
-                &amendment_digest,
-                &authorized_by,
-                &request_id,
-                prev.as_deref(),
-            ))
-            .map_err(agent_row_err)
-        })
-    }
-
-    #[pyfunction]
-    /// `ciris_server.deferral_rows(ids)` → a JSON list, one entry per id: the
-    /// stored row (`attestation_id`, `attestation_type`, `attesting_key_id`,
-    /// `attested_key_id`, `asserted_at`, `attestation_envelope`, …) or `null`
-    /// (CIRISAgent#1316, T7's chain check). Read from this node's own store, not
-    /// through a caller-scoped read.
-    #[pyo3(name = "deferral_rows", signature = (ids))]
-    fn py_deferral_rows(py: Python<'_>, ids: Vec<String>) -> PyResult<String> {
-        py.detach(|| {
-            let (engine, rt) = agent_rows_rt("deferral_rows")?;
-            let rows = rt
-                .block_on(crate::agent_deferral::deferral_rows(&engine, &ids))
-                .map_err(agent_row_err)?;
-            serde_json::to_string(&rows).map_err(py_err)
-        })
-    }
-
-    #[pyfunction]
-    /// `ciris_server.owner_record()` → the node owner's record as JSON, or `None`
-    /// when the node has no ROOT: `{wa_id, name, role, created_at, owner_key_id,
-    /// oauth_provider}` from the founding ROOT WaCert (`auth::session::owner_record`).
-    /// For the agent's `GET /v1/users/{id}` on the node-claimed owner.
-    #[pyo3(name = "owner_record")]
-    fn py_owner_record(py: Python<'_>) -> PyResult<Option<String>> {
-        py.detach(|| {
-            let (engine, rt) = agent_rows_rt("owner_record")?;
-            let node = this_node_key(rt, &engine)?;
-            let rec = rt
-                .block_on(crate::auth::session::owner_record(&engine, &node))
-                .map_err(py_err)?;
-            Ok(rec.map(|v| v.to_string()))
-        })
-    }
-
-    #[pyfunction]
-    #[pyo3(name = "resolve_bearer", signature = (token))]
-    fn py_resolve_bearer(py: Python<'_>, token: String) -> PyResult<Option<pyo3::Py<pyo3::PyAny>>> {
-        let resolved = py.detach(move || {
-            let engine = ciris_persist::ffi::pyo3::current_rust_engine().ok_or_else(|| {
-                pyo3::exceptions::PyRuntimeError::new_err(
-                    "resolve_bearer: no in-process persist Engine — the node is not composed in \
-                     this process, so this CANNOT be read as 'the token is invalid'",
-                )
-            })?;
-            let (rt, _c) = crate::federation_delivery::held().ok_or_else(|| {
-                pyo3::exceptions::PyRuntimeError::new_err(
-                    "resolve_bearer: federation delivery not started — cannot verify, which is \
-                     NOT the same as a bad token",
-                )
-            })?;
-            rt.block_on(crate::auth::session::resolve_bearer(&engine, &token))
-                .map_err(|e| {
-                    // A store failure is an OUTAGE, not a verdict. Raising keeps
-                    // the caller from treating "I could not look" as "forged".
-                    pyo3::exceptions::PyRuntimeError::new_err(format!(
-                        "resolve_bearer: identity store unavailable ({e}) — the token was NOT \
-                         judged; do not treat this as a rejection"
-                    ))
-                })
-        })?;
-        let Some(caller) = resolved else {
-            return Ok(None);
-        };
-        let d = pyo3::types::PyDict::new(py);
-        d.set_item("wa_id", caller.wa_id)?;
-        d.set_item("name", caller.name)?;
-        d.set_item("role", caller.role.as_str())?;
-        // The WIRE form the agent's clients already check — `Permission` is
-        // documented as "preserved verbatim for client compatibility" and serde
-        // is what produces that spelling. Deriving a second string here is how
-        // the two surfaces would come to disagree about what `manage_config` is
-        // called.
-        let scopes: Vec<String> = caller
-            .permissions
-            .iter()
-            .map(|p| {
-                serde_json::to_value(p)
-                    .ok()
-                    .and_then(|v| v.as_str().map(str::to_string))
-                    .unwrap_or_default()
-            })
-            .filter(|s| !s.is_empty())
-            .collect();
-        d.set_item("scopes", scopes)?;
-        d.set_item("actor", caller.actor)?;
-        Ok(Some(d.into()))
-    }
-
-    #[pyfunction]
-    #[pyo3(name = "first_run_claim_pin")]
-    fn py_first_run_claim_pin() -> Option<String> {
-        crate::auth::bootstrap::first_run_claim_pin()
-    }
-
-    /// In-process compose-progress snapshot (CIRISServer#279). Returns a JSON
-    /// string: `{"completed": bool, "current": {"phase", "elapsed_s", "stuck",
-    /// "stuck_warnings"} | null, "history": [{"phase", "ms"}, ...]}`.
-    ///
-    /// On the embedded fold every byte-channel diagnostic can be dark (0-byte
-    /// tracing file sink at compose; rust `eprintln!` dropped under Chaquopy),
-    /// so when compose hangs — serve thread alive, 4243 never binds, no panic —
-    /// the host polls THIS: `current.phase` names the exact seam the boot is
-    /// wedged in, and `stuck` flips true after the watchdog threshold. Cheap,
-    /// callable from any thread, at any time (null `current` before serve).
-    #[pyfunction]
-    #[pyo3(name = "compose_status")]
-    fn py_compose_status() -> String {
-        crate::compose_status::snapshot_json()
-    }
-
-    /// In-process node self-name (CIRISServer#410). Returns a JSON string: the
-    /// wire `node` block (`standing`, `instance_id`, `started_at`, `key_id`,
-    /// `home_id`) plus the LOCAL-ONLY superset — `pid`, the FULL `home` path
-    /// and `bound_addr`. The superset stays in-process because the wire block
-    /// is served on `0.0.0.0` and the home path leaks the OS username; an
-    /// embedding host that owns the process may see all of it. Callable at any
-    /// time from any thread (the instance id mints on first read, so this
-    /// answers even while — or after — compose fails).
-    #[pyfunction]
-    #[pyo3(name = "node_identity")]
-    fn py_node_identity() -> String {
-        crate::node_identity::local_json()
-    }
-
-    /// `ciris_server.shutdown_node(timeout_secs=30.0)` — stop the node started by
-    /// `serve_with_python_adapter` and DON'T return until `:4243` is bindable
-    /// again (CIRISServer#276). The embedded fold's clean-restart primitive:
-    /// detect the port held → `shutdown_node()` → re-serve, mirroring the agent's
-    /// own `:8080` local-shutdown-and-wait. Returns `True` once the port is free
-    /// (or immediately if no node is serving — idempotent), `False` on timeout.
-    /// Blocks with the GIL released; safe to call from the agent's Python thread.
-    #[pyfunction]
-    #[pyo3(name = "shutdown_node", signature = (timeout_secs=30.0))]
-    fn py_shutdown_node(py: Python<'_>, timeout_secs: f64) -> bool {
-        let timeout = std::time::Duration::from_secs_f64(timeout_secs.max(0.0));
-        py.detach(|| crate::node_control::shutdown_node_blocking(timeout))
-    }
-
-    /// `enter_background(deadline_secs)` — the app is going to the background
-    /// (Android `onStop`, iOS `sceneDidEnterBackground`). No periodic loop
-    /// starts a new pass, and the call waits up to `deadline_secs` for the
-    /// passes already running to finish (`node_lifecycle`). Call it inside the
-    /// time the OS grants — on iOS inside `beginBackgroundTask`, ending the task
-    /// when this returns. Returns `{"drained", "still_in_pass", "waited_ms",
-    /// "transport_suspended"}`. Idempotent.
-    #[pyfunction]
-    #[pyo3(name = "enter_background", signature = (deadline_secs=5.0))]
-    fn py_enter_background(
-        py: Python<'_>,
-        deadline_secs: f64,
-    ) -> PyResult<pyo3::Py<pyo3::types::PyDict>> {
-        let deadline = std::time::Duration::from_secs_f64(deadline_secs.max(0.0));
-        let r = py.detach(|| crate::node_lifecycle::enter_background(deadline));
-        let d = pyo3::types::PyDict::new(py);
-        d.set_item("drained", r.drained)?;
-        d.set_item("still_in_pass", r.still_in_pass)?;
-        d.set_item("waited_ms", r.waited.as_millis() as u64)?;
-        d.set_item("transport_suspended", r.transport_suspended)?;
-        Ok(d.into())
-    }
-
-    /// `enter_foreground()` — the app is in use again. Every paused loop runs
-    /// its overdue catch-up pass at once. Idempotent.
-    #[pyfunction]
-    #[pyo3(name = "enter_foreground")]
-    fn py_enter_foreground() {
-        crate::node_lifecycle::enter_foreground();
-    }
-
-    // ── Substrate re-export (the one-wheel surface, CIRISServer#4) ───────────
-    // The agent consumes the substrate as the SINGLE `ciris-server` wheel and
-    // drops its standalone ciris_persist / ciris_edge wheels. Re-hosting the
-    // substrate `#[pyclass]`es into THIS module means one `.so` = one PyO3 type
-    // registry: the persist `Engine` PyObject the agent hands to edge's
-    // `init_edge_runtime` is the SAME registered type both crates see, so the
-    // CIRISPersist#109 cross-wheel type-identity bug class cannot occur.
-    //
-    // MECHANISM NOTE (load-bearing — see FSD/ONE_WHEEL_REEXPORT.md): each substrate
-    // crate exposes a `pub fn register(m)` (the lens-core pattern) that its own
-    // standalone `#[pymodule]` delegates to. We call the SAME `register` here, so
-    // THIS module re-hosts the crate's FULL PyO3 surface — pyclasses, exception
-    // types, AND the free `#[pyfunction]`s — into one `.so` / one type registry.
-    // Both hooks now ship in our pinned substrate: persist v10 (CIRISPersist#231)
-    // exposes `reset_engine`; edge v7.0.2 (CIRISEdge#199, restoring the v4.3.1 hook
-    // that regressed in the v7.x line) exposes `init_edge_runtime`. So the agent
-    // re-hosts the FULL persist+edge surface from the single `ciris-server` wheel
-    // and can drop its standalone `ciris_persist` / `ciris_edge` wheels.
-
-    /// Re-host persist's FULL PyO3 surface via its `pub fn register` (persist v10,
-    /// CIRISPersist#231): the `Engine` pyclass, the typed exception hierarchy, and
-    /// the free `reset_engine`. Covers `from ciris_server import Engine, NotFound,
-    /// reset_engine` and the rest of the agent's persist import sites.
-    fn register_persist(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
-        ciris_persist::ffi::pyo3::register(py, m)
-    }
-
-    /// Re-host edge's FULL PyO3 surface via its `pub fn register` (edge v7.0.2,
-    /// CIRISEdge#199): the `Edge` handle, the session/conformance pyclasses, and
-    /// the free `init_edge_runtime` constructor. The agent can now mint an `Edge`
-    /// from this one wheel — the federated boot no longer needs `ciris_edge`.
-    /// (edge's `register` takes only the module; `_py` is unused but kept to match
-    /// the `add_child_module` build-closure signature.)
-    fn register_edge(_py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
-        ciris_edge::ffi::pyo3::register(m)
-    }
-
-    /// Add a child module to `ciris_server` AND register it in `sys.modules` as
-    /// `ciris_server.<name>` so `from ciris_server.<name> import X` resolves
-    /// (PyO3 submodules aren't auto-importable without the sys.modules entry).
-    fn add_child_module(
-        py: Python<'_>,
-        parent: &Bound<'_, PyModule>,
-        name: &str,
-        build: impl FnOnce(Python<'_>, &Bound<'_, PyModule>) -> PyResult<()>,
-    ) -> PyResult<()> {
-        let child = PyModule::new(py, name)?;
-        build(py, &child)?;
-        parent.add_submodule(&child)?;
-        py.import("sys")?
-            .getattr("modules")?
-            .set_item(format!("ciris_server.{name}"), &child)?;
-        Ok(())
-    }
-
-    /// The compiled abi3 extension. Built by maturin as the in-package submodule
-    /// `ciris_server._native` (`module-name = "ciris_server._native"`), so the
-    /// init symbol is `PyInit__native` and the fn is named `_native`. The
-    /// hand-written `python/ciris_server/__init__.py` does `from ._native import *`,
-    /// so `import ciris_server` still exposes this whole surface — `main`,
-    /// `import_traces`, the re-hosted persist/lens pyclasses (`Engine`,
-    /// `LensClient`, …) and the `ciris_server.persist` / `ciris_server.edge`
-    /// submodules registered below. The composition CIRISAgent embeds is
-    /// unchanged at the import sites; only the .so's in-wheel location moved.
-    #[pymodule]
-    fn _native(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
-        // Belt-and-suspenders alongside the `#[used]` static: a live reference to
-        // the verify-FFI anchor at init, so the fold survives even a linker that
-        // ignores `#[used]` on statics (CIRISServer#232). Cheap XOR-fold; discarded.
-        let _ = std::hint::black_box(ciris_verify_ffi::ciris_verify_ffi_link_anchor());
-        // The embedded agent opens keys (its persist Engine) right after import,
-        // before any serve names a home: pin the keyring tier now (#783).
-        crate::key_tier::apply_apple_store_defaults();
-        crate::key_tier::pin_process_tier_at_import();
-        // Test-anchor builds only: a ceremony-minted genesis bundle named by
-        // CIRIS_TEST_GENESIS_BUNDLE is installed at IMPORT time, so an embedding
-        // agent's own persist `Engine` (built in Python before any serve call)
-        // seeds against it — see `compose::install_test_genesis_bundle`.
-        // tracing is not initialised yet at import, so the WARN inside is
-        // dropped; the one visible witness of the import-time install is this
-        // stderr line (a runner greps it; a production wheel never prints it).
-        #[cfg(feature = "test-anchor")]
-        {
-            crate::compose::install_test_genesis_bundle().map_err(py_err)?;
-            if let Some(path) = std::env::var("CIRIS_TEST_GENESIS_BUNDLE")
-                .ok()
-                .filter(|p| !p.trim().is_empty())
-            {
-                eprintln!(
-                    "ciris_server: TEST-ANCHOR: ceremony-minted genesis bundle installed at import path={path}"
-                );
-            }
-        }
-        m.add_function(wrap_pyfunction!(py_main, m)?)?;
-        m.add_function(wrap_pyfunction!(py_import_traces, m)?)?;
-        m.add_function(wrap_pyfunction!(py_egress_scrub, m)?)?;
-        m.add_function(wrap_pyfunction!(py_serve_with_python_adapter, m)?)?;
-        m.add_function(wrap_pyfunction!(py_start_federation_delivery, m)?)?;
-        m.add_function(wrap_pyfunction!(py_reprime_federation_delivery, m)?)?;
-        m.add_function(wrap_pyfunction!(py_delivery_status, m)?)?;
-        m.add_function(wrap_pyfunction!(py_test_anchor_compiled, m)?)?;
-        m.add_function(wrap_pyfunction!(py_delivery_receipt, m)?)?;
-        m.add_function(wrap_pyfunction!(py_analyze_consent_stance, m)?)?;
-        m.add_function(wrap_pyfunction!(py_node_state, m)?)?;
-        m.add_function(wrap_pyfunction!(py_sign_object, m)?)?;
-        m.add_function(wrap_pyfunction!(py_provision_node_identity, m)?)?;
-        m.add_function(wrap_pyfunction!(py_verify_object, m)?)?;
-        m.add_function(wrap_pyfunction!(py_mint_location_proof, m)?)?;
-        m.add_function(wrap_pyfunction!(py_consent_disclosure, m)?)?;
-        m.add_function(wrap_pyfunction!(py_default_attestation_prefixes, m)?)?;
-        m.add_function(wrap_pyfunction!(py_author_federation_consent, m)?)?;
-        m.add_function(wrap_pyfunction!(author_community_trust_py, m)?)?;
-        let _ = crate::PYTHON_SINK.set(|| {
-            Box::new(crate::py_log_sink::layer::<tracing_subscriber::Registry>())
-                as crate::ErasedFileLayer
-        });
-        m.add_function(wrap_pyfunction!(py_init_tracing, m)?)?;
-        m.add_function(wrap_pyfunction!(py_set_process_label, m)?)?;
-        m.add_function(wrap_pyfunction!(py_resolve_bearer, m)?)?;
-        m.add_function(wrap_pyfunction!(py_emit_deferral_request, m)?)?;
-        m.add_function(wrap_pyfunction!(py_emit_deferral_response, m)?)?;
-        m.add_function(wrap_pyfunction!(py_emit_identity_amendment, m)?)?;
-        m.add_function(wrap_pyfunction!(py_deferral_rows, m)?)?;
-        m.add_function(wrap_pyfunction!(py_owner_record, m)?)?;
-        m.add_function(wrap_pyfunction!(py_first_run_claim_pin, m)?)?;
-        m.add_function(wrap_pyfunction!(py_compose_status, m)?)?;
-        m.add_function(wrap_pyfunction!(py_node_identity, m)?)?;
-        m.add_function(wrap_pyfunction!(py_shutdown_node, m)?)?;
-        m.add_function(wrap_pyfunction!(py_enter_background, m)?)?;
-        m.add_function(wrap_pyfunction!(py_enter_foreground, m)?)?;
-        // Re-export lens-core's Python surface so CIRISAgent can swap
-        // `from ciris_lens_core import LensClient` → `from ciris_server import
-        // LensClient` (drop-in). One wheel bundles the lens slice; registry +
-        // node join the same `register` call as they fold in.
-        ciris_lens_core::ffi::pyo3::register(m)?;
-
-        // Substrate submodules: `ciris_server.persist` / `ciris_server.edge`.
-        add_child_module(py, m, "persist", register_persist)?;
-        add_child_module(py, m, "edge", register_edge)?;
-        // Top-level aliases matching the agent's flat persist imports
-        // (`from ciris_persist import Engine, NotFound` → `from ciris_server
-        // import Engine, NotFound`). One registration, shared type identity.
-        register_persist(py, m)?;
-        // `Edge` at top level too (the agent reaches it as `ciris_edge.Edge`).
-        register_edge(py, m)?;
-
-        // The NodeCode fabric UX handle (CEG §0.10) is realized: the codec lives
-        // in `crate::nodecode` and the node's own code is served (unauthenticated)
-        // at `GET /v1/federation/node-code` (`crate::federation_nodecode`). The
-        // remaining UX handles (trust/consent toggles, membership) fold into the
-        // wheel API the KMP client consumes as their slices land (MISSION §3.4).
-        Ok(())
-    }
-}
 
 #[cfg(test)]
 mod legacy_user_alias_tests {

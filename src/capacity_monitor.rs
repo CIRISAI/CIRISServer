@@ -33,10 +33,16 @@
 //!
 //! **Its own OS thread**, not a tokio task: a read storm starves the runtime's
 //! workers, which is exactly when the monitor must still run.
+//!
+//! **0.6 rev 21**: ported from 0.5. The verdict goes to
+//! [`crate::edge_hooks::report_pressure`], which holds it and feeds rev 20's
+//! [`crate::edge_hooks::PressureSink`]. On edge 47.0.0 no sink is bound (the
+//! mesh has no `set_load_pressure`, `EDGE-47.0.1`), so the verdict is held and
+//! logged; on the 47.0.1 pin `edge_hooks::register_mesh` binds the mesh's
+//! ladder and this monitor drives it unchanged.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 /// How often the host is sampled.
@@ -46,34 +52,7 @@ pub const WINDOW: usize = 5;
 /// How long a level must stay below its threshold before it is left.
 pub const COOLDOWN: Duration = Duration::from_secs(30);
 
-/// How loaded the host is — the value edge's `set_load_pressure` takes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum LoadPressure {
-    /// Within budget: full operation.
-    Normal,
-    /// Over a warning threshold.
-    Warning,
-    /// Over a critical threshold.
-    Critical,
-}
-
-impl LoadPressure {
-    #[must_use]
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Normal => "normal",
-            Self::Warning => "warning",
-            Self::Critical => "critical",
-        }
-    }
-    fn from_u8(v: u8) -> Self {
-        match v {
-            2 => Self::Critical,
-            1 => Self::Warning,
-            _ => Self::Normal,
-        }
-    }
-}
+pub use crate::edge_hooks::LoadPressure;
 
 /// One resource's thresholds, as fractions (1.0 = all of it).
 #[derive(Debug, Clone, Copy)]
@@ -176,24 +155,10 @@ impl Hysteresis {
     }
 }
 
-/// Where the pressure goes — edge's `Edge::set_load_pressure` (agreed with edge
-/// 2026-11-01), through [`crate::edge_hooks`]. Called every sample; cheap.
-pub trait PressureSink: Send + Sync {
-    fn set_load_pressure(&self, p: LoadPressure);
-}
-
-static SINK: RwLock<Option<Arc<dyn PressureSink>>> = RwLock::new(None);
-static CURRENT: AtomicU8 = AtomicU8::new(0);
-
-/// Register the sink the pressure is fed to. A later call replaces it.
-pub fn set_sink(s: Arc<dyn PressureSink>) {
-    *SINK.write().unwrap_or_else(|p| p.into_inner()) = Some(s);
-}
-
-/// The pressure the monitor currently holds.
+/// The pressure the monitor currently holds ([`crate::edge_hooks::current`]).
 #[must_use]
 pub fn current() -> LoadPressure {
-    LoadPressure::from_u8(CURRENT.load(Ordering::Relaxed))
+    crate::edge_hooks::current()
 }
 
 // ── /proc sampling ───────────────────────────────────────────────────────────
@@ -342,11 +307,67 @@ pub fn start() {
     });
 }
 
+/// Smoothing, assessment and hysteresis over raw readings: one sample in,
+/// the held level out, reported to [`crate::edge_hooks::report_pressure`].
+pub struct Monitor {
+    budget: Budget,
+    window: VecDeque<Reading>,
+    hold: Hysteresis,
+}
+
+impl Monitor {
+    #[must_use]
+    pub fn new(budget: Budget, cooldown: Duration) -> Self {
+        Self {
+            budget,
+            window: VecDeque::with_capacity(WINDOW),
+            hold: Hysteresis::new(cooldown),
+        }
+    }
+
+    /// Take one raw reading at `now`: smooth, assess, hold, then report the
+    /// held level (logged on a change, fed to the sink every sample).
+    pub fn feed(&mut self, r: Reading, now: Instant) -> LoadPressure {
+        if self.window.len() == WINDOW {
+            self.window.pop_front();
+        }
+        self.window.push_back(r);
+        let smoothed = smooth(&self.window);
+        let (assessed, cause) = assess(&smoothed, &self.budget);
+        let held = self.hold.step(assessed, now);
+        // A rig holds a relay at a level without having to load it.
+        #[cfg(feature = "test-anchor")]
+        let held = match std::env::var("CIRIS_TEST_LOAD_PRESSURE").as_deref() {
+            Ok("warning") => LoadPressure::Warning,
+            Ok("critical") => LoadPressure::Critical,
+            _ => held,
+        };
+        let was = crate::edge_hooks::current();
+        if held != was {
+            let line = format!(
+                "CAPACITY {} → {} — cause={cause} process_cpu={:.0}% hottest_thread={:.0}% memory={:.0}% \
+                 (edge sheds by tier: full ops → audio and files → chat and contacts; bound={})",
+                was.as_str(),
+                held.as_str(),
+                smoothed.process_cpu * 100.0,
+                smoothed.hottest_thread * 100.0,
+                smoothed.memory * 100.0,
+                crate::edge_hooks::sink_registered(),
+            );
+            if held > was {
+                tracing::warn!("{line}");
+            } else {
+                tracing::info!("{line}");
+            }
+        }
+        crate::edge_hooks::report_pressure(held);
+        held
+    }
+}
+
 fn run() {
-    let budget = Budget::default();
     let mut sampler = Sampler::new();
-    let mut window: VecDeque<Reading> = VecDeque::with_capacity(WINDOW);
-    let mut hold = Hysteresis::new(COOLDOWN);
+    let mut monitor = Monitor::new(Budget::default(), COOLDOWN);
     let mut warned_unavailable = false;
     loop {
         // A backgrounded phone node samples nothing (node_lifecycle).
@@ -364,40 +385,7 @@ fn run() {
             }
             continue;
         };
-        if window.len() == WINDOW {
-            window.pop_front();
-        }
-        window.push_back(r);
-        let smoothed = smooth(&window);
-        let (assessed, cause) = assess(&smoothed, &budget);
-        let held = hold.step(assessed, Instant::now());
-        // A rig holds a relay at a level without having to load it.
-        #[cfg(feature = "test-anchor")]
-        let held = match std::env::var("CIRIS_TEST_LOAD_PRESSURE").as_deref() {
-            Ok("warning") => LoadPressure::Warning,
-            Ok("critical") => LoadPressure::Critical,
-            _ => held,
-        };
-        let was = LoadPressure::from_u8(CURRENT.swap(held as u8, Ordering::Relaxed));
-        if held != was {
-            let line = format!(
-                "CAPACITY {} → {} — cause={cause} process_cpu={:.0}% hottest_thread={:.0}% memory={:.0}% \
-                 (edge sheds by tier: full ops → audio and files → chat and contacts)",
-                was.as_str(),
-                held.as_str(),
-                smoothed.process_cpu * 100.0,
-                smoothed.hottest_thread * 100.0,
-                smoothed.memory * 100.0,
-            );
-            if held > was {
-                tracing::warn!("{line}");
-            } else {
-                tracing::info!("{line}");
-            }
-        }
-        if let Some(s) = SINK.read().unwrap_or_else(|p| p.into_inner()).clone() {
-            s.set_load_pressure(held);
-        }
+        monitor.feed(r, Instant::now());
     }
 }
 
@@ -454,6 +442,45 @@ mod tests {
             LoadPressure::Normal,
             "30 s calm after the last spike: the level is left"
         );
+    }
+
+    #[test]
+    fn the_monitor_feeds_its_held_verdict_to_the_sink() {
+        use std::sync::{Arc, Mutex};
+        struct Fake(Mutex<Vec<LoadPressure>>);
+        impl crate::edge_hooks::PressureSink for Fake {
+            fn set_load_pressure(&self, p: LoadPressure) {
+                self.0.lock().unwrap().push(p);
+            }
+        }
+        let _g = crate::edge_hooks::TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        crate::edge_hooks::clear_sink();
+        crate::edge_hooks::report_pressure(LoadPressure::Normal);
+        let fake = Arc::new(Fake(Mutex::new(Vec::new())));
+        crate::edge_hooks::set_sink(fake.clone());
+        let t0 = Instant::now();
+        let mut m = Monitor::new(Budget::default(), Duration::from_secs(30));
+        let calm = Reading { process_cpu: 0.1, hottest_thread: 0.1, memory: 0.1 };
+        let spin = Reading { hottest_thread: 1.0, ..calm };
+        assert_eq!(m.feed(calm, t0), LoadPressure::Normal);
+        // Smoothed over the window: one pinned second is not overload…
+        assert_eq!(m.feed(spin, t0 + Duration::from_secs(1)), LoadPressure::Normal);
+        // …a pinned thread for the whole window is.
+        for i in 2..7 {
+            m.feed(spin, t0 + Duration::from_secs(i));
+        }
+        assert_eq!(current(), LoadPressure::Critical);
+        // Calm again: held through the cooldown, then left.
+        for i in 7..12 {
+            m.feed(calm, t0 + Duration::from_secs(i));
+        }
+        assert_eq!(current(), LoadPressure::Critical, "inside the cooldown");
+        assert_eq!(m.feed(calm, t0 + Duration::from_secs(60)), LoadPressure::Normal);
+        let seen = fake.0.lock().unwrap().clone();
+        assert_eq!(seen.first(), Some(&LoadPressure::Normal), "the sink hears the held verdict at once");
+        assert!(seen.contains(&LoadPressure::Critical), "{seen:?}");
+        assert_eq!(seen.last(), Some(&LoadPressure::Normal), "{seen:?}");
+        crate::edge_hooks::clear_sink();
     }
 
     #[test]

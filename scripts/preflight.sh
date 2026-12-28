@@ -147,12 +147,10 @@ L3=( "clippy-test-anchor"  "cargo clippy --all-targets --features test-anchor --
 if [ "$FAST" = "0" ]; then
   L3+=( "trace-round+trust-root" \
         "cargo test --features test-anchor --test trace_round_e2e --test trust_root_qa --test accord_duty_grant --test first_run_to_moderation_e2e --test final_genesis_dry_run --test contact_key_pull_e2e --test anchor_block_verifies --test seed_digest_probe" )
-  L3+=( "remote-admin-mesh" \
-        "cargo build --features test-anchor --bin ciris-server --example test_ceremony_anchor && python3 -m harness.native remote_admin --binary target/debug/ciris-server --work \"\${TMPDIR:-/tmp}/ciris-remote-admin\"" )
-  # Calls and chat on a SPLIT home (an actor key, a minted node key), as every
-  # agent install runs. Uses the binary remote-admin-mesh builds (same lane).
-  L3+=( "split-home-mesh" \
-        "python3 -m pip install --quiet pyyaml websocket-client && SPLIT_HOME=1 python3 -m harness.native chat --binary target/debug/ciris-server --work \"\${TMPDIR:-/tmp}/ciris-split-chat\" && SPLIT_HOME=1 AV_SECONDS=5 python3 -m harness.native av_member --binary target/debug/ciris-server --work \"\${TMPDIR:-/tmp}/ciris-split-call\" && SPLIT_HOME=1 AV_VIDEO=1 AV_SECONDS=3 python3 -m harness.native av_member --binary target/debug/ciris-server --work \"\${TMPDIR:-/tmp}/ciris-split-video\" && SPLIT_HOME=1 AV_SECONDS=3 python3 -m harness.native av_share --binary target/debug/ciris-server --work \"\${TMPDIR:-/tmp}/ciris-split-share\"" )
+  # The 0.6 native mesh on a PRODUCTION binary (FSD/SERVER_0_6_HARNESS.md):
+  # canonical + two people, claim, a pair room both ways, a call, as ci.yml runs it.
+  L3+=( "native-mesh" \
+        "cargo build --bin ciris-server && python3 -m harness.native call --binary target/debug/ciris-server --work \"\${TMPDIR:-/tmp}/ciris06-call\"" )
 fi
 
 # Lane 4 builds nothing, so it needs no target dir and always runs alongside.
@@ -176,8 +174,8 @@ L4=( "rustfmt"             "cargo fmt --all --check"
      "ios-wheel-tags"      "python3 tools/check_ios_wheel.py --self-test"
      # The CSD/4 catalogue model (FSD/CSD4.md §7), as ci.yml runs it: no binary.
      "csd4-deps"           "python3 -m pip install --quiet pyyaml pytest"
-     "csd4-evaluate"       "python3 -m harness.native evaluate"
-     "csd4-model"          "python3 -m pytest -q harness/native/test_model.py"
+     "csd4-evaluate"       "python3 -m harness.csd4 evaluate"
+     "csd4-model"          "python3 -m pytest -q harness/csd4/test_model.py"
      "release-gates"       "CARGO_TARGET_DIR=target/pf-default cargo test --test release_gates"
      # The boundary gates are `#[ignore]`d — correctly, since they reach the
      # network — so `cargo test` skips them and nothing ran them until CI grew a

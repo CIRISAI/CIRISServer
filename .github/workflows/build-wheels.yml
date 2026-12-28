@@ -353,8 +353,7 @@ jobs:
         env:
           MIN_VERIFY_SYMBOLS: 88
           NEED_PYINIT: >-
-            PyInit__native PyInit_ciris_edge PyInit_ciris_lens_core
-            PyInit_ciris_persist PyInit_pyo3_async_runtimes
+            PyInit__native PyInit_ciris_persist
         run: |
           set -euo pipefail
           WHL=$(ls dist/*.whl | head -1)
@@ -701,8 +700,7 @@ jobs:
         env:
           MIN_VERIFY_SYMBOLS: 88
           NEED_PYINIT: >-
-            PyInit__native PyInit_ciris_edge PyInit_ciris_lens_core
-            PyInit_ciris_persist PyInit_pyo3_async_runtimes
+            PyInit__native PyInit_ciris_persist
         run: |
           set -euo pipefail
           WHL=$(ls dist/*.whl | head -1)
@@ -1037,8 +1035,7 @@ jobs:
         env:
           MIN_VERIFY_SYMBOLS: 88
           NEED_PYINIT: >-
-            PyInit__native PyInit_ciris_edge PyInit_ciris_lens_core
-            PyInit_ciris_persist PyInit_pyo3_async_runtimes
+            PyInit__native PyInit_ciris_persist
         run: |
           set -euo pipefail
           WHL=$(ls dist/*.whl | head -1)
