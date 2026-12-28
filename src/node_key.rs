@@ -931,12 +931,36 @@ pub async fn register_node_key_with_record(
     let node = engine
         .try_split_node_engine(signer.clone())
         .map_err(|e| anyhow::anyhow!("build the node-signed engine: {e}"))?;
+    let own = node.local_derived_key_id().await.map_err(|e| anyhow::anyhow!("derive the node key's id: {e}"))?;
     let key_id = node
-        .register_self_federation_key(identity_type::NODE, crate::identity_ttl::valid_until(), None)
+        .register_self_federation_key(identity_type::NODE, end_of_own_record(&node, &own).await, None)
         .await
         .map_err(|e| anyhow::anyhow!("register node key (key:record): {e}"))?;
     tracing::info!(node_key_id = %key_id, "node key registered (identity_type=node)");
     Ok((key_id, String::new()))
+}
+
+/// **The end to ask for when `key`, this node's own, is registered** at a start
+/// (CIRISServer#1155). `None` leaves it to persist: a held record that runs on
+/// is kept, and nothing is signed. But persist keeps one that no other node
+/// takes, too: the records of the network's founding (2026-11-21) name no
+/// placement, and everything canonical-1 asked was refused for it. Where every
+/// record held is such a one, an end is asked for, and with an end of its own a
+/// new record is signed with the same key. From then on one held is taken.
+pub(crate) async fn end_of_own_record(engine: &crate::gone::persist::prelude::Engine, key: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+    use ciris_verify_core::edition2::keys::{KEY_RECORD_FAMILY, KEY_RECORD_MAX_SECS};
+    if let Some(asked) = crate::identity_ttl::valid_until() {
+        return Some(asked);
+    }
+    let held = engine.federation_directory().edition2_statements_about(KEY_RECORD_FAMILY, key).await.ok()?;
+    let why = held.first().map(|st| crate::mesh_runtime::own_record(st).err())??;
+    if held.iter().any(|st| crate::mesh_runtime::own_record(st).is_ok()) {
+        return None;
+    }
+    tracing::warn!(key_id = %key, why, "no held record of this node's own key is one other nodes take; a new one is signed with the same key");
+    let end = chrono::Utc::now().timestamp_millis() + i64::try_from(KEY_RECORD_MAX_SECS).ok()? * 1000;
+    // Not on a whole second (`identity_ttl`, an end written without a fraction).
+    chrono::DateTime::from_timestamp_millis(if end % 1000 == 0 { end - 1 } else { end })
 }
 
 /// A `Conflict` from registering a key is "already registered" ONLY when the

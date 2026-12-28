@@ -3285,7 +3285,7 @@ pub async fn register_self_key(engine: &Arc<Engine>, cfg: &ServerConfig) -> Resu
     let identity_ref = engine
         .register_self_federation_key(
             configured_key_identity_type(),
-            crate::identity_ttl::valid_until(),
+            crate::node_key::end_of_own_record(engine, &cfg.key_id).await,
             None,
         )
         .await

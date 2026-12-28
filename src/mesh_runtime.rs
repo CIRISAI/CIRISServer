@@ -421,9 +421,45 @@ impl RequestSigner for EngineSigner {
     }
 }
 
-/// Checks a request's proof: the key record is a self-signed, Valid
-/// `key:record` statement (Verify), and the proof is its key's composite
-/// signature over the preimage.
+/// The key a node presents itself with: `key_record` is a self-signed, Valid
+/// `key:record` statement (Verify). Every node asks this of whoever asks it
+/// something, so a node asks it of its own record before it goes out with it
+/// ([`crate::node_key::end_of_own_record`], CIRISServer#1155).
+///
+/// # Errors
+/// Why the record is not taken, by name.
+pub(crate) fn own_record(key_record: &[u8]) -> Result<ciris_verify_core::edition2::keys::KeyRecord, &'static str> {
+    use ciris_verify_core::edition2::{keys::check_key_record, Verdict};
+    let row = ciris_persist::ask::rows::decode_statement(key_record).map_err(|_| "key_record_undecodable")?;
+    let rec = check_key_record(&row.payload).map_err(|_| "key_record_invalid")?;
+    if rec.kid != row.kid {
+        return Err("key_record_not_self_signed");
+    }
+    let mut keys = std::collections::BTreeMap::new();
+    keys.insert(rec.kid, rec.key.clone());
+    match ciris_verify_core::edition2::verify_row_statement(key_record, &keys) {
+        Verdict::Valid(_) => Ok(rec),
+        // The founding's records name no placement: genuine, and of no use.
+        Verdict::Waiting { .. } if row.payload.get_text("cohort_scope").is_none() => Err("key_record_names_no_placement"),
+        _ => Err("key_record_not_valid"),
+    }
+}
+
+/// Of a node's own records the one to go out with: the newest that is taken
+/// ([`own_record`]), else the first held.
+fn record_to_present(held: Vec<Vec<u8>>) -> Option<Vec<u8>> {
+    let at = |st: &[u8]| ciris_persist::ask::rows::decode_statement(st).map_or(0, |r| r.asserted_at_ms);
+    let taken = held.iter().filter(|st| own_record(st).is_ok()).max_by_key(|st| at(st)).cloned();
+    if taken.is_none() {
+        if let Some(why) = held.first().and_then(|st| own_record(st).err()) {
+            tracing::warn!(why, "mesh: this node's own key record is one other nodes don't take; they refuse what it asks (CIRISServer#1155)");
+        }
+    }
+    taken.or_else(|| held.into_iter().next())
+}
+
+/// Checks a request's proof: the key record is taken ([`own_record`]), and the
+/// proof is its key's composite signature over the preimage.
 struct RecordVerifier;
 
 impl ProofVerifier for RecordVerifier {
@@ -433,21 +469,9 @@ impl ProofVerifier for RecordVerifier {
         preimage: &[u8],
         proof: &[u8],
     ) -> Result<String, &'static str> {
-        use ciris_verify_core::edition2::{identity_ref, keys::check_key_record, Verdict};
-        let row = ciris_persist::ask::rows::decode_statement(key_record)
-            .map_err(|_| "key_record_undecodable")?;
-        let rec = check_key_record(&row.payload).map_err(|_| "key_record_invalid")?;
-        if rec.kid != row.kid {
-            return Err("key_record_not_self_signed");
-        }
-        let mut keys = std::collections::BTreeMap::new();
-        keys.insert(rec.kid, rec.key.clone());
-        match ciris_verify_core::edition2::verify_row_statement(key_record, &keys) {
-            Verdict::Valid(_) => {}
-            _ => return Err("key_record_not_valid"),
-        }
+        let rec = own_record(key_record)?;
         rec.key.verify(preimage, proof).map_err(|_| "proof_invalid")?;
-        Ok(identity_ref(&rec.kid))
+        Ok(ciris_verify_core::edition2::identity_ref(&rec.kid))
     }
 }
 
@@ -1182,10 +1206,8 @@ impl MeshRuntime {
             .federation_directory()
             .edition2_statements_about(ciris_verify_core::edition2::keys::KEY_RECORD_FAMILY, &s.key_id)
             .await
-            .map_err(|e| anyhow!("read own key:record: {e}"))?
-            .into_iter()
-            .next()
-            .ok_or_else(|| anyhow!("own key:record is not held"))?;
+            .map_err(|e| anyhow!("read own key:record: {e}"))?;
+        let record = record_to_present(record).ok_or_else(|| anyhow!("own key:record is not held"))?;
         mesh_start_step("own_key_record", step_t0);
         let clock = Arc::new(MeshClock::new());
         let seat_dial = seat_dial_settings(
