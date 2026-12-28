@@ -764,12 +764,9 @@ async fn a_released_clients_tree_check_passes_on_the_served_build_record() {
     assert!(only.expected_hash.as_deref().is_some_and(is_client_hash), "{only:?}");
     std::fs::write(dir.path().join("pkg/main.py"), files[1].1).expect("put the file back");
 
-    // NOT to be "fixed": Verify's older `file_integrity::check_full` compares
-    // BARE hex, so it reads the prefixed form as a mismatch on every file. It
-    // read the old registry's answer the same way (the old registry's
-    // producer always wrote the prefix), and `verify_tree` above is the check
-    // released agents run. Serving bare hex to satisfy this one would break
-    // every `verify_tree` and every function check.
+    // Verify's older `file_integrity::check_full` took bare hex alone until 27.3
+    // and read the prefixed form as a mismatch on every file. Since 27.4.0 it
+    // takes both, so the form that `verify_tree` needs serves the two of them.
     let legacy = ciris_verify_core::security::file_integrity::FileManifest {
         version: build.version.clone(),
         generated_at: String::new(),
@@ -778,8 +775,8 @@ async fn a_released_clients_tree_check_passes_on_the_served_build_record() {
     };
     let old = ciris_verify_core::security::file_integrity::check_full(&legacy, dir.path());
     assert!(
-        !old.integrity_valid && old.files_passed == 0,
-        "check_full wants bare hex and is expected to fail on the form verify_tree needs: {old:?}"
+        old.integrity_valid && old.files_passed == 3,
+        "check_full takes the prefixed form, too: {old:?}"
     );
 }
 
