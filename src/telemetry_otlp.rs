@@ -178,7 +178,7 @@ fn edge_metrics(e: &EdgeReadings, now: u128, filter: &[(String, String)]) -> Vec
 /// `scans_shared`, `lineage_shared` and `contexts_shared` are the reads a kept
 /// result answered.
 #[must_use]
-pub fn persist_ask_counters() -> [(&'static str, u64); 18] {
+pub fn persist_ask_counters() -> [(&'static str, u64); 19] {
     let c = ciris_persist::ask::counters();
     [
         // The store generations the scan memo met: the denominator for
@@ -192,6 +192,10 @@ pub fn persist_ask_counters() -> [(&'static str, u64); 18] {
         ("contexts_shared", c.contexts_shared),
         ("standings_read", c.standings_read),
         ("seat_gathers", c.seat_gathers),
+        // persist 63.9.0: a set of a room's rows asked for and answered by a kept
+        // one. A message changes nobody's seat, so with every arriving message
+        // these rise and the gathers do not.
+        ("seat_sets_shared", c.seat_sets_shared),
         // persist 62.5.1: a kept scan ADVANCED over the change log instead of
         // rebuilt (and the rows re-folded doing it), a scan built outside the
         // shared one, and rows loaded against rows served from the row cache.
