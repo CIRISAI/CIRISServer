@@ -225,12 +225,15 @@ async fn room_to_write_in(st: &ChatState, owner: &Owner, pen: &Writer, id: &str)
             return Ok(new);
         }
     }
-    // Asked again: the app keeps the message and sends it once more.
-    Err(refuse(
+    let mut wait = refuse(
         StatusCode::SERVICE_UNAVAILABLE,
         "connect.still_preparing",
         "This chat is still being prepared on this device. Try again in a moment.",
-    ))
+    );
+    // The app keeps the message, and sends it again by itself only where it is told
+    // when (Client, 2026-12-28).
+    wait.headers_mut().insert(axum::http::header::RETRY_AFTER, axum::http::HeaderValue::from(SEATING_RETRY_AFTER_SECS));
+    Err(wait)
 }
 
 /// 409 `community.locked`: final, there is nothing to wait for.
