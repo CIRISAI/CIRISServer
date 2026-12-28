@@ -52,6 +52,9 @@ enum Stands {
     Upgraded,
     /// A stream of events, until the next request.
     Events,
+    /// Closed by the node. It says so at every further read: hyper looks at a
+    /// new connection twice, for its version and then for its first request.
+    Ended,
 }
 
 impl Stands {
@@ -60,7 +63,7 @@ impl Stands {
         match self {
             Self::New => Some(never_asked),
             Self::Answered => Some(answered),
-            Self::Asked | Self::Upgraded | Self::Events => None,
+            Self::Asked | Self::Upgraded | Self::Events | Self::Ended => None,
         }
     }
 
@@ -140,6 +143,9 @@ impl<Io> Drop for Kept<Io> {
 impl<Io: AsyncRead + Unpin> AsyncRead for Kept<Io> {
     fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
         let me = &mut *self;
+        if me.stands == Stands::Ended {
+            return Poll::Ready(Ok(()));
+        }
         let before = buf.filled().len();
         match Pin::new(&mut me.io).poll_read(cx, buf) {
             Poll::Ready(r) => {
@@ -151,8 +157,7 @@ impl<Io: AsyncRead + Unpin> AsyncRead for Kept<Io> {
             }
             Poll::Pending if me.quiet_too_long(cx) => {
                 CLOSED_IDLE.fetch_add(1, Ordering::Relaxed);
-                // The end of what the other side says, once.
-                me.stands = Stands::Upgraded;
+                me.stands = Stands::Ended;
                 Poll::Ready(Ok(()))
             }
             Poll::Pending => Poll::Pending,
@@ -228,6 +233,12 @@ mod tests {
     #[tokio::test]
     async fn what_asks_nothing_is_closed() {
         assert!(ends_after(&[]).await.is_some());
+        let (_far, near) = tokio::io::duplex(16);
+        let mut near = Kept::with_limits(near, SHORT);
+        for look in 1..=3 {
+            let n = tokio::time::timeout(SHORT.1 * 20, near.read(&mut [0u8; 4])).await;
+            assert!(matches!(n, Ok(Ok(0))), "look {look}: {n:?}");
+        }
         let one = ends_after(&[GET, OK]).await.expect("closed after its answer");
         assert!(one > SHORT.1 / 2, "kept for the next request: {one:?}");
         assert!(ends_after(&[GET, OK, GET, OK]).await.is_some());
