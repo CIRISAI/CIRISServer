@@ -310,6 +310,7 @@ mod blocked_answer;
 mod let_in;
 // 0.7.7: mail that a mail node holds goes again until something comes of it.
 mod held;
+mod pass_steps;
 // 0.7.7: who an invitation is from; the claim is proven first.
 mod inviter_proof;
 // 0.7.7: which held content row is of which room.
@@ -7237,6 +7238,10 @@ impl RoomsHost {
     }
 
     async fn mail_pass_held(&self, person: &Writer, lock_wait: std::time::Duration) -> Result<MailPass, Refusal> {
+        pass_steps::of_pass(self.mail_pass_timed(person, lock_wait)).await
+    }
+
+    async fn mail_pass_timed(&self, person: &Writer, lock_wait: std::time::Duration) -> Result<MailPass, Refusal> {
         let t0 = std::time::Instant::now();
         let read = self.read_mail_locked(person).await?;
         let t_mail = t0.elapsed();
@@ -7244,7 +7249,9 @@ impl RoomsHost {
             // Rows that just arrived may carry a member's or a contact's
             // route: the nodes this one needs are named to edge now.
             let _ = self.want_needed_peers("mail_read").await;
+            pass_steps::mark("want_peers");
             self.note_mutual_contacts(person.iss()).await;
+            pass_steps::mark("mutual_contacts");
         }
         let t1 = std::time::Instant::now();
         // Rev 14: the admitted-row hook rides the mail pass (persist's
@@ -7257,12 +7264,15 @@ impl RoomsHost {
             }
         };
         let t_admitted = t1.elapsed();
+        pass_steps::mark("admitted");
         // A resignation still owed for a room left on this device is signed
         // as soon as it can be (CIRISServer#1071).
         self.finish_leaves(person).await;
+        pass_steps::mark("finish_leaves");
         let t2 = std::time::Instant::now();
         self.learn_names().await;
         let t_names = t2.elapsed();
+        pass_steps::mark("learn_names");
         // An invitation crossing this person's own new chat is settled by
         // the pass that has the pen: the read routes open none. After EVERY
         // pass, not only one that read mail, so an answer that failed is
@@ -7270,6 +7280,7 @@ impl RoomsHost {
         // `mail_lock` is held by this pass; `answer` takes its own locks,
         // never the mail lock.
         self.settle_pair_races(person.iss(), person).await;
+        pass_steps::mark("pair_races");
         if read > 0 || admitted > 0 {
             // An invitation kept, a name learned, a room marked: none of them
             // is a statement, and the lists show them.
@@ -7287,6 +7298,7 @@ impl RoomsHost {
                 admitted_ms = t_admitted.as_millis() as u64,
                 admitted_rows = admitted,
                 names_ms = t_names.as_millis() as u64,
+                steps = %pass_steps::line(),
                 "rooms: a slow mail pass"
             );
         }
@@ -7305,13 +7317,18 @@ impl RoomsHost {
         if let Err(r) = self.ensure_federation_device_occurrence(person).await {
             tracing::warn!(refusal = %r, "rooms: the person's device occurrence was not placed at federation");
         }
+        pass_steps::mark("own_device");
         self.answer_for(person.iss()).await?;
+        pass_steps::mark("answer_for");
         self.settle_outbox().await;
+        pass_steps::mark("outbox");
         let mail = self.inbox.take();
         let read = mail.len();
         if mail.is_empty() {
             self.settle_waiting_answers(person).await;
+            pass_steps::mark("waiting_answers");
             self.advance_bindings(person).await;
+            pass_steps::mark("bindings");
             return Ok(0);
         }
         let voices = self.voices().await?;
@@ -7371,11 +7388,13 @@ impl RoomsHost {
                 to_person = Some(rcpt) == mine,
                 "rooms: envelope read"
             );
+            pass_steps::mark("open");
             match text_of(&v, "t").as_deref() {
                 Some("invite") => {
                     // One that could not be saved said so in the log; the
                     // rest of the mail is still read (0.7.7: it was lost).
                     let _ = self.hold_invitation(person.iss(), &v, &pt, "mail").await;
+                    pass_steps::mark("invite");
                 }
                 Some("rows") => {
                     if let Some(Value::Array(sts)) = v.get_text("rows") {
@@ -7384,6 +7403,7 @@ impl RoomsHost {
                             self.note_in_room_binding(st);
                         }
                     }
+                    pass_steps::mark("rows");
                 }
                 Some("binding") => {
                     if let Err(e) = self.on_binding(person, &v).await {
@@ -7406,20 +7426,25 @@ impl RoomsHost {
                 },
                 _ => {}
             }
+            pass_steps::mark("acted_on");
         }
         // Before the challenges: a claim heard again now is challenged now.
         self.settle_waiting_answers(person).await;
+        pass_steps::mark("waiting_answers");
         self.advance_bindings(person).await;
+        pass_steps::mark("bindings");
         // The mail just read may have seated a room key of this node: its
         // claim is made again now, not on the next pass.
         if let Err(r) = self.answer_for(person.iss()).await {
             tracing::debug!(refusal = %r, "rooms: the mailbox claim after the mail pass was not made");
         }
+        pass_steps::mark("answer_for");
         // The owner's display name goes into rooms that lack it: after a
         // name was stated, at boot, and when mail may have seated them.
         crate::room_mail::now_is_met();
         if self.names_dirty.swap(false, std::sync::atomic::Ordering::Relaxed) || read > 0 {
             self.publish_name(person).await;
+            pass_steps::mark("publish_name");
         }
         Ok(read)
     }
@@ -8121,6 +8146,7 @@ impl RoomsHost {
         let Some(room) = self.view(&room_id).await? else {
             return Err(Refusal::new(404, "community.not_found", room_id));
         };
+        pass_steps::mark("answer:view");
         let acceptance = bytes_of(v, "acceptance").unwrap_or_default();
         if acceptance.is_empty() && room.private && matches!(v.get_text("keyed"), Some(Value::Bool(true))) {
             return self.on_key_offer(person, &room, &joiner, v).await;
@@ -8156,6 +8182,7 @@ impl RoomsHost {
         }
         self.admit_carried(&bytes_of(v, "record").unwrap_or_default(), "the joiner's room-key record").await;
         self.admit_carried(&acceptance, "the joiner's acceptance").await;
+        pass_steps::mark("answer:admit");
         // The admission conditions (CC): the acceptance by K answers a
         // proposal for the same room, and is held before its expires_at.
         let acc = rows::decode_statement(&acceptance)
@@ -8215,14 +8242,18 @@ impl RoomsHost {
         }
         // The same acceptance again seats nobody (`let_in`).
         self.is_first_acceptance(&room, &joiner, &answered).await?;
+        pass_steps::mark("answer:first_acceptance");
         // Blocked since they were invited: not seated, and told nothing.
         self.let_in_unless_blocked(&room.group, &joiner, None).await?;
         if room.private {
             // What let their key be proposed still holds.
             self.still_let_in(&room, &joiner).await?;
         }
+        pass_steps::mark("answer:let_in");
         let (w, voice) = self.writer_in(&room, person).await?;
+        pass_steps::mark("answer:writer_in");
         let head = self.head(&room.group).await?;
+        pass_steps::mark("answer:head");
         let at = now_ms();
         if at >= proposed.expires_at_ms {
             return Err(Refusal::new(
@@ -8233,9 +8264,11 @@ impl RoomsHost {
         }
         let vhead = voice.as_ref().map(Voice::head).transpose().map_err(store)?;
         let speaks = self.speaks_as(&w, vhead.as_ref()).await?;
+        pass_steps::mark("answer:speaks_as");
         // Persist names every resignation of the room here too (CC 3.1.3.2,
         // CIRISServer#1071), in every room kind.
         let cites = self.counted_cites(&room, &head).await?;
+        pass_steps::mark("answer:cites");
         let change = Change {
             kind: GroupKind::Community,
             group: &room.group,
@@ -8249,6 +8282,7 @@ impl RoomsHost {
         let d = pr::counted_widening(&w.pen, &change, &acc.row_id.0, None, at)
             .map_err(|e| write_failed("counted_widening", e))?;
         let (wrow, wst) = self.sign_put(&w, &d, "counted_widening").await?;
+        pass_steps::mark("answer:sign_put");
         self.was_let_in(&room.group, &joiner, &answered).await;
         // Rev 14: the other members' nodes present the room only once they
         // hold every row the widening names, and the joiner's room-key
@@ -8281,6 +8315,7 @@ impl RoomsHost {
             records.push(wst);
             self.carry_to(&room.group, std::slice::from_ref(&joiner), &records).await;
         }
+        pass_steps::mark("answer:carry");
         self.note(format!(
             "widening {} of {joiner} in {} put (cites acceptance {} of proposal {})",
             row_hex(&wrow),
@@ -8290,7 +8325,9 @@ impl RoomsHost {
         ));
         if let Some(voice) = voice {
             self.grant_current_to(&room, &w, &voice, &joiner).await?;
+            pass_steps::mark("answer:grant");
             self.advance_bindings(person).await;
+            pass_steps::mark("bindings");
         }
         Ok(())
     }
@@ -8863,10 +8900,13 @@ impl RoomsHost {
         }
         // Blocked since they were invited: their key is not proposed, and
         // they are told nothing.
+        pass_steps::mark("offer:admit");
         self.let_in_unless_blocked(&room_id, joiner, Some(v)).await?;
+        pass_steps::mark("offer:blocked");
         // A yes alone lets nobody in (`let_in`): a member's further key, or an
         // invitation that stands; and the key is proven to be that person's.
         self.let_in_or_keep(room, joiner, v).await?;
+        pass_steps::mark("offer:let_in");
         let (w, voice) = self.writer_in(room, person).await?;
         let Some(voice) = voice else {
             return Err(said(409, "community.private_room", "This is a private room. You join it when a member invites you and you accept.", "a private room's proposal is made by a room key"));
@@ -8883,7 +8923,9 @@ impl RoomsHost {
         // the one the joiner's in-room owner binding (carried in its answer,
         // noted above) names. The key's own address follows, as 0.7.6 sent
         // it ([`Self::rcpts_for_key`]).
+        pass_steps::mark("offer:writer_in");
         let rcpts = self.rcpts_for_key(&room_id, joiner).await;
+        pass_steps::mark("offer:rcpts");
         let node_rcpt = self.bindings.noted_node(&room_id, joiner).as_deref().and_then(identity_ref_thumbprint);
         if rcpts.is_empty() {
             return Err(said(400, "membership.invitee_malformed", "That person's identity couldn't be read.", joiner));
@@ -8909,6 +8951,7 @@ impl RoomsHost {
             }
         };
         self.proposing(&room_id, joiner, &pt).await;
+        pass_steps::mark("offer:propose");
         let mut refused: Option<Refusal> = None;
         let mut sent = false;
         for rcpt in rcpts {
@@ -9338,6 +9381,7 @@ impl RoomsHost {
             };
             let dir = self.engine.federation_directory();
             let devices = seats::devices_of(dir.as_ref(), &claimed, false, ciris_persist::ask::seats::Reader::of_keys(crate::rooms::own_keys().as_ref())).await;
+            pass_steps::mark("bindings:devices_of");
             // The device the claiming key speaks from, when its claim named
             // it: a person with several devices answers a challenge only
             // with the binding key of the device that holds the claiming
@@ -9382,6 +9426,7 @@ impl RoomsHost {
             // (CIRISServer#1073).
             let rcpts = self.rcpts_for_key(&room, &key).await;
             let kem = self.kem_of(&key).await.ok().flatten();
+            pass_steps::mark("bindings:rcpts");
             let (false, Some(kem)) = (rcpts.is_empty(), kem) else {
                 self.note(format!("binding: no record held for {key}; challenge waits"));
                 self.bindings.drop_pending(&room, &key);
@@ -9397,6 +9442,7 @@ impl RoomsHost {
                 }
                 Err(e) => self.note(format!("binding: rows for {key} not read: {e}")),
             }
+            pass_steps::mark("bindings:rows");
             let flows = RoomSealed {
                 claim: Some(BindingClaim { person: person.iss().to_owned(), occurrence: self.own_device_occurrence(person.iss()).await }),
                 challenge: Some(ct),

@@ -155,10 +155,13 @@ impl RoomsHost {
                 return LetIn::Waits(why);
             }
         }
+        super::pass_steps::mark("let_in:invitation");
         // Heard only now: whoever claims it is challenged, and is sent this
         // person's rows with the challenge (`advance_bindings`).
         self.bindings.claim(&room.group, joiner, &person);
-        match self.answered_by(room, joiner, &person, node).await {
+        let proof = self.answered_by(room, joiner, &person, node).await;
+        super::pass_steps::mark("let_in:proof");
+        match proof {
             InviterProof::Proven => match self.another_comes_in(&room.group, joiner).await {
                 Some(other) if self.turn_still_waits(&room.group, joiner).await => {
                     LetIn::WaitsForTurn(format!("{} is being let in, and the members have not agreed yet", short(&other)))
