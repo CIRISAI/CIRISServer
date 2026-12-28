@@ -771,7 +771,8 @@ impl RoomsHost {
             }
             // Every mint of this voice, one without a grant too: the answer
             // speaks of the newest it is asked about.
-            g.k().keys_of(&rid).into_iter().map(|(n, _)| (n.minter, n.epoch)).filter(|(m, _)| m == w.iss()).collect()
+            let own = identity_ref(&w.pen.kid);
+            g.k().keys_of(&rid).into_iter().map(|(n, _)| (n.minter, n.epoch)).filter(|(m, _)| m == w.iss() || *m == own).collect()
         };
         if held.is_empty() {
             return;

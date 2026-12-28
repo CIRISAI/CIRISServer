@@ -238,14 +238,15 @@ impl RoomsHost {
             }
         }
         let (head, speaks) = self.act_facts(room, &w, voice.as_ref()).await?;
-        // A moderator's withhold answers every report but one that comes after
-        // its end and names it (persist 63.7.0, CC 4.5.13).
+        // What was decided on this item before answers every report but one that
+        // names it: a withhold that ended, a moderator's keep, a count of votes (CC
+        // 4.5.13).
         let gid = seats::group_id32(&room.group)
             .ok_or_else(|| Refusal::new(404, "community.not_found", room.group.clone()))?;
-        let ended = pm::withholds_ended(self.engine.federation_directory().as_ref(), &gid, item)
+        let decided = pm::new_report_names(self.engine.federation_directory().as_ref(), &gid, item)
             .await
-            .map_err(|e| undecided("persist ask::moderation::withholds_ended", e))?;
-        let after: Vec<_> = ended.iter().map(|end| end.0).collect();
+            .map_err(|e| undecided("persist ask::moderation::new_report_names", e))?;
+        let after: Vec<_> = decided.iter().map(|row| row.0).collect();
         let act = RoomAct {
             kind: GroupKind::Community,
             group: &room.group,

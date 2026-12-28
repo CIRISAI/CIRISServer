@@ -1344,63 +1344,12 @@ where
     let of = format!("{node} {} {own:?}", ids.iter().map(|i| i.hex()).collect::<Vec<_>>().join(","));
     let whom = node.to_owned();
     let read = async {
-        let read = |over: Vec<ciris_persist::federation::edition2::names::RowId>| {
-            let (whom, own) = (&whom, own.as_ref());
-            async move {
-                ciris_persist::ask::seats::owner_reading(dir, whom, &over, ciris_persist::ask::seats::Reader::of_keys(own))
-                    .await
-                    .map(|r| r.owner)
-                    .map_err(|e| format!("owner_reading: {e}"))
-            }
-        };
-        let waits = match read(ids.clone()).await {
-            Err(e) => e,
-            owner => return owner,
-        };
-        // A binding only its author signed waits for the node's voice, for ever
-        // where the node never gives it: claiming a node from one's own device
-        // leaves such a second one here. Once its author ENDED it there is nothing
-        // to wait for, and it no longer keeps the others from being read. Without
-        // this one released server emptied the person's whole list of devices, on
-        // the device that released it (2026-12-28).
-        let ended = ended_by_their_author(dir, whom.as_str(), &family).await;
-        let over: Vec<_> = ids.iter().copied().filter(|id| !ended.contains(id)).collect();
-        match over.len() {
-            0 => Ok(None),
-            n if n < ids.len() => read(over).await,
-            _ => Err(waits),
-        }
+        ciris_persist::ask::seats::owner_reading(dir, &whom, &ids, ciris_persist::ask::seats::Reader::of_keys(own.as_ref()))
+            .await
+            .map(|r| r.owner)
+            .map_err(|e| format!("owner_reading: {e}"))
     };
     KEPT.get(dir, &of, read).await
-}
-
-/// The bindings of `node` that their own author ended, as this store's rows say
-/// it: named as the target of a withdrawal, or as the head of a revocation of the
-/// node's key, by whoever authored the binding.
-async fn ended_by_their_author<D>(dir: &D, node: &str, family: &str) -> std::collections::BTreeSet<ciris_persist::federation::edition2::names::RowId>
-where
-    D: crate::gone::persist::federation::FederationDirectory + ?Sized,
-{
-    use ciris_persist::ask::rows::decode_statement;
-    let mut held = dir.edition2_statements_about(family, node).await.unwrap_or_default();
-    held.extend(dir.edition2_statements_about("key:revocation", node).await.unwrap_or_default());
-    let rows: Vec<_> = held.iter().filter_map(|st| decode_statement(st).ok()).collect();
-    let author_of: std::collections::BTreeMap<_, _> =
-        rows.iter().filter(|r| r.row_type == "delegates_to").filter_map(|r| Some((r.row_id, r.author.clone()?))).collect();
-    let mut out = std::collections::BTreeSet::new();
-    for r in &rows {
-        let role = match (r.row_type.as_str(), r.family.as_str()) {
-            ("withdraws", _) => "target",
-            (_, "key:revocation") => "head",
-            _ => continue,
-        };
-        for n in r.names.iter().filter(|n| n.role == role) {
-            if r.author.is_some() && author_of.get(&n.row) == r.author.as_ref() {
-                out.insert(n.row);
-            }
-        }
-    }
-    out
 }
 
 /// Persist's owner reading of `node` over exactly `bindings`, with nothing

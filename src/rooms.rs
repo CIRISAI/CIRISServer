@@ -3359,9 +3359,10 @@ impl RoomsHost {
             return Err(Refusal::new(409, "call_room_has_no_key", "a public room has no room key"));
         };
         let _ = self.ensure_mint(room, &w, &voice).await?;
+        let minter = self.mints_as(&room.group, &w).await;
         let rid = RoomId(room.group.clone());
         let g = self.keys().await?;
-        g.k().current_key(&rid, w.iss())
+        g.k().current_key(&rid, &minter)
             .map(|(n, _)| n.epoch)
             .ok_or_else(|| keys_err(RoomsError::KeyNotHeld))
     }
@@ -4619,6 +4620,23 @@ impl RoomsHost {
         Ok((w, Some(v)))
     }
 
+    /// The name a key this device makes for the room goes under (persist 63.9.0,
+    /// `RoomGrants::mint_as`; CC 3.3.2): the voice's, while the voice's first key is
+    /// live in the room, and this device's own once that one is off. What is made
+    /// under a name that is off reaches nobody.
+    pub(super) async fn mints_as(&self, group: &str, w: &Writer) -> String {
+        use ciris_persist::ask::key_grants as kg;
+        let (iss, key) = (w.iss().to_owned(), identity_ref(&w.pen.kid));
+        if iss == key {
+            return iss;
+        }
+        let dir = self.engine.federation_directory();
+        match kg::grantable_all(dir.as_ref(), group, &[], kg::GrantSigner { voice: &iss, key: &key }).await {
+            Ok(a) if a.signer_seated && !a.mint_as.is_empty() => a.mint_as,
+            _ => iss,
+        }
+    }
+
     /// Mint before the first sealed write (or after a removal) and grant the
     /// new key to every other key of the wrap set. Returns the recipients
     /// excluded (no `kem_xwing_pubkey` held for them).
@@ -4630,7 +4648,7 @@ impl RoomsHost {
         // grants concluded.
         self.close_a_key_that_reaches_nobody_new(room, voice).await;
         let rid = RoomId(room.group.clone());
-        let minter = w.iss().to_owned();
+        let minter = self.mints_as(&room.group, w).await;
         let current = {
             let g = self.keys().await?;
             g.k().ensure_loaded(&rid).await.map_err(keys_err)?;
@@ -4661,15 +4679,12 @@ impl RoomsHost {
         // device seals (harness 12-12: the contact read neither device of
         // the person). So a further key of a voice (a later device's own
         // room key) waits for the voice's key from the voice's first key,
-        // which reaches it by `grant_held`; with the first key gone, the
-        // lowest key of the voice mints.
-        if voice.of_voice.is_some() {
+        // which reaches it by `grant_held`. With the first key off, every key of
+        // the voice mints under its own name and waits for nobody.
+        if voice.of_voice.is_some() && minter == w.iss() {
             let own = identity_ref(&w.pen.kid);
-            let wrap = self.wrap_set(&room.group).await?;
-            let siblings: Vec<&str> = wrap.iter().filter(|t| t.key != own).filter(|t| t.voice == minter).map(|t| t.key.as_str()).collect();
-            let first_live = siblings.iter().any(|k| *k == minter);
-            let lower_live = siblings.iter().any(|k| *k < own.as_str());
-            if first_live || lower_live {
+            let first_live = self.wrap_set(&room.group).await?.iter().any(|t| t.key != own && t.key == minter);
+            if first_live {
                 return Err(said(
                     409,
                     "community.seating",
@@ -4739,7 +4754,7 @@ impl RoomsHost {
                 tracing::debug!(room = %room.group, minter = %m.minter, epoch = m.epoch, waits_on = m.waiting.len(), failed = ?m.failed,
                     "rooms: who still needs this mint is not fully decided");
             }
-            let forwarded = m.minter != iss;
+            let forwarded = m.minter != iss && m.minter != own;
             // A holder's forward concludes only where it cites the grant that
             // entitles it (Persist 62.8.0).
             if forwarded && m.entitling.is_none() {
@@ -4962,13 +4977,14 @@ impl RoomsHost {
             .ok_or_else(|| write_failed("family", dimension.to_owned()))?;
         let rid = RoomId(room.group.clone());
         let author = w.iss().to_owned();
+        let minter = self.mints_as(&room.group, w).await;
         let kid = w.pen.kid;
         let pt = cde::encode(inner);
         let sealed = {
             let g = self.keys().await?;
             let k = g.k();
             let (name, handle) = k
-                .current_key(&rid, &author)
+                .current_key(&rid, &minter)
                 .ok_or_else(|| keys_err(RoomsError::KeyNotHeld))?;
             let aad = chat_aad(&rid, &author, &name.minter, name.epoch, &family);
             match k.seal(&handle, &author, &kid, &pt, &aad) {
@@ -8357,7 +8373,7 @@ impl RoomsHost {
     /// mint first if this voice has none.
     async fn grant_current_to(&self, room: &RoomView, w: &Writer, voice: &Voice, joiner: &str) -> Result<(), Refusal> {
         let rid = RoomId(room.group.clone());
-        let minter = w.iss().to_owned();
+        let minter = self.mints_as(&room.group, w).await;
         let cur = {
             let g = self.keys().await?;
             g.k().ensure_loaded(&rid).await.map_err(keys_err)?;
@@ -9721,7 +9737,7 @@ impl RoomsHost {
         if v.person != person {
             return Ok(None);
         }
-        let minter = v.writer().await.map_err(store)?.pen.iss;
+        let minter = self.mints_as(&room.group, &v.writer().await.map_err(store)?).await;
         let rid = RoomId(room.group.clone());
         let g = self.keys().await?;
         g.k().ensure_loaded(&rid).await.map_err(keys_err)?;

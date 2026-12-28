@@ -62,8 +62,8 @@ impl RoomsHost {
         if room.duty_holders.values().flatten().any(|k| room.roster.contains(k)) {
             return false;
         }
-        match self.duties(&room.group).await {
-            Ok(held) => held.values().all(BTreeSet::is_empty),
+        match self.nobody_moderates(&room.group).await {
+            Ok(locked) => locked,
             Err(e) => {
                 tracing::debug!(error = %e, room = %crate::connect_requests::short(&room.group), "whether a room has a moderator does not read yet; it counts as having one");
                 false
@@ -78,6 +78,14 @@ impl RoomsHost {
             Ok(held) => held.into_iter().filter(|(_, k)| !k.is_empty()).map(|(d, k)| (d, k.into_iter().collect())).collect(),
             Err(_) => room.duty_holders.clone(),
         }
+    }
+
+    /// Persist's word on the lock (`ask::elections::room_election`), and not a look
+    /// at the holders: any duty keeps a room open, and a holder with no live key
+    /// left is none.
+    async fn nobody_moderates(&self, group: &str) -> Result<bool, seats::AskError> {
+        let gid = seats::group_id32(group).ok_or(seats::AskError::NoRoom)?;
+        ciris_persist::ask::elections::room_election(self.engine.federation_directory().as_ref(), &gid).await.map(|e| e.locked)
     }
 
     /// Persist's reading, kept until a statement changes: the list asks it of
@@ -128,7 +136,8 @@ impl RoomsHost {
                 offers.push(DutyOffer { row, to: member.clone(), by, accepted });
             }
         }
-        Ok(Moderators { now, locked: held.values().all(BTreeSet::is_empty), offers })
+        let locked = self.nobody_moderates(&room.group).await.map_err(|e| undecided(e.to_string()))?;
+        Ok(Moderators { now, locked, offers })
     }
 
     /// Offer `member` to moderate `room` with `person`'s key in it; where another
