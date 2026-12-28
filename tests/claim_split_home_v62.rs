@@ -306,6 +306,10 @@ async fn a_split_home_is_claimed_and_owned_on_v62() {
     assert!(own::ensure_agent_owned(&engine, &person_signer).await.expect("the owner owns the agent"));
     assert_eq!(own::node_owner(&engine, &agent).await.expect("read"), Some(person.clone()));
     assert!(!own::ensure_agent_owned(&engine, &person_signer).await.expect("again"), "stated once");
+    // An agent is not a device of theirs: what reads a person's devices finds
+    // the node alone.
+    assert_eq!(own::nodes_owned_by(dir_.as_ref(), &person).await.expect("nodes_owned_by"), [node.clone()]);
+    assert_eq!(own::agents_owned_by(dir_.as_ref(), &person).await.expect("agents_owned_by"), [agent.clone()]);
     assert_eq!(own::owner_of(dir_.as_ref(), &node).await.expect("owner_of"), Some(person.clone()));
     // …so the owner can grant analyze:capacity for the agent to this node.
     let pen = ciris_server::rooms::Writer::of(Arc::new(person_signer)).await.expect("the owner's pen");

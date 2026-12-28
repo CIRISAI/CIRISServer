@@ -405,6 +405,8 @@ Nothing changes in what you call. What changes underneath:
   ceremony for the agent with the human's own pen (`self_at_login`, the agent
   as an occurrence of the human, the node as the `server` device), so the fold
   finds the person behind the agent. No second owner-binding is written.
+  (Since 0.7.11 the agent is nobody's occurrence: its key has an owner binding
+  of its own, see §7.)
 - **Earlier machine-authored grants are re-signed by the owner** at boot and
   after your author door, each new row naming the agent, policy carried off
   the live row. The machine-signed rows stay until the machine withdraws them.
@@ -540,6 +542,92 @@ What this means for you:
 - The user-signer alias flip (edge v24.2.0 §4) is deferred to CIRISServer#597;
   production is unaffected.
 - Client-signed (2-phase) consent for hardware-custodied owners — CIRISServer#599 (open for that item).
+
+## 7. One agent on several devices: 0.7.11 (CIRISAgent#840, added 2026-12-26)
+
+One agent can run on more than one of its owner's devices, each with a store of
+its own. What it keeps is the same in all of them, by the same road a person's
+own content takes between their devices: signed rows placed at `self`, which the
+node offers only to the nodes of the same person. Persist holds the rules
+(63.8.0, `ciris_persist::ask::{agent_keys, agent_records}`), Edge carries the
+rows with no change of its own, and the text is CC 3.3.6 and CC 3.1.3.4 on the
+Constitution's `feature/agent-occurrences`.
+
+### 7a. Whose the agent is, and its keys (`src/agent_places.rs`)
+
+- Every home's agent has a key of its own, and every such key has an owner
+  binding placed at `self`. The node writes it, with the statement of the content
+  keys of the home's store, wherever the owner's key opens on the home: at the
+  claim, at the start, and when a device is added. A binding the owner took back
+  is not written again.
+- Two homes of one owner run two agents until the owner says otherwise.
+  `POST /v1/self/agents/{agent_key_id}/places`, asked at the home that is to
+  become a place of agent A, adds the home's key to A's. From then on the key
+  signs as A.
+- `GET /v1/self/agents` lists the agents of the person signed in, each with its
+  places. `POST /v1/self/agents/{agent_key_id}/places/{key_id}/end` ends one;
+  `"keep"` in its body says whether what the agent wrote there stands.
+- The first key is the agent's identity. It does not end alone, and an agent that
+  runs in other places cannot become a place of another.
+- **A home the owner's key never comes to** (a managed agent): the node lists what
+  the owner has to sign among the owner requests (`GET /v1/self/owner-requests`,
+  kinds `agent_binding` and `agent_key`), and the route above answers 409
+  `agent_places.sign_elsewhere` with the requests in its body. The owner's device
+  signs them as it signs the others. A client hands a request on with every member
+  it came with, the ones it does not know included (`agent_key`, `rows`). A new
+  home takes two rounds: its content keys can be stated once the agent has its
+  owner.
+- "Start over" and "Erase everything" end the agent on the device with the owner's
+  bindings of the node. Where it is the agent's first home and others are live,
+  nothing of the agent ends, and the answer says so (`src/owner_binding_ends.rs`).
+
+### 7b. What the brain calls
+
+The brain says which of its nodes the agent keeps; the node carries whatever has a
+record. Every call blocks and releases the GIL: not on an event loop.
+
+- `engine.agent_graph_put_node(node_json, expected_version)`,
+  `engine.agent_graph_put_edge(edge_json)`,
+  `engine.agent_graph_forget_node(node_id, scope)`: persist's, in the wheel like
+  the rest of its engine. A put writes the graph's node and its record in one step.
+  It answers `{"version", "recorded", "reason"?}`: where no record can be made
+  (`agent_without_owner`, `waiting`, `too_large`, and so on) the node is in the graph
+  of this place only, and is recorded when it is put again.
+- `ciris_server.agent_graph_changes(since)`: the nodes that the other places
+  changed, and who the agent is (`agent`, its number of `places`, and `not_ready`
+  where no record can be made here yet). `None` where the node keeps no agent's
+  graph.
+- The node brings the graph to the rows that came by itself
+  (`src/agent_state.rs`): the brain reads its graph as before and drops what it
+  holds of it in memory.
+- `ciris_server.agent_who_decides(what, asked_ms)` and
+  `ciris_server.agent_has_decided(what, asked_ms, outcome, why=None)`: what the
+  agent decides once for all its places, its wakeup and its shutdown
+  (`src/agent_decisions.rs`). A place that is asked writes that it is deciding
+  and tells the owner's linked nodes so, over the mesh's request door; each
+  answers with what its own place said, and the earliest decides. A linked node
+  that gives no answer is waited for eight seconds. The outcome is told in the
+  same way; the rows say the same and stay. The answer is `here`, `elsewhere`
+  (ask again) or `decided` with the outcome.
+  `completed` holds for an hour in the other places; any other outcome answers
+  only those who were waiting for it. It is no lock: places that cannot reach
+  each other each decide, and so does one that has waited five minutes. Nobody
+  waits where no other node of the owner's is linked; what was decided is written
+  all the same, for a place that is started later.
+
+### 7c. What stays apart
+
+Traces, the consent to them and the capacity scores are read per key, so each
+place has its own. The rows of a deferral and of an identity amendment speak for
+the agent whichever of its keys signed them.
+
+### 7d. Not in this cut
+
+- Tasks, thoughts, tickets, secrets, the audit chain and token revocations stay in
+  their place.
+- The owner requests are carried by the owner's client, not over the mesh
+  (CIRISPersist#1140).
+- No screen of the client lists an agent's places yet.
 
 ## Top 3 gaps where Rust does NOT yet fully cover Python (block clean deletion)
 

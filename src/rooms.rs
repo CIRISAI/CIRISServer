@@ -4766,9 +4766,9 @@ impl RoomsHost {
         let mut sent = 0usize;
         let mut later = 0usize;
         for r in m.to.iter().filter(|r| r.to.key != own) {
-            // The recipient and the minter are seated under different heads
-            // (two people let in at the same moment): no grant can conclude
-            // before the heads are joined (#1124). Persist names it again.
+            // The heads held here do not seat the recipient and the minter,
+            // not even together: no grant can conclude yet. Persist names it
+            // again.
             let Some(head) = &r.head else {
                 later += 1;
                 continue;

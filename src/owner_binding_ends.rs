@@ -71,6 +71,13 @@
 //! this node's owner reading ([`is_ended`], read by
 //! `ownership::node_owner_in`), so the node cannot read as owned between the
 //! old binding's arrival and the end's conclusion at the door.
+//!
+//! **The agent of this home goes with it** (0.7.11, [`sign_agent_ends`]). Its
+//! key stays in the home as the node's does, and since 0.7.11 the owner's
+//! binding of it is a row their other nodes hold: it would be that person's
+//! agent still, on a device somebody else claims. So the same act ends that
+//! binding, and the key's place in an agent that runs on other devices. They
+//! are kept as one more entry of [`FILE`], about the agent's key.
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -92,14 +99,15 @@ const SETTLE_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
 /// The ends a reset signed, as kept in [`FILE`]. Every byte field is hex.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Ends {
-    /// The node whose bindings end.
+    /// The node whose bindings end; in the entry of the home's agent, its key.
     pub node: String,
     /// The owner who signed the ends.
     pub owner: String,
     /// The row ids of the bindings ended.
     pub bindings: Vec<String>,
     /// The signed ends, one per binding: a `key:revocation:v1`, or for a
-    /// binding addressed to a contact a `withdraws`.
+    /// binding addressed to a contact a `withdraws`. For an agent's key also the
+    /// `identity:occurrence_revocation` of its place in another agent.
     pub statements: Vec<String>,
     /// Round 5: the statements of each binding ended (all its voices) and of
     /// the rows it names, transitively, as far as this store held them, put
@@ -227,8 +235,97 @@ pub fn instant_of_node_end(row: &ciris_persist::federation::edition2::door::Admi
     (row.family == "key:revocation" || (row.row_type == "withdraws" && !addressed)).then_some(row.asserted_at_ms)
 }
 
+/// What a person has stated of owning a key, as far as this store holds it.
+pub(crate) struct Stated {
+    /// Their bindings of it that nothing ended, each with their own statement.
+    pub(crate) live: std::collections::BTreeMap<
+        ciris_persist::federation::edition2::names::RowId,
+        (Vec<u8>, ciris_persist::federation::edition2::door::AdmittedRow),
+    >,
+    /// When they last ended one of them (POSIX ms).
+    pub(crate) ended_at_ms: Option<u64>,
+}
+
+/// `owner`'s bindings of `key`: `delegates_to` rows about it that `owner`
+/// authored. A `withdraws` copies its target's family and `sub`, so it is in the
+/// same list and is left out; an in-room binding is a room's delivery row, not
+/// the key's owner.
+///
+/// Ended are the targets of every withdrawal of this family about the key, and
+/// what the owner's revocations about it name.
+///
+/// # Errors
+/// A directory read.
+pub(crate) async fn stated_by<D>(dir: &D, owner: &str, key: &str) -> Result<Stated, String>
+where
+    D: crate::gone::persist::federation::FederationDirectory + ?Sized,
+{
+    use ciris_persist::federation::edition2::names::RowId;
+    let family = ciris_verify_core::namespace_match::family_id(crate::auth::ownership::OWNERSHIP_FAMILY);
+    let held = dir
+        .edition2_statements_about(&family, key)
+        .await
+        .map_err(|e| format!("read the owner bindings of {key}: {e}"))?;
+    let revocations = dir.edition2_statements_about("key:revocation", key).await.unwrap_or_default();
+    let mut ended: BTreeSet<RowId> = BTreeSet::new();
+    let mut ended_at_ms = None;
+    for st in held.iter().chain(revocations.iter()) {
+        if let Ok(r) = ciris_persist::ask::rows::decode_statement(st) {
+            let owners = r.author.as_deref() == Some(owner);
+            let withdrawal = r.row_type == "withdraws";
+            let owners_revocation = r.family == "key:revocation" && owners;
+            for n in &r.names {
+                if (withdrawal && n.role == "target") || (owners_revocation && n.role == "head") {
+                    ended.insert(n.row);
+                    if owners {
+                        ended_at_ms = ended_at_ms.max(Some(r.asserted_at_ms));
+                    }
+                }
+            }
+        }
+    }
+    let mut live = std::collections::BTreeMap::new();
+    for st in &held {
+        if crate::room_binding::in_room_binding_of(st).is_some() {
+            continue;
+        }
+        let Ok(r) = ciris_persist::ask::rows::decode_statement(st) else { continue };
+        if r.row_type != "delegates_to" || r.author.as_deref() != Some(owner) || ended.contains(&r.row_id) {
+            continue;
+        }
+        if r.iss == owner || !live.contains_key(&r.row_id) {
+            live.insert(r.row_id, (st.clone(), r));
+        }
+    }
+    Ok(Stated { live, ended_at_ms })
+}
+
+/// **Whether `owner` took `key` back since they claimed `node`**, the node it
+/// signs on. The server states the owner's binding of an agent's key by itself
+/// ([`crate::agent_places::owed`]), and never one the owner ended: that is
+/// theirs to undo. The end a Start over signs is older than the claim that
+/// follows it, and stands in nobody's way.
+///
+/// # Errors
+/// A directory read.
+pub(crate) async fn taken_back<D>(dir: &D, owner: &str, key: &str, node: &str) -> Result<bool, String>
+where
+    D: crate::gone::persist::federation::FederationDirectory + ?Sized,
+{
+    let Some(ended) = stated_by(dir, owner, key).await?.ended_at_ms else {
+        return Ok(false);
+    };
+    // The claim is the first of the node's bindings: announcing the node or
+    // adding a contact makes more of them later.
+    let claimed = stated_by(dir, owner, node).await?.live.values().map(|(_, r)| r.asserted_at_ms).min();
+    Ok(claimed.is_none_or(|claimed| ended >= claimed))
+}
+
 /// The most rows kept as an end's past (the binding and what it names).
 const PAST_MAX: usize = 256;
+
+/// The row by which an owner ends a key's place in an agent (CC 3.3.6).
+const PLACE_END: &str = "identity:occurrence_revocation";
 
 /// Sign the end of every live owner binding of `node` by its owner, with the
 /// owner's pen `owner_signer` (opened for the act). `Ok(None)`: the node reads
@@ -240,8 +337,8 @@ const PAST_MAX: usize = 256;
 /// contact by a withdrawal of the person's statement of it
 /// (`claim_withdraw`; `claim_withdraw_voiced` naming the device's voice head
 /// where the pen's key is not the person's own identity key). Rows the
-/// person's statements already ended are skipped. Every row states one
-/// instant.
+/// person's statements already ended are skipped ([`stated_by`]). Every row
+/// states one instant.
 ///
 /// # Errors
 /// The pen is not a key of the node's owner; a read; a draft or signature.
@@ -262,44 +359,7 @@ pub async fn sign_ends(engine: &Engine, owner_signer: &LocalSigner, node: &str) 
     if !crate::auth::verify::signer_is_owner(engine, &pen.iss, &owner).await {
         return Err(format!("{} is not a key of {owner}, the owner of this node", pen.iss));
     }
-    let family = ciris_verify_core::namespace_match::family_id(crate::auth::ownership::OWNERSHIP_FAMILY);
-    let held = dir
-        .edition2_statements_about(&family, node)
-        .await
-        .map_err(|e| format!("read the owner bindings of {node}: {e}"))?;
-    let revocations = dir.edition2_statements_about("key:revocation", node).await.unwrap_or_default();
-    // What is ended already: the targets of every withdrawal of this family
-    // about the node, and what the owner's revocations about it name.
-    let mut ended: BTreeSet<RowId> = BTreeSet::new();
-    for st in held.iter().chain(revocations.iter()) {
-        if let Ok(r) = ciris_persist::ask::rows::decode_statement(st) {
-            let withdrawal = r.row_type == "withdraws";
-            let owners_revocation = r.family == "key:revocation" && r.author.as_deref() == Some(owner.as_str());
-            for n in &r.names {
-                if (withdrawal && n.role == "target") || (owners_revocation && n.role == "head") {
-                    ended.insert(n.row);
-                }
-            }
-        }
-    }
-    // The owner's live bindings of this node: `delegates_to` rows about it
-    // the owner authored (a `withdraws` copies its target's family and `sub`,
-    // so it is in this list too and is left out; an in-room binding is a
-    // room's delivery row, not the node's owner), with the owner's statement.
-    let mut bindings: std::collections::BTreeMap<RowId, (Vec<u8>, ciris_persist::federation::edition2::door::AdmittedRow)> =
-        std::collections::BTreeMap::new();
-    for st in &held {
-        if crate::room_binding::in_room_binding_of(st).is_some() {
-            continue;
-        }
-        let Ok(r) = ciris_persist::ask::rows::decode_statement(st) else { continue };
-        if r.row_type != "delegates_to" || r.author.as_deref() != Some(owner.as_str()) || ended.contains(&r.row_id) {
-            continue;
-        }
-        if r.iss == owner || !bindings.contains_key(&r.row_id) {
-            bindings.insert(r.row_id, (st.clone(), r));
-        }
-    }
+    let bindings = stated_by(dir.as_ref(), &owner, node).await?.live;
     // A bound key (a joined device) names its voice head, so the withdrawal
     // is read as the person and not as the bare key.
     let voice = if own_ref == pen.iss {
@@ -352,45 +412,8 @@ pub async fn sign_ends(engine: &Engine, owner_signer: &LocalSigner, node: &str) 
             .map_err(|e| format!("sign the end of binding {}: {e}", id.hex()))?;
         statements.push(hex::encode(draft.assemble(sig)));
     }
-    // The bindings and what they name, as far as held, deepest last (put in
-    // reverse, so a row goes in after what it names).
-    let mut past: Vec<String> = Vec::new();
-    let mut seen: BTreeSet<RowId> = BTreeSet::new();
-    let mut queue: std::collections::VecDeque<RowId> = bindings.keys().copied().collect();
-    while let Some(id) = queue.pop_front() {
-        if !seen.insert(id) || seen.len() > PAST_MAX {
-            continue;
-        }
-        let voices = dir.edition2_voices(&id).await.unwrap_or_default();
-        for v in &voices {
-            past.push(hex::encode(v));
-            if let Ok(r) = ciris_persist::ask::rows::decode_statement(v) {
-                queue.extend(r.names.iter().map(|n| n.row));
-            }
-        }
-    }
-    past.reverse();
-    // The key records of every key that signed one of these rows, before them.
-    // A signature counts only where a held record of its key covers its
-    // instant (CC 2.4.1.1), and the cleared store makes the node a NEW record,
-    // dated after the node's own voice on the old binding: without the old
-    // record that voice is not covered, the binding is not read, and its end
-    // concludes nothing.
-    let mut signers: BTreeSet<String> = BTreeSet::from([node.to_owned(), owner.clone(), pen.iss.clone(), own_ref.clone()]);
-    for r in past.iter().filter_map(|h| hex::decode(h).ok()).filter_map(|b| ciris_persist::ask::rows::decode_statement(&b).ok()) {
-        signers.insert(ciris_verify_core::edition2::identity_ref(&r.kid));
-        signers.insert(r.iss);
-    }
-    let mut records: Vec<String> = Vec::new();
-    for key in &signers {
-        let held = dir
-            .edition2_statements_about(ciris_verify_core::edition2::keys::KEY_RECORD_FAMILY, key)
-            .await
-            .map_err(|e| format!("read the key records of {key}: {e}"))?;
-        records.extend(held.iter().map(hex::encode).filter(|h| !past.contains(h)));
-    }
-    records.append(&mut past);
-    let past = records;
+    let signers = [node.to_owned(), owner.clone(), pen.iss.clone(), own_ref.clone()];
+    let past = past_of(dir.as_ref(), bindings.keys().copied(), signers).await?;
     let owner_key_record = crate::auth::ownership::held_own_key_record(engine, &owner).await.map(hex::encode);
     Ok(Some(Ends {
         node: node.to_owned(),
@@ -401,6 +424,138 @@ pub async fn sign_ends(engine: &Engine, owner_signer: &LocalSigner, node: &str) 
         owner_key_record,
         at_ms,
     }))
+}
+
+/// The statements of `rows` and of what they name, as far as held, each after
+/// what it names, behind the key records of every key that signed one of them
+/// and of `signers`.
+///
+/// A signature counts only where a held record of its key covers its instant
+/// (CC 2.4.1.1), and the cleared store makes the node a NEW record, dated after
+/// the node's own voice on the old binding: without the old record that voice
+/// is not covered, the binding is not read, and its end concludes nothing.
+///
+/// What an end holds good of a key (`refs.trusted_through`) is left out: that is
+/// what the agent wrote, and the end stands without it.
+async fn past_of<D>(
+    dir: &D,
+    rows: impl IntoIterator<Item = ciris_persist::federation::edition2::names::RowId>,
+    signers: impl IntoIterator<Item = String>,
+) -> Result<Vec<String>, String>
+where
+    D: crate::gone::persist::federation::FederationDirectory + ?Sized,
+{
+    let mut past: Vec<String> = Vec::new();
+    let mut signers: BTreeSet<String> = signers.into_iter().collect();
+    let mut seen = BTreeSet::new();
+    let mut queue: std::collections::VecDeque<_> = rows.into_iter().collect();
+    // Deepest last, so that the reverse puts a row after what it names.
+    while let Some(id) = queue.pop_front() {
+        if !seen.insert(id) || seen.len() > PAST_MAX {
+            continue;
+        }
+        for v in dir.edition2_voices(&id).await.unwrap_or_default() {
+            past.push(hex::encode(&v));
+            if let Ok(r) = ciris_persist::ask::rows::decode_statement(&v) {
+                queue.extend(r.names.iter().filter(|n| n.role != "trusted_through").map(|n| n.row));
+                signers.insert(ciris_verify_core::edition2::identity_ref(&r.kid));
+                signers.insert(r.iss);
+            }
+        }
+    }
+    past.reverse();
+    let mut records: Vec<String> = Vec::new();
+    for key in &signers {
+        let held = dir
+            .edition2_statements_about(ciris_verify_core::edition2::keys::KEY_RECORD_FAMILY, key)
+            .await
+            .map_err(|e| format!("read the key records of {key}: {e}"))?;
+        records.extend(held.iter().map(hex::encode).filter(|h| !past.contains(h)));
+    }
+    records.append(&mut past);
+    Ok(records)
+}
+
+/// What a reset does about the agent that runs on this home.
+#[derive(Debug, Clone)]
+pub enum AgentEnds {
+    /// None of the node owner's runs here.
+    Nobody,
+    /// Its key is no agent's of theirs from now on: the ends, signed.
+    Ended(Ends),
+    /// The key is the identity of an agent that runs on other devices of theirs
+    /// as well. To end it would end the agent on all of them, so nothing is
+    /// signed and it stays theirs.
+    RunsElsewhere,
+    /// The ends could not be signed. The owner can end the place from another
+    /// device of theirs, so this is said and stops no reset.
+    NotEnded(String),
+}
+
+/// **The same for the agent whose engine this is**, on the node `node` of the
+/// person `owner_signer` signs for: the end of their binding of its key, and
+/// where the key is a further place of an agent that runs elsewhere, the end of
+/// that place, holding good what was written here. Nothing is stored.
+///
+/// An agent of somebody else's is left alone, whoever owns the node.
+pub async fn sign_agent_ends(engine: &Engine, owner_signer: &LocalSigner, node: &str) -> AgentEnds {
+    match agent_ends(engine, owner_signer, node).await {
+        Ok(ends) => ends,
+        Err(why) => AgentEnds::NotEnded(why),
+    }
+}
+
+async fn agent_ends(engine: &Engine, owner_signer: &LocalSigner, node: &str) -> Result<AgentEnds, String> {
+    let Some(person) = crate::auth::ownership::node_owner(engine, node).await? else {
+        return Ok(AgentEnds::Nobody);
+    };
+    let Some(at) = crate::agent_places::here(engine).await.map_err(|e| e.to_string())? else {
+        return Ok(AgentEnds::Nobody);
+    };
+    let further = at.agent != at.key;
+    let dir = engine.federation_directory();
+    if !further {
+        let now = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or(0);
+        let places = ciris_persist::ask::agent_keys::keys_of_agent(dir.as_ref(), &at.key, now)
+            .await
+            .map_err(|e| format!("the places of {}: {e}", at.key))?;
+        if at.owner.as_ref() == Some(&person) && places.iter().any(|k| k.live) {
+            return Ok(AgentEnds::RunsElsewhere);
+        }
+    }
+    let bound = crate::auth::ownership::node_owner(engine, &at.key).await?;
+    let mut ends = if bound.as_ref() == Some(&person) {
+        sign_ends(engine, owner_signer, &at.key).await?
+    } else {
+        None
+    };
+    if further && at.owner.as_ref() == Some(&person) {
+        let signed = crate::agent_places::signed_ends(engine, owner_signer, &at.agent, &at.key)
+            .await
+            .map_err(|e| e.to_string())?;
+        // What the end of the place needs to be read: the rows that made it one.
+        let named = signed
+            .iter()
+            .filter_map(|s| ciris_persist::ask::rows::decode_statement(s).ok())
+            .flat_map(|r| r.names)
+            .filter(|n| n.role != "trusted_through")
+            .map(|n| n.row);
+        let past = past_of(dir.as_ref(), named, [at.key.clone(), at.agent.clone(), person.clone()]).await?;
+        let owner_key_record = crate::auth::ownership::held_own_key_record(engine, &person).await.map(hex::encode);
+        let e = ends.get_or_insert_with(|| Ends {
+            node: at.key.clone(),
+            owner: person,
+            bindings: Vec::new(),
+            statements: Vec::new(),
+            past: Vec::new(),
+            owner_key_record,
+            at_ms: u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or(0),
+        });
+        e.statements.extend(signed.iter().map(hex::encode));
+        let new: Vec<String> = past.into_iter().filter(|h| !e.past.contains(h)).collect();
+        e.past.extend(new);
+    }
+    Ok(ends.map_or(AgentEnds::Nobody, AgentEnds::Ended))
 }
 
 /// Add `ends` to the list kept in the home.
@@ -545,6 +700,8 @@ pub async fn concluded(engine: &Engine, ends: &Ends, this_node: Option<&str>) ->
         .unwrap_or_default();
     // A withdrawal (of an addressed binding) is kept in its target's family.
     held.extend(dir.edition2_statements_about(&family, &ends.node).await.unwrap_or_default());
+    let place_ends = ciris_verify_core::namespace_match::family_id(PLACE_END);
+    held.extend(dir.edition2_statements_about(&place_ends, &ends.node).await.unwrap_or_default());
     if !ends.statement_bytes().iter().all(|s| held.contains(s)) {
         return false;
     }

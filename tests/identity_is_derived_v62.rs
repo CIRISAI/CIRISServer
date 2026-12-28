@@ -83,7 +83,7 @@ async fn a_key_id_is_derived_from_its_key_and_a_claimed_one_is_refused() {
     println!("node {} and person {} are derived", a.node_key, a.person);
 
     // 2. A real node row (the agent's deferral request) as the payload.
-    let req = ciris_server::agent_deferral::emit_deferral_request(&a.engine, "ids-1", &"22".repeat(32), None)
+    let req = ciris_server::agent_deferral::emit_deferral_request(&a.engine, "ids-1", &"22".repeat(32))
         .await
         .expect("request");
     let rid = RowId(hex::decode(&req).unwrap().try_into().unwrap());

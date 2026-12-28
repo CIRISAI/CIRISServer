@@ -202,7 +202,7 @@ async fn real_rows_on_a_node() {
     let a = rooms_support::node("profile", 0x5e, None).await;
     a.claimed.as_ref().expect("the node is claimed");
     let amendment_digest = "cd".repeat(32);
-    let req = d::emit_deferral_request(&a.engine, "deferral-p", &"22".repeat(32), None).await.expect("request");
+    let req = d::emit_deferral_request(&a.engine, "deferral-p", &"22".repeat(32)).await.expect("request");
     let resp = d::sign_deferral_response(&a.engine, &a.pen, &req, true, Some(&amendment_digest))
         .await
         .expect("approval");
@@ -214,7 +214,26 @@ async fn real_rows_on_a_node() {
     assert_eq!(p["rows"][&am1]["answer"], "counted", "{p}");
     assert!(p["rows"][&am1]["reason"].is_null(), "{p}");
     assert_eq!(p["state"], "anchored", "{p}");
-    let got = d::deferral_rows(&a.engine, &[resp]).await.unwrap();
+    let got = d::deferral_rows(&a.engine, &[resp.clone()]).await.unwrap();
     println!("the approval as held: {}", got[0]);
+
+    // An amendment IN THE AGENT'S NAME by a key that is not the agent's (here
+    // its owner's) is not the agent's word, whatever the door does with it.
+    let raw = |hex: &str| <[u8; 32]>::try_from(hex::decode(hex).unwrap()).unwrap();
+    let forged = ciris_persist::ask::produce::Pen { kid: a.pen.pen.kid, iss: agent.clone() };
+    let draft = ciris_persist::ask::produce::identity_amendment(
+        &forged,
+        &raw(&amendment_digest),
+        &raw(&resp),
+        Some(&raw(&am1)),
+        ciris_persist::ask::produce::DeferralCell::Steward,
+        u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap(),
+    )
+    .expect("draft");
+    let signed = a.pen.sign(&draft).await.expect("signed");
+    let put = a.engine.put_edition2_statement(&signed, None).await;
+    println!("an amendment by a key that is not the agent's: {put:?}");
+    let after = ciris_server::amendment_profile::amendment_profile(&a.engine, &agent).await.expect("profile");
+    assert_eq!(after, p, "nothing it says changes the agent's profile");
     let _ = std::fs::remove_dir_all(&a.home);
 }

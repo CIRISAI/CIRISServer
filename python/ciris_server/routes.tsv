@@ -206,6 +206,9 @@ POST	/v1/self/add-device/{link}/confirm
 POST	/v1/self/add-device/{link}/deny
 GET	/v1/self/age
 POST	/v1/self/age
+GET	/v1/self/agents
+POST	/v1/self/agents/{agent_key_id}/places
+POST	/v1/self/agents/{agent_key_id}/places/{key_id}/end
 POST	/v1/self/associate
 GET	/v1/self/blocked
 DELETE	/v1/self/consent/capacity-analysis

@@ -733,6 +733,24 @@ def _server_message_texts_all(root: Path) -> Dict[str, List[str]]:
 # `src/operator_surface.rs`, on a surface that advertises `source_locale` and
 # could not honour it.
 KNOWN_UNLOCALIZED: Tuple[str, ...] = (
+    # QUEUED 0.7.11 (CIRISAgent#840): an agent that runs on several of its
+    # owner's devices (`/v1/self/agents`), and what a reset says of the agent
+    # that ran on the device. No client has a screen for them yet; they are paid
+    # at the client release that brings one.
+    "agent_places.failed",
+    "agent_places.first_place",
+    "agent_places.has_places",
+    "agent_places.itself_a_place",
+    "agent_places.keep_required",
+    "agent_places.no_agent_here",
+    "agent_places.not_a_place",
+    "agent_places.not_counted",
+    "agent_places.not_yours",
+    "agent_places.place_of_another",
+    "agent_places.sign_elsewhere",
+    "agent_places.waiting",
+    "system_data.agent_not_ended",
+    "system_data.agent_runs_elsewhere",
     # 0.7.7 (2026-12-22). Words agreed with the client and filed there
     # (CIRISClient#638, #640); paid at the client release after 0.7.0.
     # 0.7.7: connect requests (feature `contacts:connect-request`). The ids are

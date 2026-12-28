@@ -35,6 +35,22 @@ pub struct Node {
     pub pen: ciris_server::rooms::Writer,
     /// The claim's answer: `Err` names why the node has no owner.
     pub claimed: Result<(), String>,
+    /// The engine that signs as the agent, on a home that runs one
+    /// ([`node_with_agent`]). `engine` signs as the node either way.
+    pub agent: Option<Arc<Engine>>,
+}
+
+/// A composite signer from seeds, as a home's key files hold one.
+fn signer_of(seed: u8, alias: &str) -> Arc<LocalSigner> {
+    use ciris_keyring::MlDsa65SoftwareSigner;
+    use ed25519_dalek::SigningKey;
+    let pqc = MlDsa65SoftwareSigner::from_seed_bytes(&[seed ^ 0x55; 32], format!("{alias}-pqc")).expect("pqc seed");
+    Arc::new(LocalSigner::from_parts(
+        SigningKey::from_bytes(&[seed; 32]),
+        alias.to_owned(),
+        Some(Arc::new(pqc)),
+        Some(format!("{alias}-pqc")),
+    ))
 }
 
 pub fn temp_home(tag: &str) -> PathBuf {
@@ -96,6 +112,29 @@ impl Node {
     pub async fn post(&self, path: &str, body: Value) -> (StatusCode, Value) {
         call(&self.chat, "POST", path, Some(&self.token), Some(body)).await
     }
+    /// The node of somebody's, whose mesh has been shut down, started again on
+    /// its home.
+    pub async fn started_again(mut self, listen: SocketAddr, bootstrap: Vec<SocketAddr>) -> Node {
+        let at = (listen, bootstrap);
+        let mesh =
+            start_mesh(self.name, &self.engine, &self.home, &self.node_key, at, true, &self.inbox, None, None).await;
+        (self.rooms, self.chat) = rooms_and_chat(&self.engine, &self.home, Some(&mesh), &self.inbox);
+        self.mesh = Some(mesh);
+        self
+    }
+    /// The node of somebody's, whose mesh has been shut down, after "Start over":
+    /// the store is gone, every key of the home is kept, and the same person
+    /// claims it once more. `seed`, `agent`: the seeds it was made with.
+    #[allow(dead_code)]
+    pub async fn started_over(self, seed: u8, agent: u8, listen: SocketAddr, bootstrap: Vec<SocketAddr>) -> Node {
+        let Node { name, home, engine, agent: brain, .. } = self;
+        drop((engine, brain));
+        for file in ["ciris.db", "ciris.db-wal", "ciris.db-shm"] {
+            let _ = std::fs::remove_file(home.join(file));
+        }
+        let _ = std::fs::remove_dir_all(home.join("data"));
+        node_in(home, name, seed, Some((listen, bootstrap)), None, None, true, Some(agent)).await
+    }
     pub async fn delete(&self, path: &str) -> (StatusCode, Value) {
         call(&self.chat, "DELETE", path, Some(&self.token), None).await
     }
@@ -127,14 +166,93 @@ pub async fn node_full(
     call_ports: Option<ciris_server::call_wire::CallPorts>,
     choices: Option<(ciris_server::setup_options::SetupChoices, ciris_server::setup_options::NodeClass)>,
 ) -> Node {
-    node_inner(name, seed, mesh, call_ports, choices, true).await
+    node_inner(name, seed, mesh, call_ports, choices, true, None).await
 }
 
 /// 0.6 rev 20: a node whose person is minted but which nobody claimed (a new
 /// device at first run): no owner binding, `claimed` is `Err`.
 #[allow(dead_code)]
 pub async fn node_unclaimed(name: &'static str, seed: u8, mesh: Option<(SocketAddr, Vec<SocketAddr>)>) -> Node {
-    node_inner(name, seed, mesh, None, None, false).await
+    node_inner(name, seed, mesh, None, None, false, None).await
+}
+
+/// A home that runs an agent, as an install with one is: the agent's engine
+/// opened the store and registered its key (`agent` its seed), and the node
+/// signs with its own. `claim`: whether its person has claimed it.
+#[allow(dead_code)]
+pub async fn node_with_agent(
+    name: &'static str,
+    seed: u8,
+    agent: u8,
+    mesh: Option<(SocketAddr, Vec<SocketAddr>)>,
+    claim: bool,
+) -> Node {
+    node_inner(name, seed, mesh, None, None, claim, Some(agent)).await
+}
+
+/// The engine an agent opens at a start: its key's record is in the store.
+#[allow(dead_code)]
+pub async fn agent_engine(name: &str, seed: u8, dsn: &str) -> Arc<Engine> {
+    let agent = Engine::with_signer(signer_of(seed, &format!("qa-{name}-agent")), dsn).await.expect("engine");
+    agent.register_self_federation_key("agent", None, None).await.expect("the agent registers its key");
+    Arc::new(agent)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn start_mesh(
+    name: &str,
+    engine: &Arc<Engine>,
+    home: &std::path::Path,
+    node_key: &str,
+    (listen, bootstrap): (SocketAddr, Vec<SocketAddr>),
+    owned: bool,
+    inbox: &Arc<ciris_server::rooms::Inbox>,
+    call_ports: Option<ciris_server::call_wire::CallPorts>,
+    choices: Option<(ciris_server::setup_options::SetupChoices, ciris_server::setup_options::NodeClass)>,
+) -> Arc<ciris_server::mesh_runtime::MeshRuntime> {
+    let start = ciris_server::mesh_runtime::MeshStart {
+        identity_dir: home.join("identity"),
+        data_dir: home.join("data"),
+        key_id: node_key.to_owned(),
+        listen: Some(listen),
+        bootstrap,
+        ws: Default::default(),
+        serve_nodes: Vec::new(),
+        announced: true,
+        owned,
+        mail_host: Some(Arc::clone(inbox) as Arc<dyn ciris_edge::mesh::wire::mailbox::MailHost>),
+        call_ports,
+        choices,
+        interfaces: Vec::new(),
+        transport: false,
+        port_mapping: false,
+    };
+    ciris_server::mesh_runtime::MeshRuntime::start(Arc::clone(engine), start)
+        .await
+        .expect("mesh start step")
+        .unwrap_or_else(|| panic!("{name}: edge refused the mesh start (see the log)"))
+}
+
+fn rooms_and_chat(
+    engine: &Arc<Engine>,
+    home: &std::path::Path,
+    mesh: Option<&Arc<ciris_server::mesh_runtime::MeshRuntime>>,
+    inbox: &Arc<ciris_server::rooms::Inbox>,
+) -> (ciris_server::rooms::RoomsHost, axum::Router) {
+    let seed_dir = home.join("user_seeds");
+    let rooms =
+        ciris_server::rooms::RoomsHost::new(Arc::clone(engine), home.join("data"), mesh.cloned(), Arc::clone(inbox));
+    // Off on every real node; the suites keep the code of public rooms tested.
+    rooms.public_rooms_for_tests();
+    let chat = ciris_server::contacts_chat::router(
+        Arc::clone(engine),
+        Arc::new(ciris_server::gone::edge::identity::LocalSigner),
+        seed_dir.clone(),
+        rooms.clone(),
+    )
+    // The person's contact code (#921: a contact is added by code).
+    .merge(ciris_server::self_devices::router(Arc::clone(engine), seed_dir));
+    (rooms, chat)
 }
 
 async fn node_inner(
@@ -144,29 +262,40 @@ async fn node_inner(
     call_ports: Option<ciris_server::call_wire::CallPorts>,
     choices: Option<(ciris_server::setup_options::SetupChoices, ciris_server::setup_options::NodeClass)>,
     claim: bool,
+    agent: Option<u8>,
 ) -> Node {
-    let home = temp_home(name);
+    node_in(temp_home(name), name, seed, mesh, call_ports, choices, claim, agent).await
+}
+
+/// [`node_inner`] in `home`, which may hold its person's key already.
+#[allow(clippy::too_many_arguments)]
+async fn node_in(
+    home: PathBuf,
+    name: &'static str,
+    seed: u8,
+    mesh: Option<(SocketAddr, Vec<SocketAddr>)>,
+    call_ports: Option<ciris_server::call_wire::CallPorts>,
+    choices: Option<(ciris_server::setup_options::SetupChoices, ciris_server::setup_options::NodeClass)>,
+    claim: bool,
+    agent: Option<u8>,
+) -> Node {
     std::env::set_var("CIRIS_HOME", &home);
     let seed_dir = home.join("user_seeds");
     std::fs::create_dir_all(&seed_dir).unwrap();
 
-    use ciris_keyring::MlDsa65SoftwareSigner;
-    use ed25519_dalek::SigningKey;
-    let ed = SigningKey::from_bytes(&[seed; 32]);
-    let node_ed_b64 = base64::engine::general_purpose::STANDARD.encode(ed.verifying_key().to_bytes());
+    let node_ed = ed25519_dalek::SigningKey::from_bytes(&[seed; 32]);
+    let node_ed_b64 = base64::engine::general_purpose::STANDARD.encode(node_ed.verifying_key().to_bytes());
     let alias = format!("qa-{name}-node");
-    let pqc = Arc::new(
-        MlDsa65SoftwareSigner::from_seed_bytes(&[seed ^ 0x55; 32], format!("{alias}-pqc"))
-            .expect("pqc seed"),
-    );
-    let signer = Arc::new(LocalSigner::from_parts(
-        ed,
-        alias.clone(),
-        Some(pqc),
-        Some(format!("{alias}-pqc")),
-    ));
+    let signer = signer_of(seed, &alias);
     let dsn = format!("sqlite:///{}", home.join("ciris.db").display());
-    let engine = Arc::new(Engine::with_signer(signer, &dsn).await.expect("engine"));
+    let (engine, agent) = match agent {
+        None => (Arc::new(Engine::with_signer(signer, &dsn).await.expect("engine")), None),
+        Some(seed) => {
+            let agent = agent_engine(name, seed, &dsn).await;
+            let engine = agent.try_split_node_engine(signer).expect("the node's own engine on the store");
+            (Arc::new(engine), Some(agent))
+        }
+    };
     let node_key = engine.local_derived_key_id().await.expect("node id");
     let mut cfg = ciris_server::ServerConfig::defaults().expect("cfg");
     cfg.key_id = node_key.clone();
@@ -184,16 +313,18 @@ async fn node_inner(
             None,
         ));
     let owner_alias = format!("qa-{name}-owner");
-    let (st, minted) = call(
-        &setup,
-        "POST",
-        "/v1/self/identity",
-        None,
-        Some(json!({ "backend": "software", "key_id": owner_alias })),
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK, "{name}: mint the person: {minted}");
-    let person = minted["key_id"].as_str().expect("key_id").to_owned();
+    let kept = ciris_server::identity::read_carried_key_record(&seed_dir, &owner_alias).expect("the home's keys");
+    if kept.is_none() {
+        let (st, minted) = call(
+            &setup,
+            "POST",
+            "/v1/self/identity",
+            None,
+            Some(json!({ "backend": "software", "key_id": owner_alias })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{name}: mint the person: {minted}");
+    }
     let person_signer = ciris_server::identity::hardware_user_local_signer(
         ciris_server::identity::UserIdentityBackend::Software,
         &owner_alias,
@@ -201,6 +332,9 @@ async fn node_inner(
     )
     .await
     .expect("re-open the person's key");
+    let (person, _) = ciris_server::auth::ownership::person_key_record(&engine, &person_signer, kept.as_deref())
+        .await
+        .expect("the person's own record is in the store");
     let scopes: Vec<String> = ciris_server::auth::ownership::OWNER_BINDING_INFRA_SCOPES
         .iter()
         .map(|s| s.to_string())
@@ -277,49 +411,9 @@ async fn node_inner(
     let inbox = ciris_server::rooms::Inbox::new();
     let mesh = match mesh {
         None => None,
-        Some((listen, bootstrap)) => {
-            let start = ciris_server::mesh_runtime::MeshStart {
-                identity_dir: home.join("identity"),
-                data_dir: home.join("data"),
-                key_id: node_key.clone(),
-                listen: Some(listen),
-                bootstrap,
-                ws: Default::default(),
-                serve_nodes: Vec::new(),
-                announced: true,
-                owned: claim,
-                mail_host: Some(Arc::clone(&inbox) as Arc<dyn ciris_edge::mesh::wire::mailbox::MailHost>),
-                call_ports: call_ports.clone(),
-                choices,
-                interfaces: Vec::new(),
-                transport: false,
-                port_mapping: false,
-            };
-            Some(
-                ciris_server::mesh_runtime::MeshRuntime::start(Arc::clone(&engine), start)
-                    .await
-                    .expect("mesh start step")
-                    .unwrap_or_else(|| panic!("{name}: edge refused the mesh start (see the log)")),
-            )
-        }
+        Some(at) => Some(start_mesh(name, &engine, &home, &node_key, at, claim, &inbox, call_ports, choices).await),
     };
-    let rooms = ciris_server::rooms::RoomsHost::new(
-        Arc::clone(&engine),
-        home.join("data"),
-        mesh.clone(),
-        Arc::clone(&inbox),
-    );
-    // Off on every real node; the suites keep the code of public rooms tested.
-    rooms.public_rooms_for_tests();
-    let chat_rooms = rooms.clone();
-    let chat = ciris_server::contacts_chat::router(
-        Arc::clone(&engine),
-        Arc::new(ciris_server::gone::edge::identity::LocalSigner),
-        seed_dir.clone(),
-        chat_rooms,
-    )
-    // The person's contact code (#921: a contact is added by code).
-    .merge(ciris_server::self_devices::router(Arc::clone(&engine), seed_dir));
+    let (rooms, chat) = rooms_and_chat(&engine, &home, mesh.as_ref(), &inbox);
     Node {
         name,
         home,
@@ -333,6 +427,7 @@ async fn node_inner(
         rooms,
         pen,
         claimed,
+        agent,
     }
 }
 

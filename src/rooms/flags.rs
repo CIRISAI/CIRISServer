@@ -238,17 +238,14 @@ impl RoomsHost {
             }
         }
         let (head, speaks) = self.act_facts(room, &w, voice.as_ref()).await?;
-        // The ends of withholds of this item: without them a new report reads as
-        // one the old withhold answered (CC 4.5.13, persist 63.7.0).
-        let after: Vec<Digest32> = match ciris_persist::ask::seats::group_id32(&room.group) {
-            Some(g) => pm::withholds_ended(self.engine.federation_directory().as_ref(), &g, item)
-                .await
-                .map_err(|e| undecided("persist ask::moderation::withholds_ended", e))?
-                .into_iter()
-                .map(|r| r.0)
-                .collect(),
-            None => Vec::new(),
-        };
+        // A moderator's withhold answers every report but one that comes after
+        // its end and names it (persist 63.7.0, CC 4.5.13).
+        let gid = seats::group_id32(&room.group)
+            .ok_or_else(|| Refusal::new(404, "community.not_found", room.group.clone()))?;
+        let ended = pm::withholds_ended(self.engine.federation_directory().as_ref(), &gid, item)
+            .await
+            .map_err(|e| undecided("persist ask::moderation::withholds_ended", e))?;
+        let after: Vec<_> = ended.iter().map(|end| end.0).collect();
         let act = RoomAct {
             kind: GroupKind::Community,
             group: &room.group,

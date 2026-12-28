@@ -78,7 +78,7 @@ use tokio::time::{sleep_until, Instant};
 ///
 /// Adding a loop here moves the others' slots. That is intended: the invariant
 /// is even spread, not a fixed offset for any one loop.
-pub const LOOPS: [&str; 9] = [
+pub const LOOPS: [&str; 10] = [
     "config_reconcile",
     // 0.6.5: the scorer's loop runs again (`crate::scorer`); unregistered it
     // shared slot 0 with `config_reconcile` (seen on the canonical's 0.6.4 boot).
@@ -111,6 +111,9 @@ pub const LOOPS: [&str; 9] = [
     // signs its receipt for blobs kept before persist 63.3.1
     // (`registry_blobs::spawn`, CIRISServer#1074).
     "registry_blobs",
+    // 0.7.11: on a home that runs an agent, its graph is brought to its rows
+    // (`agent_state`, CIRISAgent#840). Rows that arrive bring a pass at once.
+    "agent_state",
 ];
 
 /// The origin every cadence measures its phase from, captured once per process.
@@ -396,11 +399,12 @@ mod tests {
     /// 0.6 rev 18: the loops 0.6 runs, at their periods (config_reconcile's
     /// default, compose.rs's self_room and announce_consent, session_claims'
     /// SESSION_CLAIM_RENEW_EVERY). The 0.5 loops left with rev 12 / rev 16.
-    const DEFAULT_PERIODS: [(&str, u64); 4] = [
+    const DEFAULT_PERIODS: [(&str, u64); 5] = [
         ("config_reconcile", 30),
         ("self_room", 30),
         ("session_claims", 30),
         ("announce_consent", 300),
+        ("agent_state", 60),
     ];
 
     /// The test that would have caught the fraction-based allocation: walk a

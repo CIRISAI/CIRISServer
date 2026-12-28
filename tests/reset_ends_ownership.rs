@@ -14,14 +14,15 @@
 use std::sync::Arc;
 
 use ciris_persist::prelude::{Engine, LocalSigner};
+use ciris_server::agent_places as places;
 use ciris_server::auth::ownership::{
-    apply_signed_owner_binding, build_signed_owner_binding, node_owner, owner_reading_of, person_iref,
+    agents_owned_by, apply_signed_owner_binding, build_signed_owner_binding, node_owner, owner_reading_of, person_iref,
     person_key_record, OWNER_BINDING_INFRA_SCOPES,
 };
 use ciris_server::identity::{
     hardware_user_local_signer, mint_user_identity, read_carried_key_record, ActiveAlias, UserIdentityBackend,
 };
-use ciris_server::owner_binding_ends::{self as ends, Settle};
+use ciris_server::owner_binding_ends::{self as ends, AgentEnds, Settle};
 
 const ALIAS: &str = "reset-person";
 
@@ -92,12 +93,31 @@ fn node_signer() -> Arc<LocalSigner> {
 /// holds after its start (a reset node's store is this again).
 async fn store_for(signer: &Arc<LocalSigner>) -> (Arc<Engine>, String) {
     let engine = Arc::new(Engine::with_signer(Arc::clone(signer), "sqlite::memory:").await.expect("engine"));
+    let node = node_record(&engine, signer).await;
+    (engine, node)
+}
+
+/// The node's own key record, put into the store `engine` is on.
+async fn node_record(engine: &Engine, signer: &Arc<LocalSigner>) -> String {
     let key = ciris_persist::federation::edition2::produce::composite_public_key(signer).await.expect("node key");
     let draft = ciris_persist::ceremony::key_record_draft(&key, &["node"], now_ms(), None, None).expect("draft");
     let sig = signer.sign_composite(&draft.sig_structure).await.expect("sign");
     engine.put_edition2_statement(&draft.assemble(sig), None).await.expect("the node's key record");
-    let node = ciris_verify_core::edition2::identity_ref(&ciris_verify_core::edition2::thumbprint(&key));
-    (engine, node)
+    ciris_verify_core::edition2::identity_ref(&ciris_verify_core::edition2::thumbprint(&key))
+}
+
+/// A home where an agent runs too: the agent's engine opened the store, the
+/// node's was split off it, and `who` claimed the node. The agent's engine and
+/// the two keys, the node's and the agent's.
+async fn home_with_agent(agent: &Arc<LocalSigner>, dir: &TempDir, who: &LocalSigner, record: &[u8]) -> (Arc<Engine>, String, String) {
+    let engine = Arc::new(Engine::with_signer(Arc::clone(agent), "sqlite::memory:").await.expect("engine"));
+    engine.register_self_federation_key("agent", None, None).await.expect("the agent's key record");
+    let signer = node_signer();
+    let node_engine = engine.try_split_node_engine(Arc::clone(&signer)).expect("the node's engine on the store");
+    let node = node_record(&node_engine, &signer).await;
+    claim(&node_engine, &node, dir, who, record).await;
+    let key = engine.local_derived_key_id().await.expect("the agent's key");
+    (engine, node, key)
 }
 
 /// The claim, as the command line makes it: drafted in an empty store with
@@ -517,4 +537,70 @@ async fn a_released_server_takes_no_other_device_off_the_list() {
     assert_eq!(ends::put_all(&mine, &signed).await, signed.statements.len(), "every end is taken");
     assert_eq!(node_owner(&mine, &server_node).await, Ok(None), "the server is nobody's");
     assert_eq!(list(Arc::clone(&mine), a).await, Ok(vec![my_node]), "and her own device is still hers");
+}
+
+/// **The agent that runs on the home alone is ended with it** (CIRISAgent#840).
+/// Its key stays in the home through a Start over, so the end is what makes it
+/// nobody's agent: on the owner's other node, and here when the old binding
+/// comes back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_agent_that_runs_on_the_home_alone_is_ended_with_it() {
+    let (dir, alice, record, a) = person().await;
+    let signer = node_signer();
+    let (t, node, agent) = home_with_agent(&signer, &dir, &alice, &record).await;
+    assert!(
+        matches!(ends::sign_agent_ends(&t, &alice, &node).await, AgentEnds::Nobody),
+        "an agent nobody owns yet has nothing to end"
+    );
+    assert_eq!(places::settle(&t, &node, &alice).await.expect("alice owns the agent of her node").len(), 2);
+    let (other, u) = store_for(&node_signer()).await;
+    claim(&other, &u, &dir, &alice, &record).await;
+    carry(&t, &other).await;
+    let theirs = |e: Arc<Engine>, who: String| async move { agents_owned_by(e.federation_directory().as_ref(), &who).await.expect("read") };
+    assert_eq!(theirs(Arc::clone(&other), a.clone()).await, [agent.clone()], "premise: her other node counts it as hers");
+
+    let AgentEnds::Ended(signed) = ends::sign_agent_ends(&t, &alice, &node).await else { panic!("the agent is alice's") };
+    assert_eq!((signed.node.as_str(), signed.owner.as_str()), (agent.as_str(), a.as_str()));
+    assert_eq!((signed.bindings.len(), signed.statements.len()), (1, 1), "its owner binding, ended");
+    assert_eq!(node_owner(&t, &agent).await.expect("reading"), Some(a.clone()), "signing stores nothing");
+    let home = TempDir::new();
+    ends::save(&home.home(), &signed).expect("kept in the home");
+    ends::put_all(&other, &signed).await;
+    assert_eq!(theirs(Arc::clone(&other), a.clone()).await, Vec::<String>::new(), "her other node lets it go");
+
+    // The next start: the agent's key again, on an empty store.
+    let fresh = Arc::new(Engine::with_signer(signer, "sqlite::memory:").await.expect("engine"));
+    fresh.register_self_federation_key("agent", None, None).await.expect("the agent's key record");
+    assert_eq!(ends::settle_once(&fresh, &home.home()).await, Settle::Done, "the end concludes at the first start");
+    carry(&other, &fresh).await;
+    assert_eq!(node_owner(&fresh, &agent).await.expect("reading"), None, "the old binding came back and counts for nothing");
+}
+
+/// **A reset of the home that holds the agent's first key ends nothing of an
+/// agent that runs elsewhere too**: the agent on the other devices would go
+/// with it. A reset of one of those takes that one away.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reset_ends_a_place_of_the_agent_and_never_the_agent_that_runs_elsewhere() {
+    let (dir, alice, record, a) = person().await;
+    let (one, node_one, agent) = home_with_agent(&node_signer(), &dir, &alice, &record).await;
+    let (two, node_two, key) = home_with_agent(&node_signer(), &dir, &alice, &record).await;
+    for (home, node) in [(&one, &node_one), (&two, &node_two)] {
+        places::settle(home, node, &alice).await.expect("alice owns the agent of her node");
+    }
+    carry(&one, &two).await;
+    places::join(&two, &alice, &agent).await.expect("the second home is a place of the first's agent");
+    carry(&two, &one).await;
+    assert_eq!(places::agents_of(&one, &a).await.expect("read").len(), 1, "premise: one agent, two places");
+
+    assert!(matches!(ends::sign_agent_ends(&one, &alice, &node_one).await, AgentEnds::RunsElsewhere));
+    let AgentEnds::Ended(signed) = ends::sign_agent_ends(&two, &alice, &node_two).await else { panic!("a place of alice's agent") };
+    assert_eq!(signed.node, key);
+    assert_eq!((signed.bindings.len(), signed.statements.len()), (1, 2), "its owner binding and the place, both ended");
+    ends::put_all(&one, &signed).await;
+    let left = places::agents_of(&one, &a).await.expect("read");
+    assert_eq!(left.len(), 1, "alice has the one agent: {left:?}");
+    assert_eq!(left[0].agent, agent);
+    assert!(left[0].places.iter().all(|p| p.key == agent || !p.live), "and it runs in the first home alone: {left:?}");
+    // Alone again, it is ended with that home.
+    assert!(matches!(ends::sign_agent_ends(&one, &alice, &node_one).await, AgentEnds::Ended(_)));
 }

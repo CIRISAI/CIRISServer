@@ -705,6 +705,11 @@ pub async fn declared(engine: &Arc<Engine>) -> DeclaredConformance {
                 // Sign out everywhere: `POST /v1/auth/sessions/end-all`.
                 crate::auth::remember::FEATURE_END_ALL.to_owned(),
                 crate::auth::remember::FEATURE_OWN_SIGN_INS.to_owned(),
+                // 0.7.11 (CIRISAgent#840): one agent on several of its owner's
+                // devices (`/v1/self/agents`), and what its owner signs for it
+                // on another device where their key is not on the node.
+                crate::agent_places::FEATURE.to_owned(),
+                crate::owner_requests::FEATURE_AGENT.to_owned(),
             ];
             // 0.7.4: the routes this node does not serve reach its folded
             // agent through it (`crate::proxy::BrainProxy`).

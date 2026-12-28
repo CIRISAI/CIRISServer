@@ -486,10 +486,11 @@ async fn larger_rooms_shared(
     out
 }
 
-/// The peer and the nodes they own (an owner reading that fails reads none).
+/// The peer and what they own, nodes and agents (an owner reading that fails
+/// reads none).
 async fn peer_nodes_of(st: &ChatState, peer: &str) -> BTreeSet<String> {
     let dir = st.engine.federation_directory();
-    let mut nodes: BTreeSet<String> = crate::auth::ownership::nodes_owned_by(dir.as_ref(), peer)
+    let mut nodes: BTreeSet<String> = crate::auth::ownership::keys_owned_by(dir.as_ref(), peer)
         .await
         .unwrap_or_default()
         .into_iter()

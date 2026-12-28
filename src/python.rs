@@ -768,10 +768,9 @@ fn agent_row_err(e: crate::agent_deferral::AgentRowError) -> PyErr {
 /// domain_hint=None, room_id=None) -> str` — the request's row id (hex).
 /// Signs `deferral:request:v1` with this engine's (the agent's) key, about
 /// itself. Persist 62's row carries only `deferral_id` and `reason_digest`:
-/// `task_id`, `thought_id` and `domain_hint` are accepted for the 0.5 call
-/// shape and stay with the agent (not written). So does `room_id`: where a
-/// matter arose is not on the row (persist 63.7.0), which goes to the owner's own
-/// devices.
+/// `task_id`, `thought_id`, `domain_hint` and `room_id` are accepted for the
+/// 0.5 call shape and stay with the agent (not written): a deferral goes to the
+/// agent's steward, whatever room it came up in (CC 3.1.9).
 #[pyfunction]
 #[pyo3(signature = (deferral_id, task_id=None, thought_id=None, reason_digest=None, domain_hint=None, room_id=None))]
 fn emit_deferral_request(
@@ -783,11 +782,11 @@ fn emit_deferral_request(
     domain_hint: Option<String>,
     room_id: Option<String>,
 ) -> PyResult<String> {
-    let _ = (task_id, thought_id, domain_hint);
+    let _ = (task_id, thought_id, domain_hint, room_id);
     let engine = engine()?;
     let reason = reason_digest.ok_or_else(|| PyValueError::new_err("deferral.bad_input: reason_digest is required"))?;
     block(py, async move {
-        crate::agent_deferral::emit_deferral_request(&engine, &deferral_id, &reason, room_id.as_deref())
+        crate::agent_deferral::emit_deferral_request(&engine, &deferral_id, &reason)
             .await
             .map_err(agent_row_err)
     })
@@ -882,6 +881,61 @@ fn deferral_rows(py: Python<'_>, ids: Vec<String>) -> PyResult<String> {
             .await
             .map_err(agent_row_err)?;
         Ok(serde_json::Value::Array(v).to_string())
+    })
+}
+
+/// `agent_graph_changes(since=0) -> str | None` — JSON `{next, all, nodes,
+/// agent, not_ready, places, keyless}`: the nodes of the agent's graph that
+/// another place it runs in wrote or deleted since the call that answered
+/// `since` (`crate::agent_state`). `all`: read everything again. `agent` is whose
+/// records the graph keeps: a host that has not put its nodes as that agent does
+/// so now. `None` where no loop keeps the graph: no node runs in this process, or
+/// one whose key is its agent's too. It reads memory only, for a host that asks
+/// every few seconds.
+#[pyfunction]
+#[pyo3(signature = (since=0))]
+fn agent_graph_changes(since: u64) -> PyResult<Option<String>> {
+    crate::agent_state::current()
+        .map(|agent| serde_json::to_string(&agent.changes(since)))
+        .transpose()
+        .map_err(|e| PyRuntimeError::new_err(format!("agent_graph_changes: {e}")))
+}
+
+/// `agent_who_decides(what, asked_ms) -> str | None` — JSON `{who, place, at_ms,
+/// outcome, why}`: who decides `what` (`wakeup`, `shutdown`) for all the places
+/// the agent runs in (`crate::agent_decisions`), of which this one was asked at
+/// `asked_ms` (POSIX ms, the same at every call about one question). `who` is
+/// `here` (this place does, and says so with `agent_has_decided`), `elsewhere`
+/// (`place` is deciding since `at_ms`: ask again) or `decided` (`outcome`, at
+/// `at_ms`, by `place`, and its `why` where it gave one). `None` where no loop
+/// keeps the agent's graph, as for `agent_graph_changes`. Blocks until the other
+/// nodes that are linked have answered, which can take seconds.
+#[pyfunction]
+fn agent_who_decides(py: Python<'_>, what: String, asked_ms: i64) -> PyResult<Option<String>> {
+    let Some(agent) = crate::agent_state::current() else { return Ok(None) };
+    block(py, async move {
+        let who = agent.who_decides(&what, asked_ms).await;
+        serde_json::to_string(&who).map(Some).map_err(|e| PyRuntimeError::new_err(format!("agent_who_decides: {e}")))
+    })
+}
+
+/// `agent_has_decided(what, asked_ms, outcome, why=None)` — tells the agent's
+/// other places what this one has decided of what it was asked at `asked_ms`.
+/// `completed` holds for an hour, any other word answers those who are waiting
+/// for it. `None`: it could not decide, so another place does.
+#[pyfunction]
+#[pyo3(signature = (what, asked_ms, outcome, why=None))]
+fn agent_has_decided(
+    py: Python<'_>,
+    what: String,
+    asked_ms: i64,
+    outcome: Option<String>,
+    why: Option<String>,
+) -> PyResult<()> {
+    let Some(agent) = crate::agent_state::current() else { return Ok(()) };
+    block(py, async move {
+        agent.has_decided(&what, asked_ms, outcome.as_deref(), why.as_deref()).await;
+        Ok(())
     })
 }
 
@@ -1392,6 +1446,9 @@ fn _native(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(deferrals_of, m)?)?;
     m.add_function(wrap_pyfunction!(deferral_rows, m)?)?;
     m.add_function(wrap_pyfunction!(end_sessions, m)?)?;
+    m.add_function(wrap_pyfunction!(agent_graph_changes, m)?)?;
+    m.add_function(wrap_pyfunction!(agent_who_decides, m)?)?;
+    m.add_function(wrap_pyfunction!(agent_has_decided, m)?)?;
     #[cfg(feature = "test-anchor")]
     m.add_function(wrap_pyfunction!(py_test_claim, m)?)?;
     // Whether this build carries the test-only surface (a release wheel: False).
