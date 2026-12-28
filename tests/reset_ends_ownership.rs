@@ -476,3 +476,45 @@ async fn contacts_count(e: &Engine, who: &str) -> usize {
         .expect("contacts")
         .len()
 }
+
+/// The device from which a server was claimed holds a second binding of it that
+/// the server never voiced. Released, the server is nobody's, and the person's
+/// other devices are still theirs: that one row waited for ever, and with it the
+/// whole list of devices could not be read any more (2026-12-28).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_released_server_takes_no_other_device_off_the_list() {
+    use ciris_server::auth::ownership::nodes_owned_by;
+    let (alice_dir, alice, alice_record, a) = person().await;
+    let (mine, my_node) = store_for(&node_signer()).await;
+    claim_at(&mine, &my_node, &alice_dir, &alice, &alice_record, "self").await;
+    let (server, server_node) = store_for(&node_signer()).await;
+    claim(&server, &server_node, &alice_dir, &alice, &alice_record).await;
+    carry(&server, &mine).await;
+    // What the claiming device writes for itself: a binding of its own, which
+    // waits for the server's voice.
+    let drafting = Engine::with_signer_pre_genesis(
+        Arc::new(hardware_user_local_signer(UserIdentityBackend::Software, ALIAS, alice_dir.path()).await.expect("pen")),
+        "sqlite::memory:",
+    )
+    .await
+    .expect("scratch");
+    person_key_record(&drafting, &alice, Some(&alice_record)).await.expect("carried record");
+    let again = build_signed_owner_binding(&drafting, &alice, &server_node, &scopes(), "federation").await.expect("binding");
+    let second = apply_signed_owner_binding(&mine, &server_node, "federation", Default::default(), &again).await;
+    assert!(second.is_err(), "premise: it waits for the server's voice");
+    let list = |e: Arc<Engine>, who: String| async move {
+        let mut l = nodes_owned_by(e.federation_directory().as_ref(), &who).await.map_err(|e| e.to_string());
+        if let Ok(l) = &mut l {
+            l.sort();
+        }
+        l
+    };
+    let mut both = vec![my_node.clone(), server_node.clone()];
+    both.sort();
+    assert_eq!(list(Arc::clone(&mine), a.clone()).await, Ok(both), "premise: both are hers");
+
+    let signed = ends::sign_ends(&mine, &alice, &server_node).await.expect("sign").expect("owned");
+    assert_eq!(ends::put_all(&mine, &signed).await, signed.statements.len(), "every end is taken");
+    assert_eq!(node_owner(&mine, &server_node).await, Ok(None), "the server is nobody's");
+    assert_eq!(list(Arc::clone(&mine), a).await, Ok(vec![my_node]), "and her own device is still hers");
+}

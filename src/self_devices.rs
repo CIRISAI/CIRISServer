@@ -794,11 +794,26 @@ async fn as_todays_rows_have_it(st: &SelfState, caller: &OwnerCaller, node: &str
     };
     let took = crate::owner_binding_ends::put_all(&st.engine, &ends).await;
     crate::compose::kick_replication("self:server_released");
-    let left = nodes_owned_by(dir.as_ref(), person).await.unwrap_or_default();
-    let released = !left.iter().any(|n| n == node);
+    // Asked of the node itself, and twice where it does not read: right after the
+    // ends went in a reading can wait for them, and "it could not be read" is
+    // neither "released" nor "this person owns nothing any more" (2026-12-28: the
+    // answer listed no device at all, with two of them there).
+    let mut owner = crate::auth::ownership::node_owner(&st.engine, node).await;
+    if owner.is_err() {
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        owner = crate::auth::ownership::node_owner(&st.engine, node).await;
+    }
+    let released = matches!(&owner, Ok(o) if o.as_deref() != Some(person.as_str()));
+    let left = match nodes_owned_by(dir.as_ref(), person).await {
+        Ok(l) => l,
+        Err(e) => {
+            tracing::info!(error = %format!("{e:#}"), "self: the person's devices do not read right after a release; the answer names those from before it");
+            nodes.into_iter().filter(|n| n != node).collect()
+        }
+    };
     tracing::info!(node, ends = ends.statements.len(), took, released, "self: a server of the person's was released");
     if !released {
-        return Some(store_unavailable(format!("{took} of {} ends of the ownership were taken", ends.statements.len())));
+        return Some(store_unavailable(format!("{took} of {} ends of the ownership were taken; its owner reads {owner:?}", ends.statements.len())));
     }
     Some(Json(serde_json::json!({ "node_key_id": node, "released": true, "held": false, "released_self": false, "nodes_owned_by": left })).into_response())
 }
