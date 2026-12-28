@@ -2304,6 +2304,13 @@ impl Calls {
     }
 
     async fn on_wire_event(&self, wire: &CallWire, ev: WireEvent) {
+        // The end this node asked for itself comes after it took the call off its
+        // list, and "Rejoin" is back in the same call by then: it is about the stay
+        // before, never about this one (2026-12-28: thrown out 17 ms after coming
+        // back).
+        if matches!(&ev, WireEvent::Ended(s) if asked_for_here(s.cause)) {
+            return;
+        }
         // A join in flight has started the call at edge and is still telling
         // the caller, or writing the call's row: what edge says meanwhile is
         // about that call. Dropped, a `Started` here would leave this
@@ -3193,6 +3200,11 @@ pub(crate) fn mark_call_over(id: [u8; 32]) {
             }
         }
     }
+}
+
+/// Edge's causes for an end that this node asked for.
+fn asked_for_here(cause: &str) -> bool {
+    matches!(cause, "call_end_host" | "call_end_left" | "call_end_backgrounded")
 }
 
 /// How an end by edge's call wire reads here: the state's token and the id of
@@ -4243,6 +4255,8 @@ mod tests {
     #[test]
     fn an_end_by_the_wire_is_told_by_name() {
         assert_eq!(super::end_of("call_not_let_in").0, "not_let_in");
+        assert!(["call_end_host", "call_end_left", "call_end_backgrounded"].iter().all(|c| super::asked_for_here(c)));
+        assert!(!["call_not_let_in", "call_group_left", "call_not_a_member", "call_group_stranded", "call_start_failed"].iter().any(|c| super::asked_for_here(c)));
         assert_eq!(super::end_of("call_group_left").0, "removed");
         assert_eq!(super::end_of("call_group_stranded").1, "call.end.start_a_new_call");
         assert_eq!(super::end_of("call_end_host").0, "hung_up");
