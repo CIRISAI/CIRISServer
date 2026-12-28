@@ -205,6 +205,12 @@ jobs:
 
       - name: Build (cross)
         if: matrix.cross
+        env:
+          CROSS_BUILD_ENV_PASSTHROUGH: "CIRIS_DESKTOP_GOOGLE_OAUTH_CLIENT_ID CIRIS_DESKTOP_GOOGLE_OAUTH_CLIENT_SECRET CIRIS_ANDROID_GOOGLE_OAUTH_CLIENT_ID CIRIS_WEB_GOOGLE_OAUTH_CLIENT_ID"
+          CIRIS_DESKTOP_GOOGLE_OAUTH_CLIENT_ID: ${{ secrets.CIRIS_DESKTOP_GOOGLE_OAUTH_CLIENT_ID }}
+          CIRIS_DESKTOP_GOOGLE_OAUTH_CLIENT_SECRET: ${{ secrets.CIRIS_DESKTOP_GOOGLE_OAUTH_CLIENT_SECRET }}
+          CIRIS_ANDROID_GOOGLE_OAUTH_CLIENT_ID: ${{ secrets.CIRIS_ANDROID_GOOGLE_OAUTH_CLIENT_ID }}
+          CIRIS_WEB_GOOGLE_OAUTH_CLIENT_ID: ${{ secrets.CIRIS_WEB_GOOGLE_OAUTH_CLIENT_ID }}
         run: cross build --release --target ${{ matrix.target }} -p ciris-server
 
       - name: Build (native)
@@ -216,6 +222,12 @@ jobs:
         env:
           SCCACHE_GHA_ENABLED: "true"
           RUSTC_WRAPPER: sccache
+          # Taken in when it is built, as in build-wheels.yml. Without them the
+          # node offers Apple alone (v0.7.10, CIRISServer#1156).
+          CIRIS_DESKTOP_GOOGLE_OAUTH_CLIENT_ID: ${{ secrets.CIRIS_DESKTOP_GOOGLE_OAUTH_CLIENT_ID }}
+          CIRIS_DESKTOP_GOOGLE_OAUTH_CLIENT_SECRET: ${{ secrets.CIRIS_DESKTOP_GOOGLE_OAUTH_CLIENT_SECRET }}
+          CIRIS_ANDROID_GOOGLE_OAUTH_CLIENT_ID: ${{ secrets.CIRIS_ANDROID_GOOGLE_OAUTH_CLIENT_ID }}
+          CIRIS_WEB_GOOGLE_OAUTH_CLIENT_ID: ${{ secrets.CIRIS_WEB_GOOGLE_OAUTH_CLIENT_ID }}
         run: |
           cargo build --release --target "${{ matrix.target }}" -p ciris-server
           sccache --show-stats
@@ -229,6 +241,19 @@ jobs:
           mkdir -p stage
           if [ "${{ runner.os }}" != "Windows" ]; then strip "$BIN" || true; fi
           cp "$BIN" stage/
+
+      # The shape, never the value, and the file itself rather than a pipe
+      # (build-wheels.yml says why). A lane that may fail doesn't hold up the
+      # release with this either.
+      - name: Built-in Google sign-in is in the program (CIRISServer#1156)
+        shell: bash
+        run: |
+          set -euo pipefail
+          BIN=$(ls stage/ciris-server*)
+          if ! grep -a -q 'apps\.googleusercontent\.com' "$BIN"; then
+            echo "::error::$BIN has no built-in Google client id: the secrets did not reach this build."
+            exit 1
+          fi
 
       # ASK THE ARTIFACT WHAT IT SERVES, before anyone can install it
       # (CIRISServer#439).
@@ -369,6 +394,11 @@ jobs:
           retry_on: timeout
           command: cargo install cargo-zigbuild
       - run: cargo zigbuild --release --target aarch64-unknown-linux-musl -p ciris-server
+        env:
+          CIRIS_DESKTOP_GOOGLE_OAUTH_CLIENT_ID: ${{ secrets.CIRIS_DESKTOP_GOOGLE_OAUTH_CLIENT_ID }}
+          CIRIS_DESKTOP_GOOGLE_OAUTH_CLIENT_SECRET: ${{ secrets.CIRIS_DESKTOP_GOOGLE_OAUTH_CLIENT_SECRET }}
+          CIRIS_ANDROID_GOOGLE_OAUTH_CLIENT_ID: ${{ secrets.CIRIS_ANDROID_GOOGLE_OAUTH_CLIENT_ID }}
+          CIRIS_WEB_GOOGLE_OAUTH_CLIENT_ID: ${{ secrets.CIRIS_WEB_GOOGLE_OAUTH_CLIENT_ID }}
       - name: sccache stats
         if: always()
         run: sccache --show-stats
