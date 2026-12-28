@@ -98,7 +98,7 @@ async fn another_node(p: &Person, tag: u8, announced: bool) -> String {
     let alias = format!("{}-node-{tag}", p.name);
     let ed = SigningKey::from_bytes(&[tag; 32]);
     // persist v59 (CIRISPersist#1103): the registered id is `<alias>-<fp>`.
-    let key_id = ciris_verify_core::fedcode::derive_key_id(&alias, ed.verifying_key().as_bytes());
+    let key_id = ciris_persist::federation::key_id::derive_key_id(&alias, ed.verifying_key().as_bytes());
     let pqc =
         MlDsa65SoftwareSigner::from_seed_bytes(&[tag.wrapping_add(1); 32], format!("{alias}-pqc"))
             .expect("ML-DSA seed");

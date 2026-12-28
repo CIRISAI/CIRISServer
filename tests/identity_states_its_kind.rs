@@ -55,7 +55,7 @@ fn signer_for(key_id: &str) -> LocalSigner {
 /// persist v59 (CIRISPersist#1103) refuses any other key_id shape at registration.
 fn id_for(alias: &str) -> String {
     let ed = SigningKey::from_bytes(&seed(alias, 1));
-    ciris_verify_core::fedcode::derive_key_id(alias, ed.verifying_key().as_bytes())
+    ciris_persist::federation::key_id::derive_key_id(alias, ed.verifying_key().as_bytes())
 }
 
 async fn register(engine: &Engine, signer: &LocalSigner, key_id: &str, ident: &str) {

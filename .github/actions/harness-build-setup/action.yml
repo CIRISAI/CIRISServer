@@ -1,0 +1,112 @@
+# A TEMPLATE. CIRISServer copies this file to .github/actions/harness-build-setup/action.yml; the harness's `build`
+# job calls that path (a workflow's `uses:` takes no expression, so the path is fixed, and it is read from the
+# consumer's checkout, never from CIRISHarness). The manifest names it:
+#
+#   "build": {"server": {"cmd": "cargo build --profile harness --bin ciris-server",
+#                        "output": "target/harness/ciris-server",
+#                        "setup_action": "./.github/actions/harness-build-setup"}}
+#
+# Everything here is the server's, not the harness's: the harness knows nothing about Rust. The steps are the
+# `build` job of the server's mesh-harness.yml, in its order (disk, apt, toolchain, sccache, rust-cache, CIRISCache
+# keys and restore), ending where that job ran `cargo build`: the harness runs the manifest's `cmd` next, in the
+# same job, so what this action exports through $GITHUB_ENV (RUSTC_WRAPPER, SCCACHE_GHA_ENABLED) reaches the build.
+#
+# Keep it in step with ci.yml's apt set and the CIRISCache key layout (CIRISServer#99); a change to the toolchain
+# pin is a change here too.
+name: harness build setup (CIRISServer)
+description: Disk, system deps, the Rust toolchain and the caches the harness profile build needs.
+inputs:
+  component:
+    description: the component the harness is about to build (server)
+    required: false
+    default: server
+runs:
+  using: composite
+  steps:
+    # BEFORE any tool install. The build is tight on a stock runner, and an ENOSPC mid-build looks exactly like a
+    # harness failure. Do NOT delete $AGENT_TOOLSDIRECTORY: the toolchain and sccache are installed there.
+    - name: Free disk space
+      shell: bash
+      run: |
+        sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+                    /usr/local/share/boost /usr/local/share/powershell \
+                    /usr/share/swift || true
+        df -h / | tail -1
+
+    # `pkcs11` pulls libudev-sys and the TPM path pulls tss2: both need system libs, or the build dies in a build
+    # script with a pkg-config error. The Microsoft repo and the Azure mirror are dropped (CIRISServer#449).
+    - name: System deps for the build
+      shell: bash
+      run: |
+        sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list \
+                   /etc/apt/sources.list.d/azure-cli.list \
+                   /etc/apt/sources.list.d/azure-cli.sources
+        sudo sed -i 's|azure\.archive\.ubuntu\.com|archive.ubuntu.com|g' \
+          /etc/apt/apt-mirrors.txt /etc/apt/sources.list 2>/dev/null || true
+        sudo find /etc/apt/sources.list.d -type f -exec \
+          sed -i 's|azure\.archive\.ubuntu\.com|archive.ubuntu.com|g' {} + 2>/dev/null || true
+        sudo timeout 300 apt-get update \
+          -o Acquire::Retries=3 \
+          -o Acquire::http::Timeout=20 \
+          -o Acquire::https::Timeout=20
+        sudo apt-get install -y libtss2-dev libsqlite3-dev libudev-dev
+
+    - uses: dtolnay/rust-toolchain@1.97.0
+
+    - name: Set up sccache (compiler cache over GHA)
+      uses: mozilla-actions/sccache-action@v0.0.9
+
+    # The harness's build step runs `cmd` after this action: the wrapper has to reach it through the environment.
+    - name: Use sccache for the build
+      shell: bash
+      run: |
+        {
+          echo "SCCACHE_GHA_ENABLED=true"
+          echo "RUSTC_WRAPPER=sccache"
+          echo "CARGO_TERM_COLOR=always"
+        } >> "$GITHUB_ENV"
+
+    - uses: Swatinem/rust-cache@v2
+      with:
+        # Read-only from PRs; main (the nightly) populates. It holds the `harness` profile's deps, which the
+        # release-layer CIRISCache below cannot (a different profile is a different target dir).
+        save-if: ${{ github.ref == 'refs/heads/main' }}
+        key: mesh-harness-profile
+
+    - name: Compute CIRISCache keys (4-layer centipede, CIRISServer#99)
+      id: cachekey
+      shell: bash
+      run: |
+        PLAT=linux-x86_64
+        RUSTC=$(rustc -V | awk '{print $2}')
+        S=$(grep -m1 '^version = ' Cargo.toml | sed -E 's/^version = "([^"]+)".*/\1/')
+        # Tag- or rev-pinned: a grep matching nothing must not fail the step (the 0.5.181 lesson).
+        P=$(grep -m1 'CIRISPersist.*tag = "v' Cargo.toml | sed -E 's/.*tag = "v([0-9.]+)".*/\1/' || true)
+        if [ -z "$P" ]; then
+          P=$(grep -m1 'CIRISPersist.*rev = "' Cargo.toml | sed -E 's/.*rev = "([0-9a-f]+)".*/r\1/' || true)
+        fi
+        V=$(grep -m1 'CIRISVerify.*tag = "v'  Cargo.toml | sed -E 's/.*tag = "v([0-9.]+)".*/\1/' || true)
+        EDGE=$(grep -m1 'CIRISEdge.*tag = "v' Cargo.toml | sed -E 's/.*tag = "v([0-9.]+)".*/\1/' || true)
+        if [ -z "$EDGE" ]; then
+          EDGE=$(grep -m1 'CIRISEdge.*rev = "' Cargo.toml | sed -E 's/.*rev = "([0-9a-f]+)".*/r\1/' || true)
+        fi
+        BASE="ciris-substrate-v1-${PLAT}-release-rustc${RUSTC}"
+        {
+          echo "key-verify=${BASE}-pnone-enone-v${V:-none}"
+          echo "key-persist=${BASE}-p${P:-none}-enone-v${V:-none}"
+          echo "key-edge=${BASE}-p${P:-none}-e${EDGE:-none}-v${V:-none}"
+          echo "key=${BASE}-p${P:-none}-e${EDGE:-none}-v${V:-none}-s${S:-none}"
+          echo "key-server-prefix=${BASE}-p${P:-none}-e${EDGE:-none}-v${V:-none}-s"
+        } >> "$GITHUB_OUTPUT"
+        echo "::notice::CIRISCache (${PLAT}): S=${S:-NONE} P=${P:-NONE} V=${V:-NONE} EDGE=${EDGE:-NONE}"
+
+    - name: CIRISCache restore (server→edge→persist→verify, first hit)
+      uses: CIRISAI/CIRISCache/restore@v2
+      continue-on-error: true
+      with:
+        keys: |
+          ${{ steps.cachekey.outputs.key }}
+          ${{ steps.cachekey.outputs.key-server-prefix }}*
+          ${{ steps.cachekey.outputs.key-edge }}
+          ${{ steps.cachekey.outputs.key-persist }}
+          ${{ steps.cachekey.outputs.key-verify }}

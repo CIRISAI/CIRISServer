@@ -146,7 +146,7 @@ pub struct PeerB {
     /// The peer's self-signed `SignedKeyRecord` (proof-of-possession). Passed
     /// verbatim to `Engine::register_federation_key`, which verifies the peer's
     /// signature (fail-secure) before admitting the key.
-    pub key_record: ciris_persist::federation::types::SignedKeyRecord,
+    pub key_record: crate::gone::persist::federation::types::SignedKeyRecord,
 }
 
 /// The fully-resolved node configuration.
@@ -179,7 +179,7 @@ pub struct ServerConfig {
     pub keystore_alias: String,
     /// The **federation-directory / wire** identity. From boot this is the
     /// FSD-003 fingerprinted form
-    /// `ciris_verify_core::fedcode::derive_key_id(keystore_alias, ed25519_pubkey)`
+    /// `ciris_persist::federation::key_id::derive_key_id(keystore_alias, ed25519_pubkey)`
     /// = `"<label>-<10char-b32(sha256(pubkey))>"` — collision-free + verifiable
     /// from the pubkey. `from_home` seeds it with the raw label; it is REPLACED
     /// with the derived value in [`crate::compose::serve_with_adapter`] once the
@@ -297,9 +297,11 @@ impl ServerConfig {
     }
 
     /// The lens read-API HTTP address — the primary (RET) port + 1.
+    /// The read API's address: the listen port + 1, on the API host if one
+    /// was set ([`set_api_host`]), else on the listen address's IP.
     pub fn read_api_addr(&self) -> SocketAddr {
         SocketAddr::new(
-            self.listen_addr.ip(),
+            api_host().unwrap_or_else(|| self.listen_addr.ip()),
             self.listen_addr.port().saturating_add(1),
         )
     }
@@ -330,4 +332,23 @@ pub fn parse_bootstrap_peers(entries: impl IntoIterator<Item = String>) -> Vec<S
             }
         })
         .collect()
+}
+
+/// The host the read API binds, when it is not the mesh listen address's
+/// (2026-12-14, Eric: a personal install keeps its HTTP API off the LAN). An
+/// app that embeds the node (the agent on a phone or desktop, the desktop
+/// app) binds it on loopback by default ([`crate::python`]); the standalone
+/// binary keeps it on the listen address unless `--api-listen` says
+/// otherwise, because a home server's clients on the LAN use it.
+static API_HOST: std::sync::OnceLock<std::net::IpAddr> = std::sync::OnceLock::new();
+
+/// Set the read API's host for this process (first call wins).
+pub fn set_api_host(ip: std::net::IpAddr) {
+    let _ = API_HOST.set(ip);
+}
+
+/// The read API's host, if one was set.
+#[must_use]
+pub fn api_host() -> Option<std::net::IpAddr> {
+    API_HOST.get().copied()
 }
