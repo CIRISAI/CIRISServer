@@ -221,6 +221,7 @@ pub fn metrics(mesh: Option<&MeshRuntime>) -> Value {
     // idle one. Read from two pairs of atomics; no lock.
     let (owner_key_opens, owner_key_open_ms) = crate::owner_signer_capsule::key_open_totals();
     let (loop_key_opens, loop_key_open_ms) = crate::owner_signer_capsule::loop_key_open_totals();
+    let (connections, connections_closed) = crate::read_conn::counts();
     data.insert(
         "host".into(),
         json!({
@@ -232,6 +233,10 @@ pub fn metrics(mesh: Option<&MeshRuntime>) -> Value {
             "owner_key_open_ms_total": owner_key_open_ms,
             "loop_key_opens_total": loop_key_opens,
             "loop_key_open_ms_total": loop_key_open_ms,
+            // Connections to the read API now, and those the node closed
+            // because they asked nothing any more (CIRISServer#1151).
+            "api_connections": connections,
+            "api_connections_closed_idle_total": connections_closed,
             // The build rows and approvals waiting for a blob here, and the
             // blobs pulled (CIRISServer#1074).
             "builds": crate::registry_blobs::totals(),

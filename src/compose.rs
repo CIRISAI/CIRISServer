@@ -2346,7 +2346,7 @@ impl ReadApi {
         );
         // `tap_io` only so axum hands the (canonical) peer address to
         // `ConnectInfo<SocketAddr>` for a listener of the node's own.
-        let listener = listener.tap_io(|_: &mut tokio::net::TcpStream| {});
+        let listener = listener.tap_io(|_: &mut crate::read_conn::Kept<tokio::net::TcpStream>| {});
         let in_flight = InFlight::new();
         let router = router.layer(axum::middleware::from_fn_with_state(
             std::sync::Arc::clone(&in_flight),

@@ -142,7 +142,7 @@ pub fn canonical(peer: SocketAddr) -> SocketAddr {
 }
 
 impl axum::serve::Listener for ReadListener {
-    type Io = TcpStream;
+    type Io = crate::read_conn::Kept<TcpStream>;
     type Addr = SocketAddr;
 
     async fn accept(&mut self) -> (Self::Io, Self::Addr) {
@@ -155,7 +155,7 @@ impl axum::serve::Listener for ReadListener {
                 },
             };
             match got {
-                Ok((io, peer)) => return (io, canonical(peer)),
+                Ok((io, peer)) => return (crate::read_conn::Kept::new(io), canonical(peer)),
                 Err(e) => accept_error(e).await,
             }
         }
@@ -193,7 +193,7 @@ mod tests {
             "/peer",
             axum::routing::get(|ConnectInfo(peer): ConnectInfo<SocketAddr>| async move { peer.ip().to_string() }),
         );
-        let listener = listener.tap_io(|_: &mut TcpStream| {});
+        let listener = listener.tap_io(|_: &mut crate::read_conn::Kept<TcpStream>| {});
         tokio::spawn(async move {
             let _ = axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).await;
         });

@@ -386,6 +386,7 @@ pub mod peer_block;
 /// node's one read-API. Used by the Python adapter bridge (`py_adapter`).
 pub mod proxy;
 /// The read API's listener on both address families (CIRISServer#1044).
+pub mod read_conn;
 pub mod read_listener;
 /// 0.6 rev 21: a folded brain's proxy prefixes against the node's own routes (CIRISServer#917).
 pub mod brain_fold;
