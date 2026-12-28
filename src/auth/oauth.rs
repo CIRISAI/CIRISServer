@@ -2801,7 +2801,7 @@ async fn oauth_form_callback(
         Err(e) => {
             tracing::warn!(upstream = %e, "apple browser sign-in not completed; the reason stays in this log");
             let (code, reason_id, message) = if cancelled {
-                (StatusCode::BAD_REQUEST, "auth.oauth.cancelled", "the Apple sign-in was cancelled. Start it again from the app if you want to.")
+                (StatusCode::BAD_REQUEST, "auth.oauth.cancelled", "You cancelled the sign-in. Nothing was changed.")
             } else {
                 (StatusCode::BAD_GATEWAY, "auth.oauth.exchange_failed", "The provider rejected the sign-in exchange, so sign-in could not be completed. Try again; if it keeps failing, this device's log has the provider's answer.")
             };

@@ -761,8 +761,11 @@ KNOWN_UNLOCALIZED: Tuple[str, ...] = (
     # room.
     # QUEUED 0.7.2, read by ceremony tools and test builds only (no client
     # screen shows them):
-    # QUEUED 0.7.10 (#1064, #981): in the client's 0.8.2, in every language.
-    "auth.oauth.cancelled",
+    # QUEUED 0.7.11 (#1150, #1157): for the client's next version, which shows
+    # the server's sentence until then. The second one is Eric's to approve.
+    "auth.login.too_many_tries",
+    "self.device_removal_not_yet",
+    # QUEUED 0.7.10 (#1064, #981), not in the client's 0.8.2 yet.
     "auth.oauth.link_last_way_in",
     "auth.oauth.link_unknown",
     "auth.remember.no_such_account",
