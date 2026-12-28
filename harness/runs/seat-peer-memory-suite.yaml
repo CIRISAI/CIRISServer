@@ -1,0 +1,20 @@
+# CIRISServer harness/runs/seat-peer-memory-suite.yaml: CIRISEdge#1117 through the SUITE PORT, the server's own rig
+# (harness/native `seat_peer_memory`, next/0.6.8 f67af51b: stage_churn + stage_seat_memory) with the same option
+# names the native case takes (`--churn`, `--churn-wave`, `--settle`, `--peer-heap-kb`). The harness starts no node:
+# the rig boots its `seat-pair` seat on 4600-4799 itself. Its report is ingested as `native` (PASS, FAIL, BROKEN...).
+# The rig reads /proc for the seat's CPU, so it runs on Linux only; the second half (returning peers) is the native
+# case's alone (seat-peer-memory.yaml).
+harness_run: 1
+run: seat_peer_memory_suite
+says: "the server's own seat_peer_memory scenario on the server resolve pinned (CIRISEdge#1117)"
+components: {server: pin, client: none, agent: none}
+duration_minutes: 20
+suites:
+  seat_peer_memory:
+    cmd: >-
+      python3 -m harness.native seat_peer_memory --binary {server_bin} --work {work}
+      --churn 200 --churn-wave 8 --settle 120 --peer-heap-kb 64 {known_red_flag}
+    report: "{work}/report.json"
+    format: native
+    redact: [token]
+    timeout_minutes: 15
