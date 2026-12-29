@@ -1140,7 +1140,9 @@ impl Calls {
                 // (Client, 2026-12-25). Whoever asked counts the answers
                 // (`Calls::join_now`).
                 if why == NOT_IN {
-                    if let Some(j) = self.current(&room).filter(|j| j.call_id() == call_id) {
+                    let asked = self.current(&room).filter(|j| j.call_id() == call_id);
+                    tracing::info!(room = %room, device = %from.address(), counts = asked.is_some(), "call: a device says that it is not in the call");
+                    if let Some(j) = asked {
                         j.said_not_in(from.address());
                     }
                     return;
@@ -1620,8 +1622,9 @@ impl Calls {
             key: Some(my_key.to_owned()),
             kem: self.rooms.voice_kem_of(my_voice).await.unwrap_or_default(),
         };
-        if let Err(e) = self.send_ring(to.address(), &to.kem, &not_in, &me).await {
-            tracing::info!(room = %room, error = %e, "call: could not tell the asker this node is in no call");
+        match self.send_ring(to.address(), &to.kem, &not_in, &me).await {
+            Ok(_) => tracing::info!(room = %room, asker = %to.address(), "call: asked whether this device is in the call; it is not"),
+            Err(e) => tracing::info!(room = %room, error = %e, "call: could not tell the asker this node is in no call"),
         }
     }
 

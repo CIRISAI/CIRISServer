@@ -1760,6 +1760,7 @@ impl Calls {
             none if none.is_empty() => others.clone(),
             some => some,
         };
+        tracing::info!(room, linked, asked = others.len(), were_in = ?were_in, devices = ?with, "call: asked who is still in the call this device came back into");
         let deadline = tokio::time::Instant::now() + if linked { ROW_JOIN_PROBE } else { std::time::Duration::from_secs(1) };
         loop {
             if self.give_ways.in_flight(room) || !self.serves(&j) {
@@ -1776,6 +1777,7 @@ impl Calls {
             }
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
+        tracing::info!(room, answered = j.was_answered(), said_no = ?lock(&j.not_in).1, "call: nobody said for certain that everybody has left it");
         let pair = matches!(self.rooms.view(room).await, Ok(Some(v)) if v.roster.len() <= 2);
         if linked && !pair && !j.was_answered() {
             return false;
