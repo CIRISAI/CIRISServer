@@ -335,6 +335,7 @@ async fn a_holder_signs_a_later_trust_root_from_the_nodes_voice_draft_and_the_no
     let terms = BundleTerms {
         version: u64::from(head.version) + 1,
         prev: Some(head.object_id),
+        further_prev: Vec::new(),
         asserted_at_ms: now.max(head.asserted_at + 1),
         family_key_id: head.family_key_id.clone(),
         holders: head.holders.iter().map(|h| h.identity_ref.clone()).collect(),

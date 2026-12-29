@@ -106,6 +106,8 @@ pub fn successor_terms(head: &GenesisPlacement, seats: &[NewSeat], withdraw: &[S
     Ok(BundleTerms {
         version: u64::from(head.version) + 1,
         prev: Some(head.object_id),
+        // One head is followed; joining two is the holders' own act.
+        further_prev: Vec::new(),
         asserted_at_ms: t_ms,
         family_key_id: head.family_key_id.clone(),
         holders: head.holders.iter().map(|h| h.identity_ref.clone()).collect(),
