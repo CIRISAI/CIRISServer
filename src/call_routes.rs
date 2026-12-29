@@ -829,6 +829,9 @@ pub struct Calls {
     pump: AtomicBool,
     /// The call this node left last in a room with others in it.
     left_in: StdMutex<HashMap<String, LeftIn>>,
+    /// The call the person here hung up last in a room with nobody in it, as far as
+    /// this node knew ([`Calls::somebody_had_answered`]).
+    left_alone: StdMutex<HashMap<String, LeftIn>>,
 }
 
 /// A call this node left while others were in it ([`Joined::devices_here`]).
@@ -1178,6 +1181,7 @@ impl Calls {
             ring: RingState::default(),
             pump: AtomicBool::new(false),
             left_in: StdMutex::default(),
+            left_alone: StdMutex::default(),
         });
         // 0.6 rev 20: the host's `enter_background` leaves these calls
         // (`leave_all_backgrounded_blocking`). The latest node's calls win.
@@ -1260,10 +1264,15 @@ impl Calls {
             // The room list says whether a room's call is joined here.
             crate::shared_read::changed();
             let others = j.devices_here();
+            let now = std::time::Instant::now();
+            lock(&self.left_alone).remove(room);
             if left_call_is_over(why, !others.is_empty()) {
                 mark_call_over(j.call_id);
+                if why == "left" {
+                    let left = LeftIn { call_id: j.call_id, at: now, others, row: j.call_row(), linked: false, heard: now };
+                    lock(&self.left_alone).insert(room.to_owned(), left);
+                }
             } else {
-                let now = std::time::Instant::now();
                 let up = !j.others_present().is_empty();
                 let left = LeftIn {
                     call_id: j.call_id,
@@ -1278,6 +1287,24 @@ impl Calls {
             }
         }
         j
+    }
+
+    /// The device `node` says that it is in the call `call_id`. True: that is the one
+    /// the person here has just hung up as empty, and they had answered it already.
+    /// On two slow phones the answer took seconds, and whoever hung up meanwhile and
+    /// pressed call again opened a second call beside the one the other sat in: each
+    /// saw the other in another call (field 2026-12-28). It is not over, then, and
+    /// pressing call leads back into it.
+    pub(crate) fn somebody_had_answered(&self, room: &str, call_id: [u8; 32], node: &str) -> bool {
+        let now = std::time::Instant::now();
+        let left = lock(&self.left_alone).get(room).filter(|l| l.call_id == call_id && now.saturating_duration_since(l.at) <= COMING_BACK).cloned();
+        let Some(mut l) = left else { return false };
+        l.others.insert(node.to_owned());
+        l.heard = now;
+        mark_call_on(call_id);
+        tracing::info!(room, left_ms = l.at.elapsed().as_millis() as u64, "call: somebody had answered the call this device has just left; pressing call leads back into it");
+        lock(&self.left_in).insert(room.to_owned(), l);
+        true
     }
 
     /// The ring events of this node (`call_ringing`, `call_ring_ended`, …).
@@ -3244,7 +3271,7 @@ pub(crate) fn call_is_over(id: &[u8; 32]) -> bool {
 /// This node learned that call `id` is over for it: it left it, declined its
 /// ring, or its caller stopped ringing with nobody in it.
 pub(crate) fn mark_call_over(id: [u8; 32]) {
-    let snapshot = with_over(|q| {
+    keep_over(with_over(|q| {
         if q.contains(&id) {
             return None;
         }
@@ -3253,7 +3280,20 @@ pub(crate) fn mark_call_over(id: [u8; 32]) {
             q.pop_front();
         }
         Some(q.iter().map(hex::encode).collect::<Vec<String>>())
-    });
+    }));
+}
+
+/// Call `id` is not over after all.
+fn mark_call_on(id: [u8; 32]) {
+    keep_over(with_over(|q| {
+        let had = q.len();
+        q.retain(|o| *o != id);
+        (q.len() != had).then(|| q.iter().map(hex::encode).collect::<Vec<String>>())
+    }));
+}
+
+/// Write the calls that are over beside the store, where they changed.
+fn keep_over(snapshot: Option<Vec<String>>) {
     if let (Some(v), Some(p)) = (snapshot, over_path()) {
         if let Ok(bytes) = serde_json::to_vec(&v) {
             let tmp = p.with_extension("json.tmp");

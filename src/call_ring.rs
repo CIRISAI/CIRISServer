@@ -940,7 +940,12 @@ impl Calls {
         match msg {
             Wire::Shows { room, call_id, at_ms, shows, people } => {
                 // Only from a device the room's own rows name, about this call.
-                let (Some(j), Some(node)) = (self.current(&room).filter(|j| j.call_id() == call_id), node) else {
+                let (Some(j), Some(node)) = (self.current(&room).filter(|j| j.call_id() == call_id), node.clone()) else {
+                    if let Some(n) = node.filter(|_| from.voice != my_voice) {
+                        if self.somebody_had_answered(&room, call_id, &n) {
+                            return;
+                        }
+                    }
                     tracing::info!(room = %room, "call: a word on what a device can show, from none this one knows in its call");
                     return;
                 };
@@ -1177,6 +1182,27 @@ impl Calls {
                 // there alone (Agent, 2026-12-29).
                 let of_itself = speaks_of_itself(&from, joined_by.as_deref(), joined_key.as_deref());
                 let gone = node.as_deref().is_some_and(|n| self.current(&room).is_some_and(|j| j.has_left(n)));
+                // Their answer to the call this device has just hung up as empty. A call
+                // with somebody in it that it is in by now stays.
+                let free = self.current(&room).is_none_or(|j| j.call_id() == call_id || (!j.was_answered() && j.others_present().is_empty()));
+                if why == "answered" && of_itself && free && from.voice != my_voice {
+                    if let Some(n) = node.as_deref().filter(|n| self.somebody_had_answered(&room, call_id, n)) {
+                        // The next press is under way, or through: it may have opened a
+                        // second call. With nobody in that, it gives way at once.
+                        if self.on_the_way_in(&room) {
+                            if let Some(me) = self.self_arc() {
+                                tokio::spawn(me.after_joining(room, rcpt, bytes.to_vec()));
+                            }
+                            return;
+                        }
+                        if let Some(j) = self.current(&room).filter(|j| j.call_id() != call_id) {
+                            tracing::info!(room = %room, "call: they are in the call this device had hung up; its new one gives way");
+                            let (video, since_ms, node) = (j.video(), chrono::Utc::now().timestamp_millis(), Some(n.to_owned()));
+                            self.give_way(&room, &j, call_id, from, node, video, since_ms, "live_call").await;
+                            return;
+                        }
+                    }
+                }
                 if why == "answered" && (of_itself || !gone) {
                     match self.current(&room) {
                         Some(j) if j.call_id() == call_id && !of_itself => {}
@@ -1208,8 +1234,10 @@ impl Calls {
                     _ => "cancelled",
                 };
                 // The caller stopped ringing with nobody in the call: that
-                // call is over. (Answered, here or elsewhere, is a live call.)
-                if !matches!(why, "answered" | "answered_elsewhere") {
+                // call is over. (Answered, here or elsewhere, is a live call. And one
+                // this device is in, or on its way into: its answer crossed the word.)
+                let in_it = self.joining_in.in_flight(&room) || self.current(&room).is_some_and(|j| j.call_id() == call_id);
+                if !matches!(why, "answered" | "answered_elsewhere") && !in_it {
                     crate::call_routes::mark_call_over(call_id);
                 }
                 self.ring.note_past(call_id, Past::Ended);
