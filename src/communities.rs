@@ -241,7 +241,7 @@ fn locked(room: &RoomView) -> Response {
     tracing::info!(room = %crate::connect_requests::short(&room.group), "a group without a moderator takes nothing new");
     refuse(
         StatusCode::CONFLICT,
-        rooms::moderators::LOCKED,
+        "community.locked",
         "Nobody can write here right now, because this group has no moderator. You can still read everything.",
     )
 }
@@ -773,7 +773,7 @@ async fn invite(
         return refuse(StatusCode::CONFLICT, "community.self_room_private", "Your notes and files stay yours: nobody can be invited to them.");
     }
     if st.rooms.is_locked(&room).await {
-        return refuse(StatusCode::CONFLICT, rooms::moderators::LOCKED, "Nobody can be invited right now, because this group has no moderator.");
+        return refuse(StatusCode::CONFLICT, "community.locked_no_invitations", "Nobody can be invited right now, because this group has no moderator.");
     }
     // CIRISServer#1072 (CSD-103, CSD-106 R3): the two refusals the app's
     // cards key on. Someone already in the room is not invited again; a
@@ -1053,7 +1053,7 @@ async fn offer_moderating(State(st): State<ChatState>, headers: HeaderMap, Path(
         Err(r) => return r,
     };
     if st.rooms.pair_with(&room.group).await.is_some() {
-        return refuse(StatusCode::CONFLICT, "community.pair_room_fixed", "A chat of two needs no second moderator.");
+        return refuse(StatusCode::CONFLICT, "community.no_moderators_in_a_chat", "A chat of two needs no second moderator.");
     }
     match st.rooms.offer_duty(&room, &pen, req.key_id.trim()).await {
         Ok(row) => Json(serde_json::json!({ "community_id": room.group, "attestation_id": rooms::hex_of(&row), "key_id": req.key_id.trim() })).into_response(),

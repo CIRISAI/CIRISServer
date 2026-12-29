@@ -23,9 +23,6 @@ use ciris_persist::federation::edition2::names::RowId;
 
 use super::{family_of_dimension, first_statement, now_ms, row_hex, rows, said, text_of, voice_entries, write_failed, Refusal, RoomView, RoomsHost, Writer, FOUNDING_DUTY};
 
-/// The reason id of whatever a room without a moderator cannot do.
-pub const LOCKED: &str = "community.locked";
-
 /// Each duty of a room, with the keys that hold it now.
 pub type Duties = BTreeMap<String, BTreeSet<String>>;
 
@@ -153,7 +150,7 @@ impl RoomsHost {
             return Err(said(403, "community.not_a_moderator", "Only a moderator of this group can do that.", format!("{} holds no duty in {}", w.iss(), room.group)));
         }
         if !room.roster.iter().any(|k| k == member) {
-            return Err(said(404, "community.not_a_member", "That person isn't in this group.", format!("{member} is no member of {}", room.group)));
+            return Err(said(404, "community.not_a_member", "That person is not in this room.", format!("{member} is no member of {}", room.group)));
         }
         if there.now.contains(member) {
             return Err(said(409, "community.moderates_already", "That person already moderates this group.", member));

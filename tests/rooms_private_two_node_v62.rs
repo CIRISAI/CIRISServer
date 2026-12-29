@@ -1254,7 +1254,7 @@ async fn a_group_goes_on_with_its_second_moderator_and_is_locked_without_one() {
     let (st, v) = c.post(&format!("/v1/chat/{id}/messages"), json!({ "body": "hello?" })).await;
     assert_eq!((st.as_u16(), &v["reason_id"]), (409, &json!("community.locked")), "{v}");
     let (st, v) = c.post(&format!("/v1/communities/{id}/members"), json!({ "key_id": b.person })).await;
-    assert_eq!((st.as_u16(), &v["reason_id"]), (409, &json!("community.locked")), "{v}");
+    assert_eq!((st.as_u16(), &v["reason_id"]), (409, &json!("community.locked_no_invitations")), "{v}");
     assert!(reads(&c, &id, "still here", 5).await, "it stays readable");
     let (st, l) = c.post(&format!("/v1/communities/{id}/leave"), json!({})).await;
     assert_eq!(st.as_u16(), 200, "{l}");

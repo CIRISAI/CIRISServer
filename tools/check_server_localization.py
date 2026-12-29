@@ -784,6 +784,15 @@ KNOWN_UNLOCALIZED: Tuple[str, ...] = (
     "auth.login.too_many_tries",
     "self.device_not_removed",
     "self.device_removal_not_yet",
+    # QUEUED 0.7.11 (#1111, #1126): the client shows them with the screen for a
+    # group's moderators, after 0.8.2.
+    "community.locked",
+    "community.locked_no_invitations",
+    "community.moderates_already",
+    "community.no_moderators_in_a_chat",
+    "community.no_such_offer",
+    "community.not_a_moderator",
+    "community.offered_already",
     # QUEUED 0.7.10 (#1064, #981), not in the client's 0.8.2 yet.
     "auth.oauth.link_last_way_in",
     "auth.oauth.link_unknown",
