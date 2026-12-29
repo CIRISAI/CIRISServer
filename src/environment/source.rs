@@ -101,6 +101,11 @@ pub trait Source: Send + Sync + 'static {
     /// Path and query of the request, below the address. `centre` is given
     /// only to a source that [`Sends::RoughArea`], and is the coarsened cell's.
     fn path(&self, centre: Option<&Centre>) -> String;
+    /// Whether it can answer for the centre of `area`, the coarsened cell.
+    /// Where it cannot, nothing is sent.
+    fn covers(&self, _area: Area) -> bool {
+        true
+    }
     /// Whether these bytes are an answer of this source at all. What fails
     /// here (a sign-in page of a hotel's network) never replaces an answer.
     ///

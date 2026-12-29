@@ -69,6 +69,12 @@ impl Area {
         Centre { lat: two_decimals(at.lat()), lon: two_decimals(at.lng()) }
     }
 
+    /// Whether its centre lies in one of `boxes`, each `[south, west, north, east]`.
+    pub(crate) fn centre_in(self, boxes: &[[f64; 4]]) -> bool {
+        let at = LatLng::from(self.0);
+        boxes.iter().any(|[s, w, n, e]| (*s..=*n).contains(&at.lat()) && (*w..=*e).contains(&at.lng()))
+    }
+
     /// How far a published event is from its centre.
     pub(crate) fn distance_km(self, lat: f64, lon: f64) -> Option<f64> {
         Some(LatLng::from(self.0).distance_km(LatLng::new(lat, lon).ok()?))

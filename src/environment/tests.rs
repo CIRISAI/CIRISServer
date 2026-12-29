@@ -645,5 +645,51 @@ async fn how_long_an_answer_is_fresh_is_a_setting_and_never_less_than_the_source
     let asked = host.asked();
     let held = env.refresh("weather", &here()).await.expect("what is held");
     assert_eq!(held["ask"]["reason_id"], "environment.settings_unreadable");
+    assert_eq!(held["ask"]["asked"], false);
     assert_eq!(host.asked(), asked, "a setting that cannot be read asks nobody");
+}
+
+/// A source that covers nothing.
+struct Nowhere(&'static About);
+
+impl Source for Nowhere {
+    fn about(&self) -> &'static About {
+        self.0
+    }
+    fn path(&self, c: Option<&Centre>) -> String {
+        Plain(self.0).path(c)
+    }
+    fn covers(&self, _: Area) -> bool {
+        false
+    }
+    fn check(&self, _: &[u8]) -> Result<(), String> {
+        Ok(())
+    }
+    fn reading(&self, _: &Question, _: &[u8]) -> Result<Value, String> {
+        Ok(json!({}))
+    }
+}
+
+#[tokio::test]
+async fn an_area_a_source_does_not_cover_is_never_sent_to_it() {
+    let host = Arc::new(Fake::new());
+    let env = Environment::new(Arc::clone(&host) as Arc<dyn Host>, vec![Arc::new(Nowhere(&ONE))]);
+    let refused = env.refresh("weather", &here()).await.expect_err("nobody covers it");
+    assert_eq!((refused, refused.status()), (Refusal::NotCovered, 422));
+    assert_eq!(refused.body()["reason_id"], "environment.not_covered");
+    assert_eq!(host.asked(), 0);
+    assert_eq!(env.sources().await["sources"][0]["asked_today"], 0, "and it does not count");
+
+    // The next source of the tool is asked, and what became of that is said.
+    let env = Environment::new(Arc::clone(&host) as Arc<dyn Host>, vec![Arc::new(Nowhere(&ONE)), Arc::new(Plain(&TWO))]);
+    host.says(Err(FetchError::Unreachable));
+    assert_eq!(env.refresh("weather", &here()).await, Err(Refusal::Unreachable));
+    assert_eq!(env.refresh("weather", &here()).await.expect("an answer")["source"]["id"], "second");
+    assert!(host.urls().iter().all(|u| u.starts_with("https://second.example/")));
+
+    // The real ones: alerts for Zurich ask nobody.
+    let host = Arc::new(Fake::new());
+    let env = Environment::new(Arc::clone(&host) as Arc<dyn Host>, super::sources::all());
+    assert_eq!(env.refresh("alerts", &here()).await, Err(Refusal::NotCovered));
+    assert_eq!(host.asked(), 0);
 }

@@ -78,6 +78,8 @@ pub enum Refusal {
     DailyCap(u64),
     /// Nobody answered.
     Unreachable,
+    /// No source of the tool can answer for this area; nobody was asked.
+    NotCovered,
     /// The source answered no to this question, with this status.
     Declined(u16),
     /// The answer was too long or not one of this source's.
@@ -104,6 +106,7 @@ impl Refusal {
             Self::NameMissing => said(400, "environment.name_missing", "Type the name of a place first."),
             Self::SourceOff => said(409, "environment.source_off", "This is switched off on this device."),
             Self::SettingsUnreadable => said(503, "environment.settings_unreadable", "This device couldn't read its settings, so it asked nobody."),
+            Self::NotCovered => said(422, "environment.not_covered", "This device knows no service that can tell this for that area, so it asked nobody."),
             Self::Resting(_) => said(503, "environment.source_resting", "The service that answers this wants no questions right now. Try again later."),
             Self::TurnedAway(..) => said(502, "environment.source_turned_away", "The service that answers this turned the question away. This device leaves it alone for a while."),
             Self::DailyCap(_) => said(429, "environment.daily_cap", "This device has asked this service as often as it may today."),
@@ -335,12 +338,14 @@ impl Environment {
                     let ask = json!({ "asked": asked != Asked::StillFresh, "source": id, "outcome": word });
                     return Ok(self.answer(tool, &on, &q, Some(ask)).await);
                 }
-                Err(r) => first = first.or(Some((id, r))),
+                // What a source that was asked says tells more than that
+                // another one was not.
+                Err(r) => first = first.filter(|(_, f)| *f != Refusal::NotCovered).or(Some((id, r))),
             }
         }
         let Some((id, refusal)) = first else { return Err(Refusal::SourceOff) };
         let mut ask = refusal.body();
-        ask["asked"] = json!(!matches!(refusal, Refusal::Resting(_) | Refusal::DailyCap(_)));
+        ask["asked"] = json!(!matches!(refusal, Refusal::Resting(_) | Refusal::DailyCap(_) | Refusal::NotCovered | Refusal::SettingsUnreadable));
         ask["source"] = json!(id);
         ask["outcome"] = json!("failed");
         let answer = self.answer(tool, &on, &q, Some(ask)).await;
@@ -595,6 +600,9 @@ impl Inner {
     /// Join the ask for this call that is under way, or begin it.
     async fn shared_ask(self: Arc<Self>, s: &Arc<dyn Source>, address: &str, area: Option<Area>) -> Outcome {
         let area = Self::told(s.as_ref(), area);
+        if area.is_some_and(|a| !s.covers(a)) {
+            return Err(Refusal::NotCovered);
+        }
         let call = Call::new(s.about(), area);
         let flight = {
             let mut flights = locked(&self.flights);
@@ -654,7 +662,7 @@ impl Inner {
 
         let r = answered.map_err(|e| match e {
             FetchError::Unreachable => Refusal::Unreachable,
-            FetchError::TooLarge => Refusal::Unreadable,
+            FetchError::TooLarge | FetchError::Garbled => Refusal::Unreadable,
         })?;
         let now = self.host.now();
         let fresh_until = now + chrono_of(r.fresh_for.unwrap_or_default().max(keep).min(a.limit));

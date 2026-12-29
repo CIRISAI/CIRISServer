@@ -45,6 +45,8 @@ pub enum FetchError {
     Unreachable,
     /// More than [`Request::max_bytes`].
     TooLarge,
+    /// Its `Content-Encoding` could not be undone.
+    Garbled,
 }
 
 /// The node, as this module sees it.

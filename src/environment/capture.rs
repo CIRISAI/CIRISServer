@@ -102,7 +102,8 @@ pub struct Capture {
     pub endpoint: String,
     /// The request as sent: `GET <address>`.
     pub request: Descriptor,
-    /// The response's body as received.
+    /// The response's body with its `Content-Encoding` undone, so that two
+    /// nodes given the same answer name the same bytes, compressed or not.
     pub response: Descriptor,
     /// When these bytes first came.
     pub answered_at: DateTime<Utc>,

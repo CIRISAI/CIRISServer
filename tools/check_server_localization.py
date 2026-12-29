@@ -1011,6 +1011,7 @@ KNOWN_UNLOCALIZED: Tuple[str, ...] = (
     "environment.bad_request",
     "environment.daily_cap",
     "environment.name_missing",
+    "environment.not_covered",
     "environment.not_kept",
     "environment.settings_unreadable",
     "environment.source_declined",

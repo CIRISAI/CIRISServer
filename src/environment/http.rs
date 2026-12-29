@@ -3,6 +3,7 @@
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
+use flate2::read::MultiGzDecoder;
 use futures_util::StreamExt as _;
 use reqwest::header::{HeaderMap, HeaderName};
 use reqwest::redirect::Policy;
@@ -37,9 +38,26 @@ fn same_place(first: &Url, next: &Url) -> bool {
         && first.port_or_known_default() == next.port_or_known_default()
 }
 
-/// Send `r`. The errors carry no address: the address holds the question.
+/// The body without its `Content-Encoding`, never more than `most` bytes of
+/// it: a small answer can unfold into a very long one.
+fn unfold(coding: &str, body: Vec<u8>, most: usize) -> Result<Vec<u8>, FetchError> {
+    use std::io::Read as _;
+    match coding.trim().to_ascii_lowercase().as_str() {
+        "" | "identity" => Ok(body),
+        "gzip" | "x-gzip" => {
+            let mut out = Vec::new();
+            let read = MultiGzDecoder::new(body.as_slice()).take(most as u64 + 1).read_to_end(&mut out);
+            read.map_err(|_| FetchError::Garbled)?;
+            if out.len() > most { Err(FetchError::TooLarge) } else { Ok(out) }
+        }
+        _ => Err(FetchError::Garbled),
+    }
+}
+
+/// Send `r`. api.met.no wants every client to take gzip; it is undone here,
+/// for this module's client alone. The errors carry no address: the address holds the question.
 pub(super) async fn fetch(client: &reqwest::Client, r: Request, now: DateTime<Utc>) -> Result<Response, FetchError> {
-    let mut ask = client.get(&r.url).header(reqwest::header::ACCEPT, r.accept);
+    let mut ask = client.get(&r.url).header(reqwest::header::ACCEPT, r.accept).header(reqwest::header::ACCEPT_ENCODING, "gzip");
     if let Some(t) = &r.etag {
         ask = ask.header(reqwest::header::IF_NONE_MATCH, t);
     }
@@ -68,6 +86,14 @@ pub(super) async fn fetch(client: &reqwest::Client, r: Request, now: DateTime<Ut
             }
             out.body.extend_from_slice(&part);
         }
+        // Several codings, or one that is no text, are not what was asked for.
+        let codings: Vec<_> = h.get_all(reqwest::header::CONTENT_ENCODING).iter().collect();
+        let coding = match codings.as_slice() {
+            [] => "",
+            [one] => one.to_str().map_err(|_| FetchError::Garbled)?,
+            _ => return Err(FetchError::Garbled),
+        };
+        out.body = unfold(coding, out.body, r.max_bytes)?;
     }
     Ok(out)
 }
@@ -148,6 +174,47 @@ mod tests {
         assert_eq!(ask("/away").await.map(|r| r.status), Ok(307), "a redirect to another host is not");
         let strict = client(true).expect("client");
         assert_eq!(fetch(&strict, request(format!("http://127.0.0.1:{port}/who")), Utc::now()).await, Err(FetchError::Unreachable));
+    }
+
+    #[tokio::test]
+    async fn gzip_is_undone_and_the_limit_is_on_what_comes_out() {
+        fn gz(body: &[u8]) -> Vec<u8> {
+            use std::io::Write as _;
+            let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+            e.write_all(body).expect("written");
+            e.finish().expect("finished")
+        }
+        const SAID: &[u8] = b"{\"n\":1}";
+        let exact = gz(&[b'x'; 1000]);
+        let bomb = gz(&[b'x'; 100_000]);
+        assert!(bomb.len() < 1000, "short on the wire: {}", bomb.len());
+        let cut = gz(SAID)[..15].to_vec();
+        let coded = |coding: &'static str, body: Vec<u8>| {
+            get(move |h: Sent| async move {
+                assert_eq!(h["accept-encoding"], "gzip");
+                ([("content-encoding", coding)], body)
+            })
+        };
+        let port = serve(
+            axum::Router::new()
+                .route("/plain", get(|| async { SAID }))
+                .route("/gzip", coded("gzip", gz(SAID)))
+                .route("/exact", coded("GZIP", exact))
+                .route("/bomb", coded("gzip", bomb))
+                .route("/cut", coded("gzip", cut))
+                .route("/not", coded("gzip", SAID.to_vec()))
+                .route("/other", coded("br", SAID.to_vec())),
+        )
+        .await;
+        let c = client(false).expect("client");
+        let ask = async |p: &str| fetch(&c, request(format!("http://127.0.0.1:{port}{p}")), Utc::now()).await.map(|r| r.body);
+        assert_eq!(ask("/gzip").await.as_deref(), Ok(SAID));
+        assert_eq!(ask("/gzip").await, ask("/plain").await, "the same answer has the same digest");
+        assert_eq!(ask("/exact").await.map(|b| b.len()), Ok(1000));
+        assert_eq!(ask("/bomb").await, Err(FetchError::TooLarge));
+        for p in ["/cut", "/not", "/other"] {
+            assert_eq!(ask(p).await, Err(FetchError::Garbled), "{p}");
+        }
     }
 
     #[test]
