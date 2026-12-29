@@ -562,11 +562,17 @@ async fn every_real_source_states_its_terms_and_a_usable_address() {
         }
         assert!(a.address.starts_with("https://") && !a.address.ends_with('/'), "{}", a.id);
         assert!(a.keep <= a.limit && a.daily_cap > 0 && a.pause >= Duration::from_secs(1), "{}", a.id);
-        for leaf in ["on", "address"] {
+        for leaf in ["on", "address", "keep_secs"] {
             crate::graph_config::config_key_is_a_leaf(&format!("environment.{}.{leaf}", a.id)).expect("a settings key");
         }
         if let Sends::RoughArea(r) = a.sends {
             assert!(r <= super::source::DEFAULT_RESOLUTION, "{}", a.id);
+            // api.met.no answers 403 to five decimals; no address holds more than two.
+            let centre = Area::parse(&cell(-33.8688, 151.2093, Resolution::Five)).expect("an area").centre();
+            let path = s.path(Some(&centre));
+            let digits = |t: &str| t.bytes().take_while(u8::is_ascii_digit).count();
+            assert_eq!(path.split('.').filter(|t| digits(t) == 2).count(), 2, "{path}");
+            assert!(path.split('.').all(|t| digits(t) <= 2), "{path}");
         }
     }
     let host = Arc::new(Fake::new());
@@ -617,4 +623,27 @@ async fn no_get_asks_the_outside_world() {
     assert_eq!(got["data"]["reading"]["steps"][0]["temperature_c"], json!(-3.4));
     let url = host.urls().remove(0);
     assert!(url.starts_with("https://api.met.no/weatherapi/locationforecast/2.0/complete?lat=47."), "{url}");
+}
+
+#[tokio::test]
+async fn how_long_an_answer_is_fresh_is_a_setting_and_never_less_than_the_source_says() {
+    let host = Arc::new(Fake::new());
+    let env = over(&host, &[&ONE]);
+    let outcome = async || env.refresh("weather", &here()).await.map(|a| a["ask"]["outcome"].clone());
+    host.set("environment.first.keep_secs", json!(3600));
+    assert_eq!(outcome().await, Ok(json!("answered")));
+    host.later(3590);
+    assert_eq!(outcome().await, Ok(json!("still_fresh")));
+    host.set("environment.first.keep_secs", json!(0));
+    host.says(answer("{\"n\":2}").map(|r| Response { fresh_for: Some(Duration::from_secs(500)), ..r }));
+    host.later(20);
+    assert_eq!(outcome().await, Ok(json!("answered")));
+    host.later(490);
+    assert_eq!(outcome().await, Ok(json!("still_fresh")), "its own Expires counts");
+    host.later(20);
+    host.set("environment.first.keep_secs", json!("soon"));
+    let asked = host.asked();
+    let held = env.refresh("weather", &here()).await.expect("what is held");
+    assert_eq!(held["ask"]["reason_id"], "environment.settings_unreadable");
+    assert_eq!(host.asked(), asked, "a setting that cannot be read asks nobody");
 }

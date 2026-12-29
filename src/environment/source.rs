@@ -70,7 +70,8 @@ pub struct About {
     pub default_on: bool,
     /// The least time between two requests.
     pub pause: Duration,
-    /// An answer is good for at least this long, whatever its headers say.
+    /// An answer is good for at least this long, whatever its headers say,
+    /// unless a setting names another time.
     pub keep: Duration,
     /// An answer older than this is not served.
     pub limit: Duration,

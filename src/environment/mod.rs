@@ -35,8 +35,9 @@
 //!
 //! ## Settings (the node's signed configuration, `/v1/config`)
 //!
-//! `environment.<source>.on` (a boolean) and `environment.<source>.address`
-//! (an `https://` address). A setting that cannot be read asks nobody.
+//! `environment.<source>.on` (a boolean), `environment.<source>.address` (an
+//! `https://` address) and `environment.<source>.keep_secs` (the least time an
+//! answer counts as fresh, never less than its own headers say). A setting that cannot be read asks nobody.
 //!
 //! ## Adding a source
 //!

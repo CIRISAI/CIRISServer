@@ -17,7 +17,7 @@ use serde_json::{json, Value};
 use super::area::{Area, AreaError};
 use super::capture::{Call, Capture, Descriptor, Unsigned};
 use super::host::{FetchError, Host, Request, Response};
-use super::source::{Needs, Question, Sends, Source};
+use super::source::{About, Needs, Question, Sends, Source};
 
 /// A rest after a 403 or a 429 that names no time.
 const REST_AFTER_REFUSAL: Duration = Duration::from_secs(900);
@@ -295,7 +295,9 @@ impl Environment {
                 "asked_today": if state.day == today { state.asked } else { 0 },
                 "daily_cap": a.daily_cap,
                 "resting_until": state.rest_until.filter(|t| *t > self.0.host.now()),
-                "settings": { "on": setting(a.id, "on"), "address": setting(a.id, "address") },
+                "settings": { "on": setting(a.id, "on"), "address": setting(a.id, "address"), "keep_secs": setting(a.id, "keep_secs") },
+                // This node asks it directly, so it sees where that comes from.
+                "sees_network_address": true,
             }));
         }
         json!({ "sources": out })
@@ -525,6 +527,20 @@ impl Inner {
         }
     }
 
+    /// The least time an answer of this source is good for. What the source's
+    /// own headers say can lengthen it and never shorten it. A changed
+    /// setting counts from the next answer on.
+    async fn keep_for(&self, a: &About) -> Result<Duration, Refusal> {
+        let unread = |e: String| {
+            tracing::warn!(source = a.id, error = %e, "environment: a setting could not be read; the source is not asked");
+            Refusal::SettingsUnreadable
+        };
+        match self.host.setting(&setting(a.id, "keep_secs")).await.map_err(unread)? {
+            None => Ok(a.keep),
+            Some(v) => v.as_u64().map(Duration::from_secs).ok_or_else(|| unread("not a number of seconds".to_owned())),
+        }
+    }
+
     /// The area a source is asked about: the asked one, coarsened to what the
     /// source may be told. **The only way an area gets into a request.**
     fn told(s: &dyn Source, area: Option<Area>) -> Option<Area> {
@@ -618,6 +634,7 @@ impl Inner {
             return Ok(Asked::StillFresh);
         }
 
+        let keep = self.keep_for(a).await?;
         let turn = match self.turns.get(a.id) {
             Some(t) => Some(t.lock().await),
             None => None,
@@ -640,7 +657,7 @@ impl Inner {
             FetchError::TooLarge => Refusal::Unreadable,
         })?;
         let now = self.host.now();
-        let fresh_until = now + chrono_of(r.fresh_for.unwrap_or_default().max(a.keep).min(a.limit));
+        let fresh_until = now + chrono_of(r.fresh_for.unwrap_or_default().max(keep).min(a.limit));
         match (r.status, before) {
             // 203 is api.met.no's word for a product that will end.
             (200 | 203, before) => self.keep(&s, call, endpoint, sent, r, before, now, fresh_until).await,
