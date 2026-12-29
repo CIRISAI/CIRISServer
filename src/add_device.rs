@@ -2957,10 +2957,41 @@ impl AddDevice {
 /// The store's.
 pub async fn node_rows(engine: &ciris_persist::prelude::Engine, node: &str, person: &str) -> Result<Vec<Vec<u8>>, String> {
     let dir = engine.federation_directory();
-    let set = ciris_persist::ask::hello::owner_binding_set(dir.as_ref(), &node.to_owned(), &std::collections::BTreeSet::new())
-        .await
-        .map_err(|e| format!("the owner binding of {node}: {e}"))?;
-    Ok(set.statements.into_iter().map(|i| i.bytes).filter(|st| is_node_row(st, node, person)).collect())
+    let all = match ciris_persist::ask::hello::owner_binding_set(dir.as_ref(), &node.to_owned(), &std::collections::BTreeSet::new()).await {
+        Ok(set) => set.statements.into_iter().map(|i| i.bytes).collect(),
+        // On a device that was started over and added again: persist (63.8.0) finds
+        // no order where the binding it puts last has been withdrawn.
+        Err(ciris_persist::ask::hello::HelloError::Order(e)) => {
+            tracing::debug!(node, error = %e, "add-device: the rows about this node's owner are put in order here");
+            node_rows_in_order(dir.as_ref(), node).await?
+        }
+        Err(e) => return Err(format!("the owner binding of {node}: {e}")),
+    };
+    Ok(all.into_iter().filter(|st| is_node_row(st, node, person)).collect())
+}
+
+/// The key records of `node`, then its owner bindings, then what ended one of
+/// them, each kind by its time.
+async fn node_rows_in_order<D>(dir: &D, node: &str) -> Result<Vec<Vec<u8>>, String>
+where
+    D: crate::gone::persist::federation::FederationDirectory + ?Sized,
+{
+    let mut rows = Vec::new();
+    for family in [
+        ciris_verify_core::edition2::keys::KEY_RECORD_FAMILY.to_owned(),
+        ciris_verify_core::namespace_match::family_id(crate::auth::ownership::OWNERSHIP_FAMILY),
+    ] {
+        let mut held: Vec<_> = dir
+            .edition2_statements_about(&family, node)
+            .await
+            .map_err(|e| format!("the rows about the owner of {node}: {e}"))?
+            .into_iter()
+            .filter_map(|st| ciris_persist::ask::rows::decode_statement(&st).ok().map(|r| ((r.row_type == "withdraws", r.asserted_at_ms), st)))
+            .collect();
+        held.sort_by_key(|(k, _)| *k);
+        rows.extend(held.into_iter().map(|(_, st)| st));
+    }
+    Ok(rows)
 }
 
 /// A's answer with both owner bindings of the new device's node.
