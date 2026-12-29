@@ -4785,7 +4785,10 @@ impl RoomsHost {
         let mut excluded = Vec::new();
         let mut sent = 0usize;
         let mut later = 0usize;
-        for r in m.to.iter().filter(|r| r.to.key != own) {
+        // This device's own key too, for a mint of its own: that row shows who made
+        // the mint, and so who has it, once one of the voice's devices is off (persist
+        // 63.9.0, CC 4.4.3.22).
+        for r in m.to.iter().filter(|r| r.to.key != own || m.entitling.is_none()) {
             // The heads held here do not seat the recipient and the minter,
             // not even together: no grant can conclude yet. Persist names it
             // again.
@@ -4794,7 +4797,9 @@ impl RoomsHost {
                 continue;
             };
             let Some(kem) = r.kem_xwing_pubkey.as_ref().and_then(|k| <[u8; 1216]>::try_from(k.as_slice()).ok()) else {
-                excluded.push(r.to.key.clone());
+                if r.to.key != own {
+                    excluded.push(r.to.key.clone());
+                }
                 continue;
             };
             let g = {
