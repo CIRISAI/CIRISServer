@@ -50,6 +50,8 @@ struct SystemDataState {
     cfg: ServerConfig,
     /// An AI assistant is folded onto this node.
     agent_attached: bool,
+    /// The rooms lane: it holds the key a device added later signs with.
+    rooms: Option<crate::rooms::RoomsHost>,
 }
 
 fn err(code: StatusCode, msg: impl Into<String>) -> Response {
@@ -938,7 +940,7 @@ async fn end_ownership_then_clear(
     items: &[Item],
     tell_for: std::time::Duration,
 ) -> Result<(Cleared, ResetOwnership, Option<usize>), Response> {
-    let ownership = end_ownership_for_reset(&st.engine, &st.cfg).await;
+    let ownership = end_ownership_for_reset(&st.engine, &st.cfg, st.rooms.as_ref()).await;
     if let ResetOwnership::Failed(why) = &ownership {
         return Err(crate::auth::refusal::refuse_detail(
             StatusCode::CONFLICT,
@@ -1118,29 +1120,54 @@ impl ResetOwnership {
 
 /// Sign the end of every owner binding of this node with the owner's own key,
 /// opened for this act (`owner_signer_capsule::for_owned_node_in`, which
-/// checks it is the node's owner's). A device with no person key, or with one
-/// that is not the owner's, is [`ResetOwnership::KeyNotHere`]; any other
-/// failure (the node's id, the owner reading, a key that is here and will not
-/// open, the signing) is [`ResetOwnership::Failed`].
-async fn end_ownership_for_reset(engine: &Arc<Engine>, cfg: &ServerConfig) -> ResetOwnership {
+/// checks it is the node's owner's). A device added later never holds that key
+/// and signs with its own, as its person ([`end_as_an_added_device`]). A device
+/// with neither is [`ResetOwnership::KeyNotHere`]; any other failure (the node's
+/// id, the owner reading, a key that is here and will not open, the signing) is
+/// [`ResetOwnership::Failed`].
+async fn end_ownership_for_reset(engine: &Arc<Engine>, cfg: &ServerConfig, rooms: Option<&crate::rooms::RoomsHost>) -> ResetOwnership {
     use crate::owner_signer_capsule::CapsuleRefusal;
     let node = match crate::node_key::this_node_id(engine).await {
         Ok(n) => n,
         Err(e) => return ResetOwnership::Failed(format!("this node's key id: {e:#}")),
     };
-    match crate::auth::ownership::node_owner(engine, &node).await {
+    let owner = match crate::auth::ownership::node_owner(engine, &node).await {
         Ok(None) => return ResetOwnership::Unowned,
-        Ok(Some(_)) => {}
+        Ok(Some(o)) => o,
         Err(e) => return ResetOwnership::Failed(format!("the owner reading: {e}")),
-    }
+    };
     let capsule = match crate::owner_signer_capsule::for_owned_node_in(engine, &node, crate::user_seed_dir(cfg)).await {
         Ok(c) => c,
         Err(e @ (CapsuleRefusal::NoFedIdentity | CapsuleRefusal::NotTheOwner)) => {
-            return ResetOwnership::KeyNotHere(format!("the owner's key: {e}"))
+            return end_as_an_added_device(engine, rooms, &owner, &node, &format!("the owner's key: {e}")).await
         }
         Err(e) => return ResetOwnership::Failed(format!("the owner's key: {e}")),
     };
     end_ownership_with_pen(engine, capsule.local_signer(), &node).await
+}
+
+/// The same on a device added later: its own key is a key of the person's, and
+/// what it signs is the person's word. `why`: why the person's own key does not
+/// sign. Until 0.7.10 such a device ended nothing, and it, and the agent that ran
+/// on it, stayed on the person's other devices as if they were still there.
+///
+/// Nothing here refuses the act: it went on without an end before there was one.
+async fn end_as_an_added_device(
+    engine: &Engine,
+    rooms: Option<&crate::rooms::RoomsHost>,
+    owner: &str,
+    node: &str,
+    why: &str,
+) -> ResetOwnership {
+    let Some(rooms) = rooms else { return ResetOwnership::KeyNotHere(why.to_owned()) };
+    match rooms.seated_device_pen(owner).await {
+        Ok(Some(pen)) => match end_ownership_with_pen(engine, pen.signer(), node).await {
+            ResetOwnership::Failed(e) => ResetOwnership::KeyNotHere(format!("{why}; with this device's own key: {e}")),
+            ended => ended,
+        },
+        Ok(None) => ResetOwnership::KeyNotHere(format!("{why}; and this device has no key of its own that speaks for them")),
+        Err(e) => ResetOwnership::KeyNotHere(format!("{why}; this device's own key: {e:?}")),
+    }
 }
 
 /// [`end_ownership_for_reset`] with the owner's pen already open.
@@ -1422,7 +1449,7 @@ async fn lens_identifier(State(st): State<SystemDataState>) -> Response {
 /// reads both), so with an assistant attached the node does not serve that
 /// path and the read is passed on to it like any route the node does not
 /// serve. A node with no assistant answers for itself.
-pub fn router(engine: Arc<Engine>, cfg: ServerConfig, agent_attached: bool) -> axum::Router {
+pub fn router(engine: Arc<Engine>, cfg: ServerConfig, agent_attached: bool, rooms: Option<crate::rooms::RoomsHost>) -> axum::Router {
     let r = axum::Router::new()
         .route(
             "/v1/system/data/reset-account",
@@ -1440,7 +1467,7 @@ pub fn router(engine: Arc<Engine>, cfg: ServerConfig, agent_attached: bool) -> a
             axum::routing::get(lens_identifier),
         )
     };
-    r.with_state(SystemDataState { engine, cfg, agent_attached })
+    r.with_state(SystemDataState { engine, cfg, agent_attached, rooms })
 }
 
 #[cfg(test)]
