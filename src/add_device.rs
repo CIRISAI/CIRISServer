@@ -104,6 +104,13 @@ pub const FOLLOW_WHILE_OWED: Duration = Duration::from_secs(30);
 pub const FOLLOW_QUICK: Duration = Duration::from_secs(10);
 /// See [`FOLLOW_QUICK`].
 pub const FOLLOW_QUICK_TRIES: u32 = 6;
+/// How long after the word that this node's rooms changed was not taken it is said
+/// again. A device on 0.7.10 that was just added does not read this node as its
+/// person's before it holds the key of the agent that runs here: it refused the
+/// word for some seconds, and heard of a new room five minutes later (Agent,
+/// 2026-12-29).
+const TELL_AGAIN: [Duration; 5] =
+    [Duration::from_secs(5), Duration::from_secs(10), Duration::from_secs(20), Duration::from_secs(40), Duration::from_secs(80)];
 /// The first catch-up pass after start (persist `owed_by`, CIRISServer#985).
 pub const OWED_FIRST: Duration = Duration::from_secs(15);
 /// Catch-up passes after that: what a person owes is read from the rows and
@@ -2726,10 +2733,11 @@ impl AddDevice {
     }
 
     /// Tell the person's other nodes that this node's rooms changed: each
-    /// then runs [`Self::follow_person_rooms`]. A node that does not answer
-    /// learns it at its next timed pass.
-    async fn tell_own_nodes(&self) {
-        let Some((person, nodes)) = self.own_other_nodes().await else { return };
+    /// then runs [`Self::follow_person_rooms`]. Whether each that can be reached
+    /// took it; one that never does learns it at its next timed pass.
+    async fn tell_own_nodes(&self) -> bool {
+        let Some((person, nodes)) = self.own_other_nodes().await else { return true };
+        let mut all = true;
         let device = match self.rooms.own_device_key(&person).await {
             Ok(Some(d)) => d,
             _ => person.clone(),
@@ -2739,12 +2747,14 @@ impl AddDevice {
             let Some(kid) = ciris_verify_core::edition2::identity_ref_thumbprint(&node) else { continue };
             let Some(destination) = self.rooms.route_to(&node).await else { continue };
             let g = self.mesh.handle().await;
-            let Some(h) = g.as_ref() else { return };
+            let Some(h) = g.as_ref() else { return true };
             let answer = h.request(destination, &kid, SEAT_KIND, body.clone(), TELL_TIMEOUT).await;
             drop(g);
-            tracing::debug!(node = %node, told = matches!(answer, Ok((Status::Ok, _))),
-                "add-device: another node of the person was told this node's rooms changed");
+            let told = matches!(answer, Ok((Status::Ok, _)));
+            all &= told;
+            tracing::debug!(node = %node, told, "add-device: another node of the person was told this node's rooms changed");
         }
+        all
     }
 
     /// The task behind [`Self::follow_person_rooms`]: on a timer, when
@@ -2809,8 +2819,15 @@ impl AddDevice {
         let mut next = tokio::time::Instant::now() + FOLLOW_FIRST;
         let mut seen = std::collections::BTreeSet::new();
         let mut quick = 0u32;
+        // When the word that the rooms changed is said again, and how often it was.
+        let mut again: Option<(tokio::time::Instant, usize)> = None;
         loop {
+            let tell_at = again.map(|(at, _)| at);
             tokio::select! {
+                () = async { match tell_at { Some(at) => tokio::time::sleep_until(at).await, None => std::future::pending().await } } => {
+                    let said = again.map_or(0, |(_, n)| n);
+                    again = if self.tell_own_nodes().await { None } else { TELL_AGAIN.get(said).map(|d| (tokio::time::Instant::now() + *d, said + 1)) };
+                }
                 () = tokio::time::sleep_until(next) => {
                     self.follow_person_rooms().await;
                     next = tokio::time::Instant::now() + self.follow_wait().await;
@@ -2832,7 +2849,9 @@ impl AddDevice {
                     // one pass in two seconds is enough.
                     tokio::time::sleep(Duration::from_secs(2)).await;
                 }
-                () = self.rooms.rooms_changed() => self.tell_own_nodes().await,
+                () = self.rooms.rooms_changed() => {
+                    again = if self.tell_own_nodes().await { None } else { Some((tokio::time::Instant::now() + TELL_AGAIN[0], 1)) };
+                }
             }
             // A pass another node refused or did not answer is run again
             // soon, a bounded number of times (field of the harness: the
