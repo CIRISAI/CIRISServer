@@ -1184,7 +1184,7 @@ impl Calls {
                 let gone = node.as_deref().is_some_and(|n| self.current(&room).is_some_and(|j| j.has_left(n)));
                 // Their answer to the call this device has just hung up as empty. A call
                 // with somebody in it that it is in by now stays.
-                let free = self.current(&room).is_none_or(|j| j.call_id() == call_id || (!j.was_answered() && j.others_present().is_empty()));
+                let free = self.current(&room).is_none_or(|j| j.call_id() != call_id && !j.was_answered() && j.others_present().is_empty());
                 if why == "answered" && of_itself && free && from.voice != my_voice {
                     if let Some(n) = node.as_deref().filter(|n| self.somebody_had_answered(&room, call_id, n)) {
                         // The next press is under way, or through: it may have opened a

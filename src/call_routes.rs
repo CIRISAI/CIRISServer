@@ -2686,12 +2686,20 @@ impl Calls {
                     json!({ "type": "member_must_update", "member": self.voice_of(room, &p), "node": p }),
                 );
             }
+            // Edge says it the moment two calls touch, and mostly one of the two gives
+            // way a second or so later. It is said when it is still so after a while.
             CallEvent::PeerInOtherCall { peer } => {
-                let p = peer.0.to_string();
-                j.events.put(
-                    Some(format!("other:{p}")),
-                    json!({ "type": "member_in_other_call", "member": self.voice_of(room, &p), "node": p }),
-                );
+                let (p, room, j) = (peer.0.to_string(), room.to_owned(), Arc::clone(j));
+                let Some(me) = self.self_arc() else { return };
+                tokio::spawn(async move {
+                    tokio::time::sleep(OTHER_CALL_SAID_AFTER).await;
+                    if me.serves(&j) && !j.others_present().contains(&p) {
+                        j.events.put(
+                            Some(format!("other:{p}")),
+                            json!({ "type": "member_in_other_call", "member": me.voice_of(&room, &p), "node": p }),
+                        );
+                    }
+                });
             }
             // `first_sound` says it, with the steps before it.
             CallEvent::FirstFrame { .. } => {}
@@ -3191,6 +3199,10 @@ async fn slow_step<T>(room: &str, step: &'static str, f: impl std::future::Futur
     }
     out
 }
+
+/// So long after edge heard of it the app is told that somebody is in another call:
+/// which of two calls stays is settled within some 5 s.
+const OTHER_CALL_SAID_AFTER: std::time::Duration = std::time::Duration::from_secs(8);
 
 /// So long after the first "I am not in that call" somebody who is in it can
 /// still say so.
