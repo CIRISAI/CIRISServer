@@ -332,8 +332,8 @@ const PLACE_END: &str = "identity:occurrence_revocation";
 /// no owner, so there is nothing to end. Nothing is stored here.
 ///
 /// The pen is persist's (`signer_pen`): a key bound under the person (a
-/// joined device) signs as the person. A binding at `self` or `federation` is
-/// ended by `revoke_owner_binding` at that placement; one at `self` or addressed to a
+/// joined device) signs as the person. A binding told to everybody is ended by
+/// `revoke_owner_binding` at its placement; one at `self` or addressed to a
 /// contact by a withdrawal of the person's statement of it
 /// (`claim_withdraw`; `claim_withdraw_voiced` naming the device's voice head
 /// where the pen's key is not the person's own identity key). Rows the

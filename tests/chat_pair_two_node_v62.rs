@@ -558,7 +558,7 @@ async fn a_removed_contact_ends_at_the_contact_and_no_stranger_gets_it() {
         &ciris_persist::ask::produce::KeyRevocation {
             revoked_key: &bound.node,
             revoked_after_ms: None,
-            placement: ciris_persist::ask::produce::GrantPlacement::SelfScope,
+            placement: ciris_persist::ask::produce::GrantPlacement::Federation,
             cites: &[],
             trusted_through: &[],
             asserted_at_ms: now,
