@@ -413,7 +413,18 @@ pub async fn sign_ends(engine: &Engine, owner_signer: &LocalSigner, node: &str) 
         statements.push(hex::encode(draft.assemble(sig)));
     }
     let signers = [node.to_owned(), owner.clone(), pen.iss.clone(), own_ref.clone()];
-    let past = past_of(dir.as_ref(), bindings.keys().copied(), signers).await?;
+    // And what the ends themselves name: a device added later signs with its own
+    // key, and its end is read by the row that makes it the person's. Without it
+    // the end waited in the cleared store for as long as the device was alone.
+    let named: Vec<RowId> = statements
+        .iter()
+        .filter_map(|h| hex::decode(h).ok())
+        .filter_map(|b| ciris_persist::ask::rows::decode_statement(&b).ok())
+        .flat_map(|r| r.names)
+        .filter(|n| n.role != "trusted_through")
+        .map(|n| n.row)
+        .collect();
+    let past = past_of(dir.as_ref(), bindings.keys().copied().chain(named), signers).await?;
     let owner_key_record = crate::auth::ownership::held_own_key_record(engine, &owner).await.map(hex::encode);
     Ok(Some(Ends {
         node: node.to_owned(),
