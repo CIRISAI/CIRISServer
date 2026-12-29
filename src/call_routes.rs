@@ -582,6 +582,11 @@ impl Joined {
         nobody_in_it(&n.1, others, own, n.0.map(|t| t.elapsed()))
     }
 
+    /// Whether each of `who` said that it is not in this call.
+    fn all_said_no(&self, who: &BTreeSet<String>) -> bool {
+        !who.is_empty() && who.is_subset(&lock(&self.not_in).1)
+    }
+
     /// Joined from the room's row, and nobody said yet that they are in it.
     pub(crate) fn unconfirmed(&self) -> bool {
         self.probing.load(Ordering::Acquire) && !self.was_answered()
@@ -1772,7 +1777,9 @@ impl Calls {
             if j.nobody_in_it(&others, &were_in) {
                 return false;
             }
-            if tokio::time::Instant::now() >= deadline {
+            // Whoever was in it says no: only what is left of [`NOT_IN_SETTLES`] is
+            // waited out, also past the time to answer.
+            if tokio::time::Instant::now() >= deadline && !j.all_said_no(&were_in) {
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
