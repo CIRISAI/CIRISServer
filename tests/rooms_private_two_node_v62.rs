@@ -1188,6 +1188,18 @@ async fn moderating(n: &rooms_support::Node, room: &str) -> Value {
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 async fn a_group_goes_on_with_its_second_moderator_and_is_locked_without_one() {
     let ([a, b, c], id, [a_voice, b_voice, c_voice]) = three_seated(["ma", "mb", "mc"], 0x7c).await;
+    // No node has a mail loop here. B and C learn whose key the other's is by a few
+    // passes of it, as running nodes do all the time.
+    let (st, v) = c.post(&format!("/v1/chat/{id}/messages"), json!({ "body": "hello from C" })).await;
+    assert_eq!(st.as_u16(), 200, "{v}");
+    let met = rooms_support::until(120, || async {
+        for n in [&a, &b, &c] {
+            let _ = n.rooms.read_mail(&n.pen).await;
+        }
+        reads(&b, &id, "hello from C", 0).await.then_some(())
+    })
+    .await;
+    assert!(met.is_some(), "B never read C before the founder left; B's notes {:?}", b.rooms.notes());
     let m = moderating(&a, &id).await;
     assert_eq!((&m["moderators"], &m["i_moderate"], &m["locks_when_i_leave"]), (&json!([a_voice]), &json!(true), &json!(true)), "{m}");
     let offers = format!("/v1/communities/{id}/moderators");
