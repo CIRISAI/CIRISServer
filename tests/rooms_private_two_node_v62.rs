@@ -370,6 +370,12 @@ async fn pending(n: &rooms_support::Node, room: &str) -> String {
 
 /// Three linked nodes (B and C bootstrap to A).
 async fn three_nodes(tag: [&'static str; 3], seed: u8) -> [rooms_support::Node; 3] {
+    three_nodes_linked(tag, seed, false).await
+}
+
+/// [`three_nodes`]; `all`: C dials B too, so that the two still have a way to each
+/// other when A has left the room and its node hands on nothing of it any more.
+async fn three_nodes_linked(tag: [&'static str; 3], seed: u8, all: bool) -> [rooms_support::Node; 3] {
     let listen: Vec<SocketAddr> = {
         let mut ports: Vec<u16> = Vec::new();
         while ports.len() < 3 {
@@ -382,8 +388,12 @@ async fn three_nodes(tag: [&'static str; 3], seed: u8) -> [rooms_support::Node; 
     };
     let a = rooms_support::node(tag[0], seed, Some((listen[0], Vec::new()))).await;
     let b = rooms_support::node(tag[1], seed + 1, Some((listen[1], vec![listen[0]]))).await;
-    let c = rooms_support::node(tag[2], seed + 2, Some((listen[2], vec![listen[0]]))).await;
-    for (x, y) in [(&a, &b), (&a, &c)] {
+    let c = rooms_support::node(tag[2], seed + 2, Some((listen[2], if all { vec![listen[0], listen[1]] } else { vec![listen[0]] }))).await;
+    let mut pairs = vec![(&a, &b), (&a, &c)];
+    if all {
+        pairs.push((&b, &c));
+    }
+    for (x, y) in pairs {
         let (mx, my) = (x.mesh.clone().unwrap(), y.mesh.clone().unwrap());
         let ok = rooms_support::until(120, || {
             let (mx, my) = (mx.clone(), my.clone());
@@ -620,7 +630,11 @@ async fn witness_e1e2(when: &str, a: &rooms_support::Node, b: &rooms_support::No
 /// POST /v1/chat/<room>/pending/<row>/voice; C is seated on all three nodes.
 /// Returns the nodes, the room and the three room keys.
 async fn three_seated(tag: [&'static str; 3], seed: u8) -> ([rooms_support::Node; 3], String, [String; 3]) {
-    let [a, b, c] = three_nodes(tag, seed).await;
+    seated(three_nodes(tag, seed).await).await
+}
+
+/// The three nodes, seated in one room that A founds.
+async fn seated([a, b, c]: [rooms_support::Node; 3]) -> ([rooms_support::Node; 3], String, [String; 3]) {
     println!("step 0: A-B and A-C linked");
     let room = a.rooms.found(&a.pen, "three of us", true).await.expect("step 1: found");
     let id = room.group.clone();
@@ -1187,7 +1201,7 @@ async fn moderating(n: &rooms_support::Node, room: &str) -> Value {
 /// beforehand that the group is locked then, and name another first.
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 async fn a_group_goes_on_with_its_second_moderator_and_is_locked_without_one() {
-    let ([a, b, c], id, [a_voice, b_voice, c_voice]) = three_seated(["ma", "mb", "mc"], 0x7c).await;
+    let ([a, b, c], id, [a_voice, b_voice, c_voice]) = seated(three_nodes_linked(["ma", "mb", "mc"], 0x7c, true).await).await;
     // No node has a mail loop here. B and C learn whose key the other's is by a few
     // passes of it, as running nodes do all the time.
     let (st, v) = c.post(&format!("/v1/chat/{id}/messages"), json!({ "body": "hello from C" })).await;
