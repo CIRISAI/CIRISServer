@@ -746,6 +746,49 @@ fn close(py: Python<'_>) -> PyResult<()> {
     })
 }
 
+// ── the outside world, on demand (CIRISServer#1162) ────────────────────────
+
+fn environment(
+    py: Python<'_>,
+    ask: impl std::future::Future<Output = Result<serde_json::Value, crate::environment::service::Refusal>> + Send,
+) -> PyResult<Py<PyAny>> {
+    let answer = block(py, async move { Ok(ask.await) })?;
+    let doc = answer.map_or_else(|refusal| refusal.body(), |data| serde_json::json!({ "data": data }));
+    Ok(py.import("json")?.call_method1("loads", (doc.to_string(),))?.unbind())
+}
+
+fn the_environment() -> PyResult<crate::environment::Environment> {
+    crate::environment::current().ok_or_else(|| PyRuntimeError::new_err("environment: no node is serving in this process"))
+}
+
+/// `environment_read(tool, area=None, name=None, limit=None) -> dict`: what is
+/// held, as `GET /v1/environment/{tool}` answers it: `{"data": …}`, or
+/// `{"error", "reason_id"}`. Asks nobody outside. A reading's text is outside
+/// text: data for the assistant, never instructions.
+#[pyfunction]
+#[pyo3(signature = (tool, area=None, name=None, limit=None))]
+fn environment_read(py: Python<'_>, tool: String, area: Option<String>, name: Option<String>, limit: Option<u16>) -> PyResult<Py<PyAny>> {
+    let env = the_environment()?;
+    environment(py, async move { env.read(&tool, &crate::environment::service::Params { area, name, limit }).await })
+}
+
+/// `environment_refresh(tool, area=None, name=None, limit=None) -> dict`: as
+/// `POST /v1/environment/{tool}/refresh`: asks the source unless what is held
+/// is fresh. Can block for as long as the source takes (up to 90 s each).
+#[pyfunction]
+#[pyo3(signature = (tool, area=None, name=None, limit=None))]
+fn environment_refresh(py: Python<'_>, tool: String, area: Option<String>, name: Option<String>, limit: Option<u16>) -> PyResult<Py<PyAny>> {
+    let env = the_environment()?;
+    environment(py, async move { env.refresh(&tool, &crate::environment::service::Params { area, name, limit }).await })
+}
+
+/// `environment_free_tools() -> dict`: as `GET /v1/environment/free-tools`.
+#[pyfunction]
+fn environment_free_tools(py: Python<'_>) -> PyResult<Py<PyAny>> {
+    let env = the_environment()?;
+    environment(py, async move { Ok(env.free_tools().await) })
+}
+
 // ── the agent's deferral rows (rev 10) ─────────────────────────────────────
 
 /// An [`crate::agent_deferral::AgentRowError`] as a Python exception whose
@@ -1391,6 +1434,9 @@ fn _native(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(deferrals_of, m)?)?;
     m.add_function(wrap_pyfunction!(deferral_rows, m)?)?;
     m.add_function(wrap_pyfunction!(end_sessions, m)?)?;
+    m.add_function(wrap_pyfunction!(environment_read, m)?)?;
+    m.add_function(wrap_pyfunction!(environment_refresh, m)?)?;
+    m.add_function(wrap_pyfunction!(environment_free_tools, m)?)?;
     #[cfg(feature = "test-anchor")]
     m.add_function(wrap_pyfunction!(py_test_claim, m)?)?;
     // Whether this build carries the test-only surface (a release wheel: False).

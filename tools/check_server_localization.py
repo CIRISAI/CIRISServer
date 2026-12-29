@@ -1003,6 +1003,23 @@ KNOWN_UNLOCALIZED: Tuple[str, ...] = (
     # WHAT AN APP CAN SHOW IN A CALL (#1127): only an app that sends a malformed
     # list ever gets this one.
     "call.bad_shows",
+    # THE OUTSIDE WORLD ON DEMAND (CIRISServer#1162, feature `environment:read`).
+    # Queued for the client's environment page (CSD-002) with their English.
+    "environment.area_missing",
+    "environment.area_not_a_cell",
+    "environment.area_too_fine",
+    "environment.bad_request",
+    "environment.daily_cap",
+    "environment.name_missing",
+    "environment.not_kept",
+    "environment.settings_unreadable",
+    "environment.source_declined",
+    "environment.source_off",
+    "environment.source_resting",
+    "environment.source_turned_away",
+    "environment.source_unreachable",
+    "environment.source_unreadable",
+    "environment.unknown_tool",
 )
 
 

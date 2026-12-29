@@ -390,6 +390,8 @@ pub mod read_listener;
 pub mod brain_fold;
 /// 0.6 rev 21: memory READS on the node over persist 62's graph reads (CIRISServer#916).
 pub mod memory_api;
+/// What the outside world answers about a place, on demand, from open sources (CIRISServer#1162).
+pub mod environment;
 /// 0.6 rev 21: the host's load, sampled into `edge_hooks::report_pressure`.
 pub mod capacity_monitor;
 /// 0.6 rev 21: the Python adapter bridge for agent 3.0's fold (CIRISServer#917).

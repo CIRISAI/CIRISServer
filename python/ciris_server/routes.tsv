@@ -146,6 +146,10 @@ POST	/v1/contacts/requests/{grant_id}/ignore
 DELETE	/v1/contacts/{key_id}
 PUT	/v1/contacts/{key_id}/name
 GET	/v1/drive
+GET	/v1/environment/free-tools
+GET	/v1/environment/sources
+GET	/v1/environment/{tool}
+POST	/v1/environment/{tool}/refresh
 GET	/v1/families
 POST	/v1/families
 GET	/v1/families/{id}

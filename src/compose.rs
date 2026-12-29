@@ -1681,7 +1681,10 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
                     // Memory READS (0.6 rev 21, CIRISServer#916): GET on the node
                     // over persist 62's graph reads; writes go to the folded
                     // brain's upstream (CIRISServer#917), or are refused.
-                    .merge(crate::memory_api::router(Arc::clone(&engine), adapter.brain_upstream()));
+                    .merge(crate::memory_api::router(Arc::clone(&engine), adapter.brain_upstream()))
+                    // The outside world, on demand (CIRISServer#1162): asks
+                    // nobody until the app or the assistant does.
+                    .merge(crate::environment::routes::router(Arc::clone(&engine), &cfg.data_dir));
                 // ── ADAPTER SEAM (get_services_to_register) ──────────────────
                 // Fold the downstream adapter's HTTP surface onto the SAME
                 // read-API listener, AFTER all built-in routers. NoopAdapter
