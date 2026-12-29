@@ -360,7 +360,7 @@ dependencies = [
  "bitflags 2.13.1",
  "cexpr",
  "clang-sys",
- "itertools 0.10.5",
+ "itertools 0.12.1",
  "log",
  "prettyplease",
  "proc-macro2",
@@ -783,7 +783,7 @@ dependencies = [
 [[package]]
 name = "ciris-edge"
 version = "47.11.0"
-source = "git+https://github.com/CIRISAI/CIRISEdge?rev=f701290bff4f538cd3fa01121d76348e375f022f#f701290bff4f538cd3fa01121d76348e375f022f"
+source = "git+https://github.com/CIRISAI/CIRISEdge?rev=ba1e69cb42e77b89cab98cd0ad1a5bfd1b6b84b3#ba1e69cb42e77b89cab98cd0ad1a5bfd1b6b84b3"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -862,7 +862,7 @@ dependencies = [
 [[package]]
 name = "ciris-persist"
 version = "63.9.0"
-source = "git+https://github.com/CIRISAI/CIRISPersist?rev=82beaad33ffd7f1059204fe098c4041a02c296cf#82beaad33ffd7f1059204fe098c4041a02c296cf"
+source = "git+https://github.com/CIRISAI/CIRISPersist?tag=v63.9.0#240124d06dbead48bce9b550670b2e4324d2b73e"
 dependencies = [
  "anyhow",
  "async-trait",
