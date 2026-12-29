@@ -347,8 +347,8 @@ dependencies = [
 
 [[package]]
 name = "ciris-kernel"
-version = "0.12.3"
-source = "git+https://github.com/CIRISAI/CIRISKernel?tag=kernel-v0.12.3#ae00a7c679a9c639b82eb551315651205cc847fb"
+version = "0.16.2"
+source = "git+https://github.com/CIRISAI/CIRISKernel?tag=kernel-v0.16.2#84c40ac753eb021d163c22b6d487c3ccc43f3fa8"
 
 [[package]]
 name = "ciris-keyring"
@@ -389,8 +389,8 @@ dependencies = [
 
 [[package]]
 name = "ciris-persist"
-version = "63.8.0"
-source = "git+https://github.com/CIRISAI/CIRISPersist?tag=v63.8.0#b4ea303fe975939acc692ccd63e72ea8b9060dec"
+version = "63.9.0"
+source = "git+https://github.com/CIRISAI/CIRISPersist?rev=82beaad33ffd7f1059204fe098c4041a02c296cf#82beaad33ffd7f1059204fe098c4041a02c296cf"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
