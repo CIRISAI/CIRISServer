@@ -562,3 +562,8 @@ opt-level = 3
 
 [profile.test]
 debug = "line-tables-only"
+
+# UNTIL THE TAGS: persist 63.9.0 before its tag, for this crate and for edge, which
+# still names v63.8.0 (the doubled slash makes it another source for cargo).
+[patch."https://github.com/CIRISAI/CIRISPersist"]
+ciris-persist = { git = "https://github.com//CIRISAI/CIRISPersist", rev = "82beaad33ffd7f1059204fe098c4041a02c296cf" }

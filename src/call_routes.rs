@@ -1706,8 +1706,12 @@ impl Calls {
                     if let Some(row) = row {
                         self.withdraw_call_row(room, person, &row).await;
                     }
-                    // Nor is anybody in one from before it: only a newer one is looked at.
-                    if let Some(at) = self.when_opened(room, id).await {
+                    // Nor is anybody in one from before it: only a newer one is looked
+                    // at. Where its row does not open here yet, one from after this
+                    // device left it, by clocks that differ a little.
+                    let left = lock(&self.left_in).get(room).filter(|l| Some(l.call_id) == id).map(|l| l.at.elapsed().as_millis() as u64);
+                    let at = self.when_opened(room, id).await;
+                    if let Some(at) = at.or_else(|| left.map(|ms| now_ms().saturating_sub(ms + 2_000))) {
                         newer_than = Some(at);
                     }
                     tracing::info!(room, "call: everybody has left the call this device came back into; looking for a newer one, or opening one");
