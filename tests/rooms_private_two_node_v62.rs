@@ -1191,9 +1191,20 @@ async fn a_member_of_three_leaves_and_is_invited_back() {
 }
 
 async fn moderating(n: &rooms_support::Node, room: &str) -> Value {
-    let (st, v) = n.get(&format!("/v1/communities/{room}/moderators")).await;
-    assert_eq!(st.as_u16(), 200, "{}: {v}", n.name);
-    v
+    // A node that holds a change and not yet all it names says so (503,
+    // `community.undecided`); it is asked again, and has to decide in the end.
+    let began = std::time::Instant::now();
+    loop {
+        let (st, v) = n.get(&format!("/v1/communities/{room}/moderators")).await;
+        if st.as_u16() == 200 {
+            if began.elapsed().as_millis() > 500 {
+                println!("{} decided the room after {:?}", n.name, began.elapsed());
+            }
+            return v;
+        }
+        assert!(st.as_u16() == 503 && began.elapsed().as_secs() < 60, "{} after {:?}: {st} {v}", n.name, began.elapsed());
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
 }
 
 /// **A group has a second moderator, and says when it has none** (CIRISServer#1111,

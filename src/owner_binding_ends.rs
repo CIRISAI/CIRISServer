@@ -714,7 +714,18 @@ pub async fn concluded(engine: &Engine, ends: &Ends, this_node: Option<&str>) ->
             return false;
         }
     }
-    matches!(crate::auth::ownership::owner_reading_of(dir.as_ref(), &ends.node, &ids).await, Ok(None))
+    // The withdrawals are read with what they withdraw: persist finds a revocation
+    // of the node's key by the key, and takes the other rows from the caller. Over
+    // the bindings alone a withdrawn one still names its owner.
+    let mut over = ids;
+    over.extend(
+        ends.statement_bytes()
+            .iter()
+            .filter_map(|s| ciris_persist::ask::rows::decode_statement(s).ok())
+            .filter(|r| r.family == family)
+            .map(|r| r.row_id),
+    );
+    matches!(crate::auth::ownership::owner_reading_of(dir.as_ref(), &ends.node, &over).await, Ok(None))
 }
 
 /// What one settling step found.
