@@ -582,6 +582,11 @@ impl Joined {
         nobody_in_it(&n.1, others, own, n.0.map(|t| t.elapsed()))
     }
 
+    /// Whether `node` was in this call and has left it.
+    pub(crate) fn has_left(&self, node: &str) -> bool {
+        lock(&self.left).contains(node)
+    }
+
     /// Whether each of `who` said that it is not in this call.
     fn all_said_no(&self, who: &BTreeSet<String>) -> bool {
         !who.is_empty() && who.is_subset(&lock(&self.not_in).1)
@@ -1696,10 +1701,14 @@ impl Calls {
                         return Ok(v);
                     }
                     // They hung up, too: whoever presses call now calls them.
-                    let row = self.current(room).and_then(|j| j.call_row());
+                    let (row, id) = self.current(room).map_or((None, None), |j| (j.call_row(), Some(j.call_id)));
                     let _ = self.leave_room(room, "empty").await;
                     if let Some(row) = row {
                         self.withdraw_call_row(room, person, &row).await;
+                    }
+                    // Nor is anybody in one from before it: only a newer one is looked at.
+                    if let Some(at) = self.when_opened(room, id).await {
+                        newer_than = Some(at);
                     }
                     tracing::info!(room, "call: everybody has left the call this device came back into; looking for a newer one, or opening one");
                     continue;
@@ -1736,6 +1745,12 @@ impl Calls {
             others.insert(d.key);
         }
         (others, own)
+    }
+
+    /// The time on the row of the room's call `id`, where it is held.
+    async fn when_opened(&self, room: &str, id: Option<[u8; 32]>) -> Option<u64> {
+        let view = self.rooms.view(room).await.ok().flatten()?;
+        self.rooms.call_rows(&view).await.into_iter().filter(|r| r.call_id.is_some() && r.call_id == id).map(|r| r.at_ms).max()
     }
 
     /// The room keys of those of the room's `devices` (nodes) that it can name.

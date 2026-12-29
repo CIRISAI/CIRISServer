@@ -498,6 +498,15 @@ fn taken_by_another(key: &str, seated: &[SeatedDevice]) -> bool {
     seated.iter().any(|d| d.voice == key && d.key != key)
 }
 
+/// Whether an `end {answered}` from `from` is about the device that sent it. One
+/// that names no device is an older node's own answer.
+fn speaks_of_itself(from: &From, joined_by: Option<&str>, joined_key: Option<&str>) -> bool {
+    match (joined_key, from.key.as_deref()) {
+        (Some(joined), Some(own)) => joined == own,
+        _ => joined_by.is_none_or(|v| v == from.voice),
+    }
+}
+
 /// **Whether a word of a call is still true**, so that it may go out again.
 /// `now_in`: the call this node is in; `joining`: a join is under way.
 ///
@@ -1161,9 +1170,18 @@ impl Calls {
                         }
                     }
                 }
-                if why == "answered" {
+                // "I am in it" is what a device says of itself. Whoever called also tells
+                // every device it rang which one answered, and goes on telling one that
+                // is off long after leaving: a copy of that, read as "I am in it", put
+                // them back into a call they had left, and whoever called again sat
+                // there alone (Agent, 2026-12-29).
+                let of_itself = speaks_of_itself(&from, joined_by.as_deref(), joined_key.as_deref());
+                let gone = node.as_deref().is_some_and(|n| self.current(&room).is_some_and(|j| j.has_left(n)));
+                if why == "answered" && (of_itself || !gone) {
                     match self.current(&room) {
+                        Some(j) if j.call_id() == call_id && !of_itself => {}
                         Some(j) if j.call_id() == call_id => {
+                            tracing::info!(room = %room, device = %from.address(), "call: a device says that it is in the call");
                             j.answered_from(from.address());
                             j.heard_inside();
                         }
@@ -2042,6 +2060,17 @@ mod tests {
         assert!(!somebody_unreached(&t, &reached), "her phone rang; her computer is off");
         t.insert("b1".to_owned(), target("bo", "ringing"));
         assert!(somebody_unreached(&t, &reached), "bo's ring was never delivered");
+    }
+
+    #[test]
+    fn who_answered_is_not_who_says_so() {
+        let cleo = From { voice: "cleo".into(), key: Some("cleo's phone".into()), kem: vec![] };
+        assert!(speaks_of_itself(&cleo, Some("cleo"), Some("cleo's phone")), "I am in it");
+        assert!(!speaks_of_itself(&cleo, Some("ada"), Some("ada's phone")), "Ada's phone answered, stop ringing");
+        assert!(!speaks_of_itself(&cleo, Some("cleo"), Some("cleo's laptop")), "my laptop did");
+        let older = From { key: None, ..cleo };
+        assert!(speaks_of_itself(&older, Some("cleo"), None) && speaks_of_itself(&older, None, None), "an older node's own answer");
+        assert!(!speaks_of_itself(&older, Some("ada"), None));
     }
 
     #[test]
