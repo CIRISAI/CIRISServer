@@ -1,6 +1,6 @@
 # Notifications: one rule, one screen, three push services
 
-Status: DRAFT for agreement between Server and Client, 2026-12-30. Nothing here is built.
+Status: agreed between Server and Client on 2026-12-30 in shape and names. Building: step 1.
 
 The owner's order of 2026-12-30: a settings screen for notifications, agreed with
 the Client and built, that answers:
@@ -23,6 +23,7 @@ sent by the canonicals; no message is held in between.
 | The settings | the node, per device | one store and one route for every app |
 | "Does this make a sound?" | the node, one function | the app is told the answer, no app repeats the rule |
 | Showing and sounding | the app | only it can talk to the system |
+| Is the app in front, is that chat open, is this device in a call | the app | the node cannot know; the app shows less for these, never more |
 | "May this one wake me?" | the phone's node decides, the gateway checks | the gateway needs no contact list |
 | Apple, Google, open standard | the gateway, one sender each | everything before that is the same |
 
@@ -36,11 +37,13 @@ that was read (an older one is refused). Owner's session, this device only.
   "v": 1, "revision": 7,
   "messages": { "mode": "sound", "sound": "default", "vibrate": true },
   "calls":    { "mode": "sound", "sound": "default", "vibrate": true },
-  "people": { "<person>": { "messages": {}, "calls": {}, "muted_until_ms": null, "always": false } },
-  "rooms":  { "<room>":   { "messages": {}, "calls": {}, "muted_until_ms": null } },
+  "requests": { "mode": "silent" },
+  "people": { "<person>": { "messages": {}, "calls": {}, "mute": { "until_ms": null }, "always": false } },
+  "rooms":  { "<room>":   { "messages": {}, "calls": {}, "mute": { "until_ms": 1798700000000 } } },
   "dnd": {
-    "until_ms": null,
+    "now": { "until_ms": null },
     "schedule": [ { "days": [1,2,3,4,5,6,7], "from": "22:00", "to": "07:00" } ],
+    "utc_offset_min": -360,
     "repeat_calls": true
   },
   "push": { "on": false }
@@ -49,32 +52,50 @@ that was read (an older one is refused). Owner's session, this device only.
 
 - `mode`: `sound` (rings, or makes its sound), `silent` (shown, no sound, no
   vibration), `off` (nothing shown outside the app; the chat still counts it).
-- A field left out takes the next more general value.
-- `sound` is a name from one list that every app carries (section 6).
-- What a person is called here never leaves the device: nobody learns that they
+- A field left out takes the next more general value, at last `sound`,
+  `default` and `true`; for `requests` the last is `silent`.
+- `mute` and `dnd.now`: not there is off; `until_ms` null is on until it is turned
+  off; a time is on until then.
+- `requests` are contact requests. They come from strangers, so they are shown
+  while CIRIS runs and never wake a closed device.
+- `days`: 1 is Monday, 7 is Sunday, the day the span begins. `to` not later than
+  `from` ends the next day.
+- `utc_offset_min`: this device's zone in minutes ahead of UTC. The app sends it
+  with a schedule and again when it has changed (a node inside a phone app cannot
+  always read the zone). Left out, the node takes its own.
+- `sound` is a name (`a-z 0-9 _ -`) from the list the apps carry (section 6);
+  `none` is vibration only. The node does not know the list; an app plays
+  `default` for a name it does not know.
+- What a person is set to here never leaves the device: nobody learns that they
   are muted, and the caller sees an ordinary ring.
+- A node that has all this names `self:notifications` in `features` of
+  `GET /v1/federation/conformance`. Without the word the app hides the screen.
 
 ## 3. The rule
 
-`decide(what, who, room, at) -> { show, sound, vibrate, through_dnd }`, in this order:
+`decide(what, who, room, at) -> { show, sound, vibrate, through_dnd }`
+(`src/notifications.rs`), in this order:
 
 1. Blocked: nothing.
 2. The most special setting wins. Chat of two: person, then general. Group: room,
    then general; a muted group stays muted whoever writes. A person's own sound is
    used in groups too, where the group makes a sound at all.
-3. `muted_until_ms` in the future: as `silent` for messages and calls.
+3. Muted: as `silent` for messages and calls.
 4. The caller chose "Tell them, don't ring": at most `silent`.
 5. Do not disturb (by hand or by schedule) turns `sound` into `silent`, except:
    - the person is marked `always`;
    - `repeat_calls` is on and the same person calls a second time within 3 minutes.
 6. A second call counts when it is another call (another call id), and the first
-   was missed or given up. One that was declined here does not count. A person
+   was missed or given up. One that was declined or answered was heard, and does
+   not count. A person
    who is set to `silent`, `off` or muted does not get through by calling again:
    the exception is for do not disturb, not for somebody silenced on purpose.
 
-The node says the answer with each thing it announces (`call_ringing` gets an
-`alert`; new messages get an event with the same `alert`). An app that finds no
-`alert` (an older node) does what it does today.
+The node says the answer as `tell: { show, sound, vibrate, through_dnd }` with each
+thing it announces: on `call_ringing`, on `call_notice`, in `GET /v1/calls/ringing`,
+and on the event for a new message or request, which names the chat so that a tap
+opens it. (`alert` is taken: on a call it is the caller's wish.) `sound` null is no
+sound. An app that finds no `tell` does what it does today.
 
 ## 4. Who may wake
 
@@ -133,18 +154,21 @@ request number (0x0A03 is taken since 0.7.11), the token host is fixed to
   screen needs Apple's call push, where every push must report a call.
 - **The phone's own do not disturb is above ours.** The screen says so and links to
   the system's settings.
-- **Sounds**: one list of names, the same files in every app. A person's own file
-  comes later.
+- **Sounds**: made from numbers in the app's shared code, the same everywhere; a
+  build step writes the files the phones need. Calls: `default`, `bell`, `pulse`,
+  `soft`. Messages: `default`, `chime`, `tick`, `soft`. A person's own file comes
+  later.
 
 ## 7. The screen
 
-**Settings → Notifications**
+**Me → Notifications**
 
 - Notifications on this device: on/off. The system's permission is asked for here.
 - Also when CIRIS is closed (push): on/off, with the sentence of who learns what;
   greyed out with the reason without an announced identity.
 - Messages: ring/silent/off, sound, vibration.
 - Calls: ring/silent/off, ringtone, vibration.
+- Contact requests: silent/sound/off.
 - Do not disturb: now (1 hour, until tomorrow, until I turn it off), times of day
   and days, "Somebody who calls again within 3 minutes gets through", people who
   always get through.
@@ -159,7 +183,8 @@ request number (0x0A03 is taken since 0.7.11), the token host is fixed to
 ## 8. Steps
 
 1. Settings, rule, screen, and what is broken today (CIRISClient#676): works while
-   CIRIS runs, on computers and phones. No push needed.
+   CIRIS runs: on computers and Android also in the background, on the iPhone only
+   in front or in a call, and the screen says so. No push needed.
 2. Handles, gateway, the three senders: a closed phone shows "Something new in CIRIS".
 3. The person's own sound with the app closed (iOS extension, Android channels).
 4. A real ringing screen with the app closed (CallKit and PushKit; Android's call
@@ -169,10 +194,12 @@ Until step 4 a call to a closed phone is a notification and not a ring. The scre
 says so. A ring lasts 45 seconds; whether a woken phone is up in time to answer has
 to be measured on real phones in step 2.
 
-## 9. Open between Server and Client
+## 9. Who builds what
 
-1. Does the node decide (section 1), or shared Kotlin code? Proposed: the node.
-2. Settings per device, or the same on all of a person's devices? Proposed: per
-   device, with "use these on my other devices" later.
-3. The list of sounds, and who makes them.
-4. Who builds the parts that are in CIRISAgent's apps too (service, extension).
+- **Server**: settings, rule, events, handles, gateway, the three senders.
+- **Client**, once for every app: the screen, the sounds, the Android push service,
+  opening the sealed body, the iPhone extension (Swift; it is too small for the
+  shared code).
+- **Agent**, what only an app project holds: the extension's target, the push
+  entitlement and shared container, Google's library and its file.
+- **The owner**: Apple's key and the Google project; every release and every canonical.

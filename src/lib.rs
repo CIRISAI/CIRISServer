@@ -40,6 +40,7 @@ pub mod accord_device;
 pub mod accord_waiting;
 pub mod not_in_0_6;
 pub mod names;
+pub mod notifications;
 pub mod self_age;
 /// `/v1/self/network/port-mapping`: the owner's router port-mapping answer (0.6.14).
 pub mod self_network;
