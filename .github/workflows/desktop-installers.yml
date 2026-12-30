@@ -39,7 +39,7 @@ on:
   # THE AGENT'S RELEASE calls this (Eric 2026-11-29: the installers are agent
   # release assets). CIRISAgent's release job calls
   #   uses: CIRISAI/CIRISServer/.github/workflows/desktop-installers.yml@main
-  #   with: { agent_ref: <its tag> }
+  #   with: { agent_ref: <its tag>, server_ref: <the server's tag> }
   # then downloads the `ciris-installer-<target>` artifacts and attaches them
   # to its own release with its own token. Both repos are public, so no
   # cross-repo token is needed.
@@ -64,9 +64,12 @@ on:
         type: boolean
         default: false
       server_ref:
-        description: "CIRISServer ref the shells are checked out at (a branch, tag or SHA of THIS repo)"
+        # No default: `main` was one, and its installers/ are older than the
+        # releases' (3.1.4 nearly shipped a Mac app without the right to reach
+        # the home network).
+        description: "CIRISServer ref the shells are checked out at: the tag of the server version in the payload"
         type: string
-        default: main
+        required: true
   push:
     tags: ['v*']
   # A PR that touches the shells runs them (5 legs, 2 macOS: only then).
@@ -86,6 +89,9 @@ jobs:
 
   windows:
     needs: payload
+    # Not only when all five payloads were built: a missing Mac kept Windows and
+    # Linux from being built, too. Its own missing payload stops a leg below.
+    if: ${{ !cancelled() }}
     runs-on: windows-latest
     timeout-minutes: 45
     # The CALLER's environment (CIRISAgent's). It fixes the OIDC subject that Azure
@@ -317,6 +323,9 @@ jobs:
 
   macos:
     needs: payload
+    # Not only when all five payloads were built: a missing Mac kept Windows and
+    # Linux from being built, too. Its own missing payload stops a leg below.
+    if: ${{ !cancelled() }}
     strategy:
       fail-fast: false
       matrix:
@@ -370,6 +379,9 @@ jobs:
 
   linux:
     needs: payload
+    # Not only when all five payloads were built: a missing Mac kept Windows and
+    # Linux from being built, too. Its own missing payload stops a leg below.
+    if: ${{ !cancelled() }}
     strategy:
       fail-fast: false
       matrix:
