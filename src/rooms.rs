@@ -331,6 +331,7 @@ mod strangers;
 // rows held (a person's second device showed no contact's name).
 mod names_owed;
 pub(crate) mod notify;
+pub(crate) mod wake;
 mod sent_invitations;
 mod texts_owed;
 // 0.7.8: how a contact first came to this device (`source` on a contact).
@@ -1862,6 +1863,8 @@ pub struct RoomsHost {
     notify: Arc<notify::Kept>,
     /// Who hears of what comes in.
     teller: Arc<notify::Teller>,
+    /// Being woken: what the gateways and the others were told.
+    waking: Arc<wake::Waking>,
     /// Who addressed a binding to the person of this device.
     asked: Arc<tokio::sync::Mutex<BTreeMap<String, asked::Index>>>,
     /// Whether a public room may be founded, invited into or joined here:
@@ -3452,6 +3455,7 @@ impl RoomsHost {
             names_dirty: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             notify: Arc::default(),
             teller: Arc::default(),
+            waking: Arc::default(),
             asked: Arc::default(),
             public_rooms: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             rooms_changed: Arc::new(tokio::sync::Notify::new()),
@@ -4886,7 +4890,12 @@ impl RoomsHost {
         inner: &Value,
         answers: Option<RowId>,
     ) -> Result<Sent, Refusal> {
-        self.send_dimension(room, person, CHAT_DIMENSION, inner, answers).await
+        let sent = self.send_dimension(room, person, CHAT_DIMENSION, inner, answers).await?;
+        // Nobody is woken for a thumbs-up.
+        if text_of(inner, "t").as_deref() != Some("reaction") {
+            self.wake_the_others(&room.group, crate::wake::Kind::Message);
+        }
+        Ok(sent)
     }
 
     /// Send a content row of `dimension` (a `chat:*` row: a message, or a
@@ -8625,7 +8634,7 @@ impl RoomsHost {
                 self.text_is_owed(&it.row, r.asserted_at_ms);
             }
             if file || chat {
-                came.extend(notify::Came::read(it.row, &r));
+                came.extend(notify::Came::read(it.row, r.clone()));
             }
             if file {
                 if matches!(r.row_type.as_str(), "withdraws" | "recants") {

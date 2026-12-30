@@ -940,6 +940,11 @@ async fn end_ownership_then_clear(
     items: &[Item],
     tell_for: std::time::Duration,
 ) -> Result<(Cleared, ResetOwnership, Option<usize>), Response> {
+    // The gateways forget this device while it can still say who it is: else a
+    // phone that was given away would go on being woken (0.7.12).
+    if let Some(rooms) = &st.rooms {
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(3), rooms.stop_being_woken()).await;
+    }
     let ownership = end_ownership_for_reset(&st.engine, &st.cfg, st.rooms.as_ref()).await;
     if let ResetOwnership::Failed(why) = &ownership {
         return Err(crate::auth::refusal::refuse_detail(

@@ -909,8 +909,9 @@ dependencies = [
 
 [[package]]
 name = "ciris-server"
-version = "0.7.11"
+version = "0.7.12"
 dependencies = [
+ "aes-gcm 0.10.3",
  "anyhow",
  "async-trait",
  "axum",
@@ -930,12 +931,14 @@ dependencies = [
  "futures-util",
  "h3o",
  "hex",
+ "hkdf 0.12.4",
  "hmac 0.12.1",
  "http-body-util",
  "image",
  "jsonwebtoken",
  "libc",
  "libsqlite3-sys",
+ "p256 0.13.2",
  "pbkdf2",
  "png",
  "pyo3",
@@ -1885,6 +1888,7 @@ dependencies = [
  "ff 0.13.1",
  "generic-array",
  "group 0.13.0",
+ "hkdf 0.12.4",
  "pem-rfc7468 0.7.0",
  "pkcs8 0.10.2",
  "rand_core 0.6.4",

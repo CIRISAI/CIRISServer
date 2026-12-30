@@ -245,6 +245,10 @@ POST	/v1/self/nodes/{node_key_id}/release
 GET	/v1/self/notifications
 PUT	/v1/self/notifications
 GET	/v1/self/notifications/events
+DELETE	/v1/self/notifications/push
+GET	/v1/self/notifications/push
+PUT	/v1/self/notifications/push
+GET	/v1/self/notifications/push/gateways
 POST	/v1/self/oauth-link
 POST	/v1/self/occurrence
 POST	/v1/self/occurrence/label

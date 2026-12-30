@@ -31,8 +31,10 @@ pub(crate) enum News {
 }
 
 /// A message as its row states it, before it is asked whose it is.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub(super) struct Came {
+    /// The row itself, to see whether it is a reaction.
+    said: Option<Arc<AdmittedRow>>,
     row: RowId,
     room: String,
     author: String,
@@ -42,7 +44,7 @@ pub(super) struct Came {
 impl Came {
     /// `r` as a new message or file of a room; an edit, a name or a withdrawal
     /// is none.
-    pub(super) fn read(row: RowId, r: &AdmittedRow) -> Option<Self> {
+    pub(super) fn read(row: RowId, r: AdmittedRow) -> Option<Self> {
         use ciris_persist::federation::envelope::paths::DIMENSION;
         let dimension = super::text_of(&r.payload, DIMENSION)?;
         if r.row_type != "scores" || !(dimension == CHAT_DIMENSION || dimension == FILE_DIMENSION) {
@@ -53,6 +55,7 @@ impl Came {
             room: super::text_of(&r.payload, "community_id")?,
             author: r.author.clone().unwrap_or_else(|| r.iss.clone()),
             at_ms: r.asserted_at_ms,
+            said: Some(Arc::new(r)),
         })
     }
 }
@@ -164,6 +167,13 @@ impl RoomsHost {
         let _ = self.teller.bus.send(News::Asked);
     }
 
+    /// A thumbs-up is no message. One that does not open here yet counts as one.
+    async fn is_a_reaction(&self, c: &Came) -> bool {
+        let (Some(said), Ok(Some(view))) = (&c.said, self.view(&c.room).await) else { return false };
+        let inner = self.open(&view, &super::Held { row: (**said).clone() }).await.ok().and_then(|o| o.0);
+        inner.and_then(|i| super::text_of(&i, "t")).as_deref() == Some("reaction")
+    }
+
     /// Say what came in for the person of this device. Not told: their own words
     /// from another of their devices, those of somebody they block, and what was
     /// written before this device was in the room (a new device fetches the whole
@@ -174,7 +184,13 @@ impl RoomsHost {
             return;
         }
         let blocked = crate::peer_block::refused_here(&self.engine).await;
-        for c in newest(came) {
+        let mut words = Vec::with_capacity(came.len());
+        for c in came {
+            if !self.is_a_reaction(&c).await {
+                words.push(c);
+            }
+        }
+        for c in newest(words) {
             let Ok(voices) = self.voices().await else { return };
             let Ok(Some(voice)) = voices.get(&c.room).await else { continue };
             let here_since = match row_of_hex(&voice.record_row) {
@@ -201,10 +217,14 @@ impl RoomsHost {
     }
 }
 
-/// Now, by this device's clock and the zone the app stated.
+/// The zone the app stated, else this node's own.
+pub(crate) fn moment_offset(s: &Settings) -> i32 {
+    s.dnd.utc_offset_min.unwrap_or_else(|| chrono::Local::now().offset().local_minus_utc() / 60)
+}
+
+/// Now, by this device's clock and zone.
 pub(crate) fn moment(s: &Settings) -> Moment {
-    let offset = s.dnd.utc_offset_min.unwrap_or_else(|| chrono::Local::now().offset().local_minus_utc() / 60);
-    Moment::at(super::now_ms() as i64, offset)
+    Moment::at(super::now_ms() as i64, moment_offset(s))
 }
 
 #[cfg(test)]
@@ -212,13 +232,16 @@ mod tests {
     use super::*;
 
     fn came(row: u8, room: &str, author: &str, at_ms: u64) -> Came {
-        Came { row: RowId([row; 32]), room: room.into(), author: author.into(), at_ms }
+        Came { said: None, row: RowId([row; 32]), room: room.into(), author: author.into(), at_ms }
+    }
+    fn rows(l: &[Came]) -> Vec<u8> {
+        l.iter().map(|c| c.row.0[0]).collect()
     }
 
     #[test]
     fn many_at_once_are_told_once_for_each_writer_and_room() {
         let told = newest(vec![came(1, "a", "x", 5), came(2, "a", "x", 9), came(3, "a", "x", 7), came(4, "a", "y", 1), came(5, "b", "x", 2)]);
-        assert_eq!(told, vec![came(2, "a", "x", 9), came(4, "a", "y", 1), came(5, "b", "x", 2)]);
+        assert_eq!(rows(&told), [2, 4, 5]);
     }
 
     #[test]

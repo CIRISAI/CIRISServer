@@ -1067,6 +1067,8 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
                 // 0.6 rev 20: the lifecycle and load seams (EDGE-47.0.1).
                 if let Some(rt) = &m {
                     crate::edge_hooks::register_mesh(rt);
+                    // 0.7.12: a node that holds the keys of push services wakes phones.
+                    crate::wake::start(&cfg.home, Arc::clone(&mesh_engine), Arc::clone(rt));
                 }
                 // 0.6 rev 21: the host's load, sampled once a second on its own
                 // OS thread into `edge_hooks::report_pressure` (0.5's

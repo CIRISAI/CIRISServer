@@ -1296,6 +1296,16 @@ impl MeshRuntime {
                         max_pending: 4,
                     },
                 ));
+                // A gateway is asked for every message and call to a phone that
+                // sleeps, and a phone gives its handles in parts; two devices ask
+                // each other whether they are awake (0.7.12). What is sent to a
+                // phone has its own limits (`crate::wake::Limits`).
+                for kind in [crate::wake::WAKE_KIND, crate::rooms::wake::HANDLES_KIND] {
+                    d.lanes.push((
+                        kind,
+                        ciris_edge::mesh::request::LaneBudget { per_key_per_window: 60, per_link_per_window: 60, max_pending: 64 },
+                    ));
+                }
                 // The places of one agent, while they settle which decides.
                 d.lanes.push((
                     crate::agent_decisions::DECIDES_KIND,
@@ -1788,11 +1798,25 @@ impl MeshRuntime {
             .map_err(|e| FetchFailed::NoAnswer(format!("fetch_person: {e}")))
     }
 
-    /// One request of `kind` to `node`, on the route in force.
+    /// [`Self::request_with_answer`], where only its status counts.
     ///
     /// # Errors
     /// [`FetchFailed`]: no way to the node is known, or it did not answer.
     pub async fn request_of_node(&self, node: &str, kind: u32, body: Vec<u8>, wait: Duration) -> std::result::Result<ciris_edge::mesh::frame::Status, FetchFailed> {
+        self.request_with_answer(node, kind, body, wait).await.map(|(status, _)| status)
+    }
+
+    /// One request of `kind` to `node`, on the route in force.
+    ///
+    /// # Errors
+    /// [`FetchFailed`]: no way to the node is known, or it did not answer.
+    pub async fn request_with_answer(
+        &self,
+        node: &str,
+        kind: u32,
+        body: Vec<u8>,
+        wait: Duration,
+    ) -> std::result::Result<(ciris_edge::mesh::frame::Status, Vec<u8>), FetchFailed> {
         let kid = ciris_verify_core::edition2::identity_ref_thumbprint(node)
             .ok_or_else(|| FetchFailed::NoRoute(format!("{node} is not an identity reference")))?;
         let destination = match self.route_of(node).await {
@@ -1804,7 +1828,6 @@ impl MeshRuntime {
         let h = g.as_ref().ok_or_else(|| FetchFailed::NoAnswer("the mesh is stopped".to_owned()))?;
         h.request(destination, &kid, kind, body, wait)
             .await
-            .map(|(status, _)| status)
             .map_err(|e| FetchFailed::NoAnswer(format!("request {kind:#x}: {e}")))
     }
 

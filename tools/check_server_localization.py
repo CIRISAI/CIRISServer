@@ -779,6 +779,16 @@ KNOWN_UNLOCALIZED: Tuple[str, ...] = (
     # room.
     # QUEUED 0.7.2, read by ceremony tools and test builds only (no client
     # screen shows them):
+    # QUEUED 0.7.12: for the client's version with the notifications page and the
+    # pages of requests; it shows the server's sentence until then.
+    "connect.in_too_many",
+    "contacts.bad_page",
+    "contacts.bad_request_settings",
+    "membership.bad_page",
+    "notifications.changed_meanwhile",
+    "notifications.not_a_push_address",
+    "notifications.not_settings",
+    "notifications.store_unavailable",
     # QUEUED 0.7.11 (#1150, #1157): for the client's next version, which shows
     # the server's sentence until then.
     "auth.login.too_many_tries",

@@ -156,6 +156,12 @@ pub fn phase() -> Phase {
     *phase_tx().borrow()
 }
 
+/// Whether the app is not in use: then nobody here hears of what arrives.
+#[must_use]
+pub fn in_background() -> bool {
+    phase() == Phase::Background
+}
+
 /// The phase as it changes, for a loop that has something else to wait for too
 /// (`connect_requests`: coming to the front makes its open requests due).
 #[must_use]

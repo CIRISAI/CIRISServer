@@ -2003,7 +2003,11 @@ async fn upload_file(
         Err(r) => return r,
     };
     let format = crate::media_gate::type_as_sent(req.format.as_deref(), &data);
-    match st.rooms.put_file(&room, &pen, &req.name, &format, &data).await {
+    let put = st.rooms.put_file(&room, &pen, &req.name, &format, &data).await;
+    if put.is_ok() {
+        st.rooms.wake_the_others(&room.group, crate::wake::Kind::Message);
+    }
+    match put {
         Ok(row) => (
             StatusCode::CREATED,
             Json(serde_json::json!({

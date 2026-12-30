@@ -42,6 +42,8 @@ pub mod not_in_0_6;
 pub mod names;
 pub mod notifications;
 mod notification_routes;
+/// Waking a phone: the gateway a canonical runs, and what the nodes say to it (0.7.12).
+pub mod wake;
 pub mod self_age;
 /// `/v1/self/network/port-mapping`: the owner's router port-mapping answer (0.6.14).
 pub mod self_network;

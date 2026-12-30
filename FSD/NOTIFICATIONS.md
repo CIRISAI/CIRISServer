@@ -122,45 +122,77 @@ Rings stay on
 
 ## 4. Who may wake
 
-- The phone's node makes one random 16-byte **handle** for each contact and each
-  person it shares a room with, and tells it to that person's devices over the
-  links between the nodes (as addresses are told since 0.7.11).
-- It gives the gateway its push token and the hashes of the handles, each with
-  what it may wake for: messages, calls, both, or neither (`off`).
-- A wake names the target and the handle. A handle the gateway does not find
-  wakes nobody. The answer is `accepted` either way, so asking tells nothing.
-- Block somebody, remove a contact, leave a room: the handle is gone from the next
-  table, which is sent at once.
-- Limits are counted separately for calls and messages: with one common gap of a
-  minute, a message would hold back the call that follows it. A second call within
-  3 minutes must get through.
+- The phone's node makes a random 16-byte **handle** for each device of others in each
+  room it is in, and tells it to that device over the link between them
+  (`src/rooms/wake.rs`). One for each room, so that a muted group stays quiet though
+  the same person may wake for their own chat.
+- It registers at the gateways: its push token, and the hashes of the handles, each
+  with what it may wake for (message, call), whether with a sound, and whether also
+  in quiet times. For a phone whose app cannot decide while it is closed (Apple) also
+  the quiet times of the next two weeks.
+- A wake names the target and the handle. A handle the gateway does not find wakes
+  nobody. The answer is `accepted`, at once, whatever was found: asking tells nothing.
+- Leave a room, block somebody, silence somebody: the next registration says so, and
+  it follows at once.
+- Who writes or calls first asks the device whether it is awake (3 seconds). Only one
+  that does not answer is woken, by one gateway. Nobody is woken for a reaction, a
+  contact request or an invitation.
+- Limits: messages, to one phone, one a minute and 20 an hour; calls, by one handle,
+  one in 10 seconds and 12 an hour, to one phone 40 an hour. Counted apart, so a
+  message does not hold back the call after it, nor the second call of an emergency.
+- Push is for a device that is announced (the ruling of 2026-12-24).
 
-Who learns what: Apple, Google or the chosen push service learn that this device
-was woken, and when. The gateway also learns the push token, how many handles there
-are, and which node asked for a call or for a message. It is told no names, no
-rooms and no contents. None of it becomes a row.
+Who learns what: Apple, Google or the chosen push service learn that this device was
+woken, and when. The gateway also learns the push token, how many handles there are
+and what each may do, the quiet times (Apple's phones), and which node asked, for a
+call or for a message. It is told no names, no rooms and no contents. None of it is a
+row.
+
+The app's side: `PUT /v1/self/notifications/push { platform: apns|fcm|web, token,
+sandbox?, p256dh?, auth?, vapid? }` at every start and for every new token; `DELETE`
+takes it back. `GET` says how it stands: `state` (`off`, `not_announced`, `no_token`,
+`waiting`, `registered`), `gateways`, `devices_told`, and `handles`: for each handle's
+hash the room, the person, and what to do with a `message` or a `call` of theirs.
+`GET /v1/self/notifications/push/gateways` gives each gateway's services and its
+`vapid` key.
 
 ## 5. One wake, three services
 
-The phone makes one key pair and one secret (Web Push, RFC 8291). The gateway seals
-one small body to it, the same for all: `{ v, kind: message|call, handle, nonce }`.
-The visible text is always the app's own "Something new in CIRIS".
+The app makes one key pair and one secret (Web Push, RFC 8291) and gives the public
+half. The gateway seals one small body to it, the same for all: `{ v, kind:
+message|call, handle, at_ms }`, where `handle` is the hash from the list above. The
+visible text is always the app's own "Something new in CIRIS".
 
 | | Apple | Google | Open standard (Web Push, UnifiedPush) |
 |---|---|---|---|
-| Registration | device token, `sandbox` | device token | endpoint address |
-| Sent as | visible alert, `mutable-content: 1`, sealed body beside it | data message, high priority, sealed body | the sealed body itself, `Urgency: high`, `TTL` |
+| Token | device token, `sandbox` | device token | endpoint address |
+| Sent as | visible alert, `mutable-content: 1`, the sealed body as `ciris` | data message, high priority, the sealed body as `sealed` | the sealed body itself, `Urgency`, `TTL`, `Topic` |
+| Without a sound | no `sound`, `passive` | the app decides | the app decides; `Urgency: normal` |
 | Who shows it | iOS, or our extension with the person's sound | the app | the app |
 | Gateway's key | from the publisher | from the publisher | made by the gateway itself (VAPID) |
-| Token is dead | 410 | `UNREGISTERED` | 404 or 410 |
+| Token is dead | 410, or 400 `BadDeviceToken` | 404 | 404 or 410 |
 
 An endpoint of the open standard is an address the phone names. The gateway sends
-there only over https, follows no redirect, and never to a private or local address.
+there only over https on its usual port, follows no redirect, and never to a private
+or local address, whatever the name says when it is looked up.
 
-The December draft (`feat/push-to-wake-gateway`) gives the frame. Changed: the
-request number (0x0A03 is taken since 0.7.11), the token host is fixed to
-`oauth2.googleapis.com`, settings are `notify.*` rows and the keys are files under
-`<home>/modules/notify/secrets/`, the registry lies in the same place.
+### Running a gateway
+
+A node is a gateway once its home holds a key of Apple's or Google's. Nothing has to
+be switched on, and the node need not be restarted: the folder is looked at every
+minute, and a replaced key is taken the same way.
+
+    <home>/modules/notify/secrets/AuthKey_<key id>.p8     Apple's file, under Apple's own name
+    <home>/modules/notify/secrets/fcm_service_account     Google's JSON file, renamed
+
+Folder mode 700, files mode 600, owned by the user the node runs as. The key id is read
+off the file's name; the team and the app are the publisher's (`src/wake/senders.rs`).
+Another publisher sets `notify.apns_team_id` and `notify.apns_topic`.
+
+The node tries each key at once and says so in its log: `wake: Apple takes this node's
+key`, `wake: Google takes this node's key`, or why not. `wake: this node is a gateway`
+gives how many phones are registered. The registrations lie in `phones/` beside
+`secrets/`; if they are lost, each phone registers again by itself.
 
 ## 6. What the systems allow
 
@@ -208,7 +240,8 @@ request number (0x0A03 is taken since 0.7.11), the token host is fixed to
 1. Settings, rule, screen, and what is broken today (CIRISClient#676): works while
    CIRIS runs: on computers and Android also in the background, on the iPhone only
    in front or in a call, and the screen says so. No push needed.
-2. Handles, gateway, the three senders: a closed phone shows "Something new in CIRIS".
+2. Handles, gateway, the three senders: a closed phone shows "Something new in CIRIS",
+   silent where its settings say so.
 3. The person's own sound with the app closed (iOS extension, Android channels).
 4. A real ringing screen with the app closed (CallKit and PushKit; Android's call
    notification).

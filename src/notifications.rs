@@ -323,6 +323,29 @@ impl Settings {
         self.dnd.now.is_some_and(|u| u.holds(now.at_ms)) || self.dnd.schedule.iter().any(|s| s.holds(now))
     }
 
+    /// The spans of the schedule that hold at `now_ms` or begin within `ahead_min`,
+    /// in ms, for whoever has to know them beforehand.
+    #[must_use]
+    pub fn scheduled_quiet(&self, now_ms: i64, utc_offset_min: i32, ahead_min: i64) -> Vec<(i64, i64)> {
+        let (day, offset) = (i64::from(DAY_MIN), i64::from(utc_offset_min));
+        let now = now_ms.div_euclid(60_000) + offset;
+        let today = now.div_euclid(day);
+        let mut out = Vec::new();
+        for d in today - 1..=today + ahead_min / day + 1 {
+            let weekday = ((d + 3).rem_euclid(7) + 1) as u8;
+            for s in self.dnd.schedule.iter().filter(|s| s.days.contains(&weekday)) {
+                let (Some(from), Some(to)) = (minute_of(&s.from), minute_of(&s.to)) else { continue };
+                let from_at = d * day + i64::from(from);
+                let to_at = d * day + i64::from(to) + if to > from { 0 } else { day };
+                if to_at > now && from_at < now + ahead_min {
+                    out.push(((from_at - offset) * 60_000, (to_at - offset) * 60_000));
+                }
+            }
+        }
+        out.sort_unstable();
+        out
+    }
+
     /// **The rule**, the only place it stands. In a chat of two the person's
     /// settings come before the general ones, in a group the room's do: a muted
     /// group stays muted whoever writes. A person's own sound is theirs in a

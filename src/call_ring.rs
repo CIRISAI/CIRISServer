@@ -1419,6 +1419,12 @@ impl Calls {
                     elsewhere: HashSet::new(),
                 },
             );
+            // A phone that sleeps is woken; the ring is sent again while it lasts.
+            match alert {
+                Alert::Ring => me.rooms.wake_the_others(&room, crate::wake::Kind::Call),
+                Alert::Notify => me.rooms.wake_the_others(&room, crate::wake::Kind::Message),
+                Alert::Open => {}
+            }
             if alert == Alert::Ring {
                 let nodes = me.book().map(|b| to.iter().filter_map(|d| b.node_of_key(&room, &d.voice, &d.key)).collect());
                 me.open_ahead(&room, call_id, nodes.unwrap_or_default());

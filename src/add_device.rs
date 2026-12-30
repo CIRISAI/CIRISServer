@@ -637,6 +637,7 @@ impl AddDevice {
                 crate::rooms::ADDRESSES_KIND,
                 Arc::new(crate::rooms::AddressesHandler { rooms: me.rooms.clone(), me: mesh.key_id().to_owned() }),
             );
+            h.on_request(crate::rooms::wake::HANDLES_KIND, Arc::new(crate::rooms::wake::WordHandler { rooms: me.rooms.clone() }));
         }
         tokio::spawn(Arc::clone(&me).pump(events));
         let follow = tokio::spawn(Arc::clone(&me).follow_loop()).abort_handle();

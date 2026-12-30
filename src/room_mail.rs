@@ -341,6 +341,7 @@ async fn run(host: RoomsHost, pens: PenSource, mut stop: watch::Receiver<bool>) 
                 // dialled only if wanted).
                 let _ = h.want_needed_peers("tick").await;
                 h.tell_addresses_once().await;
+                h.waking_upkeep().await;
                 let (tried, opened) = h.redial_contacts(CONTACT_REDIAL_WAIT).await;
                 if tried > 0 {
                     tracing::info!(tried, opened, "contacts: re-dialled by their codes (no link was held)");

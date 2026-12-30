@@ -27,6 +27,8 @@ use crate::contacts_chat::{require_owner, ChatState, Owner};
 use crate::notifications::{Event as Came, Settings, What};
 use crate::rooms::asked::{Place, Wanted};
 use crate::rooms::notify::{moment, Changed, News};
+use crate::rooms::wake::Reach;
+use crate::wake::{Say, V};
 
 /// The document, and whether do not disturb is on at this moment.
 fn shown(s: &Settings) -> serde_json::Value {
@@ -78,6 +80,7 @@ async fn change(State(st): State<ChatState>, headers: HeaderMap, body: axum::bod
                 rooms = s.rooms.len(),
                 "notifications: the settings of this device were changed"
             );
+            upkeep(&st);
             Json(shown(&s)).into_response()
         }
         Ok(Changed::Outdated(s)) => refuse_with(
@@ -88,6 +91,98 @@ async fn change(State(st): State<ChatState>, headers: HeaderMap, body: axum::bod
         ),
         Err(r) => unavailable(r),
     }
+}
+
+/// The gateways and the others are told in the background.
+fn upkeep(st: &ChatState) {
+    let rooms = st.rooms.clone();
+    crate::workload::spawn_carried(async move { rooms.waking_upkeep().await });
+}
+
+/// How this device is woken: `state`, what each gateway said, which service it is
+/// reached by (never the token), and for the app `handles`: whom a wake that it
+/// opened is from, and what it does with it.
+async fn push_shown(st: &ChatState, owner: &Owner) -> Result<serde_json::Value, crate::rooms::Refusal> {
+    let s = st.rooms.notify_settings(&owner.key_id).await?;
+    let reach = st.rooms.reach(&owner.key_id).await?;
+    let (state, gateways) = st.rooms.waking_now();
+    let mut handles = Vec::new();
+    if s.push.on {
+        for m in st.rooms.my_handles(&owner.key_id, &s).await? {
+            let room = st.rooms.shown_as(&m.room).await;
+            handles.push(json!({ "handle": m.hash(), "room": room, "person": m.person, "message": m.messages, "call": m.calls }));
+        }
+    }
+    Ok(json!({ "on": s.on && s.push.on, "state": state, "platform": reach.map(|r| r.platform), "gateways": gateways, "devices_told": st.rooms.told_now(), "handles": handles }))
+}
+
+/// `GET /v1/self/notifications/push`.
+async fn read_push(State(st): State<ChatState>, headers: HeaderMap) -> Response {
+    let owner = match require_owner(&st, &headers).await {
+        Ok(o) => o,
+        Err(r) => return r,
+    };
+    match push_shown(&st, &owner).await {
+        Ok(v) => Json(v).into_response(),
+        Err(r) => unavailable(r),
+    }
+}
+
+/// `PUT /v1/self/notifications/push {platform, token, sandbox?, p256dh?, auth?,
+/// vapid?}`: the app hands over how its push service reaches this device, at every
+/// start and whenever the service gives it a new token.
+async fn set_push(State(st): State<ChatState>, headers: HeaderMap, body: axum::body::Bytes) -> Response {
+    let owner = match require_owner(&st, &headers).await {
+        Ok(o) => o,
+        Err(r) => return r,
+    };
+    let reach: Reach = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(e) => {
+            // Its text can quote what was sent; the token is not for the log.
+            let at = format!("line {} column {}", e.line(), e.column());
+            return refuse_detail(StatusCode::BAD_REQUEST, "notifications.not_a_push_address", "That isn't a way to reach this device.", at);
+        }
+    };
+    if let Err(r) = st.rooms.set_reach(&owner.key_id, Some(&reach)).await {
+        return unavailable(r);
+    }
+    tracing::info!(platform = ?reach.platform, sealed = reach.p256dh.is_some(), "notifications: the app handed over how its push service reaches this device");
+    st.rooms.waking_upkeep().await;
+    read_push(State(st), headers).await
+}
+
+/// `DELETE /v1/self/notifications/push`: forget it, here and at the gateways.
+async fn drop_push(State(st): State<ChatState>, headers: HeaderMap) -> Response {
+    let owner = match require_owner(&st, &headers).await {
+        Ok(o) => o,
+        Err(r) => return r,
+    };
+    if let Err(r) = st.rooms.set_reach(&owner.key_id, None).await {
+        return unavailable(r);
+    }
+    st.rooms.waking_upkeep().await;
+    read_push(State(st), headers).await
+}
+
+/// `GET /v1/self/notifications/push/gateways`: who wakes phones, which services
+/// each serves, and its key for an app that subscribes at a push service of the
+/// open standard (`vapid`).
+async fn push_gateways(State(st): State<ChatState>, headers: HeaderMap) -> Response {
+    if let Err(r) = require_owner(&st, &headers).await {
+        return r;
+    }
+    let nodes = st.rooms.gateways().await;
+    let asked = nodes.into_iter().map(|node| {
+        let rooms = st.rooms.clone();
+        async move {
+            match rooms.say_to_gateway(&node, &Say::Serves { v: V }).await {
+                Ok(v) => json!({ "node": node, "platforms": v["platforms"], "vapid": v["vapid"] }),
+                Err(why) => json!({ "node": node, "platforms": [], "vapid": null, "why": why }),
+            }
+        }
+    });
+    Json(json!({ "gateways": futures_util::future::join_all(asked).await })).into_response()
 }
 
 /// What `owner`'s device does with `what`. The settings not read: nothing is
@@ -249,4 +344,6 @@ pub(crate) fn routes() -> Router<ChatState> {
     Router::new()
         .route("/v1/self/notifications", axum::routing::get(read).put(change))
         .route("/v1/self/notifications/events", axum::routing::get(events))
+        .route("/v1/self/notifications/push", axum::routing::get(read_push).put(set_push).delete(drop_push))
+        .route("/v1/self/notifications/push/gateways", axum::routing::get(push_gateways))
 }
