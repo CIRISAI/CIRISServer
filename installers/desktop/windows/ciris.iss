@@ -56,11 +56,13 @@ CloseApplications=yes
 RestartApplications=no
 UninstallDisplayName=CIRIS
 UninstallDisplayIcon={app}\python\python.exe
-; SIGNING: not yet (Eric 2026-11-27, 2.24 installers ship UNSIGNED for testing).
-; When the Windows certificate exists, add here:
-;   SignTool=cirissign
-;   SignedUninstaller=yes
-; and define `cirissign` on the iscc command line (/Scirissign=...).
+; SIGNING: only when built with /DSign (desktop-installers.yml, `sign: true`),
+; which also defines `cirissign` on the iscc command line (/Scirissign=...).
+; Signs the setup .exe and the uninstaller. Other builds stay unsigned.
+#ifdef Sign
+SignTool=cirissign
+SignedUninstaller=yes
+#endif
 
 [InstallDelete]
 ; Replace the interpreter tree whole: files pip added during an in-place
