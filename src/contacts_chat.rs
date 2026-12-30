@@ -2205,6 +2205,7 @@ pub fn router(
         .merge(crate::self_age::routes())
         .merge(crate::self_network::routes())
         .merge(crate::names::routes())
+        .merge(crate::notification_routes::routes())
         .with_state(state)
         // A list asked for after one of these is done is never answered from
         // before it (`crate::shared_read`).

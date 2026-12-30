@@ -329,6 +329,7 @@ mod strangers;
 // 0.7.8: the rooms whose names are still to be read, and a name read by the
 // rows held (a person's second device showed no contact's name).
 mod names_owed;
+pub(crate) mod notify;
 mod sent_invitations;
 mod texts_owed;
 // 0.7.8: how a contact first came to this device (`source` on a contact).
@@ -1856,6 +1857,10 @@ pub struct RoomsHost {
     texts_owed: Arc<texts_owed::Texts>,
     /// The owner's own name is to be written into rooms that lack it.
     names_dirty: Arc<std::sync::atomic::AtomicBool>,
+    /// The notification settings read so far.
+    notify: Arc<notify::Kept>,
+    /// Who hears of what comes in.
+    teller: Arc<notify::Teller>,
     /// Whether a public room may be founded, invited into or joined here:
     /// `false` on every node ([`Self::public_rooms_for_tests`]).
     public_rooms: Arc<std::sync::atomic::AtomicBool>,
@@ -3484,6 +3489,8 @@ impl RoomsHost {
             names_look: Arc::default(),
             texts_owed: Arc::default(),
             names_dirty: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            notify: Arc::default(),
+            teller: Arc::default(),
             public_rooms: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             rooms_changed: Arc::new(tokio::sync::Notify::new()),
             own_named_ms: Arc::default(),
@@ -7596,6 +7603,7 @@ impl RoomsHost {
         };
         tracing::info!(room = %inv.room, by, "rooms: an invitation arrived");
         voices.put_invite(&inv).await.map_err(store)?;
+        self.tell_asked();
         // Kept whole, so this device can pass it to a later device of the
         // person (CIRISServer#982).
         if let Err(e) = voices.kv.put(format!("invite_pt/{room}").as_bytes(), pt).await {
@@ -8631,6 +8639,10 @@ impl RoomsHost {
             &mut *self.grants_waiting.lock().unwrap_or_else(std::sync::PoisonError::into_inner),
         );
         let mut ends: Vec<(RowId, String, String)> = Vec::new();
+        let mut came = Vec::new();
+        if items.iter().any(|it| it.family.starts_with("ownership:")) {
+            self.tell_asked();
+        }
         let chat_family = family_of_dimension(CHAT_DIMENSION);
         let file_family = family_of_dimension(FILE_DIMENSION);
         for it in items {
@@ -8645,6 +8657,9 @@ impl RoomsHost {
             let Ok(r) = rows::decode_statement(&st) else { continue };
             if (file || chat) && ciris_persist::federation::erasable::is_erasable(&r.payload) {
                 self.text_is_owed(&it.row, r.asserted_at_ms);
+            }
+            if file || chat {
+                came.extend(notify::Came::read(it.row, &r));
             }
             if file {
                 if matches!(r.row_type.as_str(), "withdraws" | "recants") {
@@ -8689,6 +8704,7 @@ impl RoomsHost {
                 }
             }
         }
+        self.tell_messages(came).await;
         if grant_rooms.is_empty() && ends.is_empty() {
             return Ok(());
         }

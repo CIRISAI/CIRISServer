@@ -108,12 +108,26 @@ async fn inbox(State(st): State<ChatState>, headers: HeaderMap) -> Response {
 }
 
 async fn invites_held(st: &ChatState, owner: &crate::contacts_chat::Owner) -> Response {
-    // 0.7.8: one that is over is not shown (it was, and could be accepted).
-    st.rooms.drop_dead_invitations().await;
-    let held = match st.rooms.invitations().await {
-        Ok(h) => h,
+    let invites = match invites_listed(st, owner).await {
+        Ok(l) => l,
         Err(r) => return refuse(StatusCode::SERVICE_UNAVAILABLE, r.reason, "The inbox is not readable.", r.detail),
     };
+    Json(serde_json::json!({
+        "invitee_key_id": owner.key_id,
+        "invites": invites,
+        "contact_requests": crate::contacts_chat::contact_requests_of(st, owner).await.unwrap_or_default(),
+    }))
+    .into_response()
+}
+
+/// The invitations that wait for `owner`, as the inbox shows them.
+pub(crate) async fn invites_listed(
+    st: &ChatState,
+    owner: &crate::contacts_chat::Owner,
+) -> Result<Vec<serde_json::Value>, crate::rooms::Refusal> {
+    // 0.7.8: one that is over is not shown (it was, and could be accepted).
+    st.rooms.drop_dead_invitations().await;
+    let held = st.rooms.invitations().await?;
     // Which of them can become the chat with their person at all, by the one
     // rule (`rooms::one_chat::may_accept`). Until 0.7.7 this compared the room
     // with the one remembered, so the invitation of somebody who had started
@@ -143,7 +157,7 @@ async fn invites_held(st: &ChatState, owner: &crate::contacts_chat::Owner) -> Re
         proven.insert(i.room.clone(), st.rooms.inviter_proven_lately(i).await.told());
     }
     let is_proven = |room: &str| proven.get(room).copied().flatten();
-    let invites: Vec<serde_json::Value> = held
+    Ok(held
         .iter()
         .map(|i| {
             serde_json::json!({
@@ -174,13 +188,7 @@ async fn invites_held(st: &ChatState, owner: &crate::contacts_chat::Owner) -> Re
                 "expires_at": closes.get(&i.room).copied().map(rfc3339),
             })
         })
-        .collect();
-    Json(serde_json::json!({
-        "invitee_key_id": owner.key_id,
-        "invites": invites,
-        "contact_requests": crate::contacts_chat::contact_requests_of(st, owner).await.unwrap_or_default(),
-    }))
-    .into_response()
+        .collect())
 }
 
 async fn answer(st: ChatState, headers: HeaderMap, room: String, accept: bool) -> Response {

@@ -1337,12 +1337,40 @@ impl Calls {
         }
     }
 
-    /// [`Self::ringing_now`] as an app is told it.
-    pub(crate) async fn ringing_shown(&self) -> serde_json::Value {
+    /// Say with a ring or a notice what this device does with it (`tell`,
+    /// `FSD/NOTIFICATIONS.md` section 3). Called after [`Self::under_the_chat`]:
+    /// the person is named and the room is the one shown. Where the settings
+    /// cannot be read nothing is said, and the app does what it does without.
+    async fn tell(&self, owner: &str, v: &mut serde_json::Value) {
+        use crate::notifications::{Event, What};
+        let quietly = match v["type"].as_str() {
+            Some("call_ringing") => false,
+            Some("call_notice") => true,
+            _ => return,
+        };
+        let Some(shown) = v["room"].as_str().map(str::to_owned) else { return };
+        let own_room = v["own_room"].as_str().unwrap_or(&shown).to_owned();
+        let settings = match self.rooms.notify_settings(owner).await {
+            Ok(s) => s,
+            Err(e) => return tracing::warn!(refusal = %e, "notifications: the settings do not read; the ring goes out without `tell`"),
+        };
+        let group = matches!(self.rooms.view(&own_room).await, Ok(Some(r)) if r.roster.len() > 2);
+        let again = v["call_id"].as_str().and_then(|c| <[u8; 32]>::try_from(hex::decode(c).ok()?).ok()).is_some_and(|c| {
+            lock(&self.ring.rang).again(&c, &|room, voice| self.rooms.person_behind(room, voice))
+        });
+        let person = v["by"]["person"].as_str().map(str::to_owned);
+        let event = Event { what: What::Call { again, quietly }, person: person.as_deref(), room: &shown, group };
+        let tell = settings.decide(event, crate::rooms::notify::moment(&settings));
+        v["tell"] = json!(tell);
+    }
+
+    /// [`Self::ringing_now`] as `owner`'s app is told it.
+    pub(crate) async fn ringing_shown(&self, owner: &str) -> serde_json::Value {
         let mut v = self.ringing_now();
         if let Some(list) = v.get_mut("ringing").and_then(|l| l.as_array_mut()) {
             for e in list {
                 self.under_the_chat(e).await;
+                self.tell(owner, e).await;
             }
         }
         v
@@ -4178,10 +4206,11 @@ async fn joined_now(State(st): State<ChatState>, headers: HeaderMap) -> Response
 }
 
 async fn ringing_now(State(st): State<ChatState>, headers: HeaderMap) -> Response {
-    if let Err(r) = crate::contacts_chat::require_owner(&st, &headers).await {
-        return r;
-    }
-    (StatusCode::OK, Json(st.rooms.calls().ringing_shown().await)).into_response()
+    let owner = match crate::contacts_chat::require_owner(&st, &headers).await {
+        Ok(o) => o,
+        Err(r) => return r,
+    };
+    (StatusCode::OK, Json(st.rooms.calls().ringing_shown(&owner.key_id).await)).into_response()
 }
 
 /// `GET /v1/calls/events`: SSE of `call_ringing`, `call_notice`,
@@ -4196,15 +4225,16 @@ async fn ring_events(State(st): State<ChatState>, headers: HeaderMap) -> Respons
         Err(r) => return r,
     };
     let calls = st.rooms.calls();
-    let now = calls.ringing_shown().await;
+    let now = calls.ringing_shown(&owner.key_id).await;
     let first = futures_util::stream::once(async move { Event::default().event("ringing_now").data(now.to_string()) });
     let rx = calls.ring_events();
-    let namer = Arc::clone(&calls);
-    let live = futures_util::stream::unfold((rx, namer), |(mut rx, namer)| async move {
+    let namer = (Arc::clone(&calls), owner.key_id.clone());
+    let live = futures_util::stream::unfold((rx, namer), |(mut rx, (namer, owner))| async move {
         let e = match rx.recv().await {
             Ok(mut v) => {
                 namer.name_ring(&mut v);
                 namer.under_the_chat(&mut v).await;
+                namer.tell(&owner, &mut v).await;
                 let ty = v["type"].as_str().unwrap_or("call").to_owned();
                 Event::default().event(ty).data(v.to_string())
             }
@@ -4213,7 +4243,7 @@ async fn ring_events(State(st): State<ChatState>, headers: HeaderMap) -> Respons
                 .data(json!({ "fetch": "/v1/calls/ringing" }).to_string()),
             Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
         };
-        Some((e, (rx, namer)))
+        Some((e, (rx, (namer, owner))))
     });
     // CSD-134 §2.3: `call_live {room, video, people}` / `call_over {room}`
     // for every room the owner is in, whether or not this device is in the

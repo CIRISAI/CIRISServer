@@ -9,10 +9,13 @@
 //! is and what happened. Blocked people never come this far
 //! ([`crate::peer_block`]).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+/// The word in `features` of `GET /v1/federation/conformance`: this node keeps the
+/// settings and says `tell` with what it announces.
+pub const FEATURE: &str = "self:notifications";
 /// The version of the settings document.
 pub const SETTINGS_V: u32 = 1;
 /// A second call from the same person within this time gets through do not
@@ -149,6 +152,10 @@ pub struct Settings {
     /// Counts the changes. A change names the one it was made from.
     #[serde(default)]
     pub revision: u64,
+    /// Notifications on this device at all. Off: nothing is shown outside the
+    /// app, whatever else is set.
+    #[serde(default = "yes")]
+    pub on: bool,
     #[serde(default)]
     pub messages: How,
     #[serde(default)]
@@ -172,6 +179,7 @@ impl Default for Settings {
         Self {
             v: SETTINGS_V,
             revision: 0,
+            on: true,
             messages: How::default(),
             calls: How::default(),
             requests: How::default(),
@@ -202,6 +210,18 @@ impl Moment {
         // 1 January 1970 was a Thursday.
         let weekday = (minutes.div_euclid(day) + 3).rem_euclid(7) + 1;
         Self { at_ms, weekday: weekday as u8, minute: minutes.rem_euclid(day) as u16 }
+    }
+}
+
+impl RangOut {
+    /// By the word a ring's end carries (`call_ring_ended {why}`).
+    #[must_use]
+    pub fn of(why: &str) -> Self {
+        match why {
+            "answered" | "answered_elsewhere" => Self::Answered,
+            "declined" => Self::Declined,
+            _ => Self::Missed,
+        }
     }
 }
 
@@ -323,7 +343,10 @@ impl Settings {
 
         let own = if e.group { of_room } else { of_person };
         let mute = if e.group { room.and_then(|r| r.mute) } else { person.and_then(|p| p.mute) };
-        let mut mode = own.and_then(|h| h.mode).or(general.mode).unwrap_or(if request { Mode::Silent } else { Mode::Sound });
+        let mut mode = if self.on { None } else { Some(Mode::Off) }
+            .or(own.and_then(|h| h.mode))
+            .or(general.mode)
+            .unwrap_or(if request { Mode::Silent } else { Mode::Sound });
         if mode == Mode::Sound && (mute.is_some_and(|m| m.holds(now.at_ms)) || matches!(e.what, What::Call { quietly: true, .. })) {
             mode = Mode::Silent;
         }
@@ -391,46 +414,52 @@ pub enum RangOut {
     Answered,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct OneRing {
+    room: String,
+    /// The caller's key in that room.
+    voice: String,
     call_id: [u8; 32],
     at_ms: i64,
     out: Option<RangOut>,
 }
 
 /// Who rang here in the last minutes: tells whether somebody calls AGAIN.
+///
+/// Kept by the caller's key in the room. Whose key that is may be learned only
+/// after the ring, so it is asked for when the question is put.
 #[derive(Debug, Default)]
-pub struct Rang(HashMap<String, Vec<OneRing>>);
+pub struct Rang(Vec<OneRing>);
 
 impl Rang {
-    /// A call of `person` rings here. The same call heard again changes nothing.
-    pub fn rings(&mut self, person: &str, call_id: [u8; 32], at_ms: i64) {
-        self.0.retain(|_, v| {
-            v.retain(|r| (at_ms - r.at_ms).abs() <= CALLS_AGAIN_WITHIN_MS);
-            !v.is_empty()
-        });
-        let v = self.0.entry(person.to_owned()).or_default();
-        if !v.iter().any(|r| r.call_id == call_id) {
-            v.push(OneRing { call_id, at_ms, out: None });
+    /// A call rings here. The same call heard again changes nothing.
+    pub fn rings(&mut self, room: &str, voice: &str, call_id: [u8; 32], at_ms: i64) {
+        self.0.retain(|r| (at_ms - r.at_ms).abs() <= CALLS_AGAIN_WITHIN_MS);
+        if !self.0.iter().any(|r| r.call_id == call_id) {
+            self.0.push(OneRing { room: room.to_owned(), voice: voice.to_owned(), call_id, at_ms, out: None });
         }
     }
 
-    /// That ring is over.
+    /// That ring is over. What was said first stands.
     pub fn over(&mut self, call_id: &[u8; 32], out: RangOut) {
-        for r in self.0.values_mut().flatten().filter(|r| r.call_id == *call_id) {
+        for r in self.0.iter_mut().filter(|r| r.call_id == *call_id && r.out.is_none()) {
             r.out = Some(out);
         }
     }
 
-    /// Whether `call_id` is `person` calling again: another call of theirs rang
-    /// here within [`CALLS_AGAIN_WITHIN_MS`] before it and was missed. One that
-    /// was declined was heard, and one that still rings is the same attempt.
+    /// Whether `call_id` is the same person calling again: another call of theirs
+    /// rang here within [`CALLS_AGAIN_WITHIN_MS`] before it and was missed. One
+    /// that was declined was heard, and one that still rings is the same attempt.
+    /// `person` says whose key `(room, voice)` is, where that is known.
     #[must_use]
-    pub fn again(&self, person: &str, call_id: &[u8; 32]) -> bool {
-        let Some(v) = self.0.get(person) else { return false };
-        let Some(this) = v.iter().find(|r| r.call_id == *call_id) else { return false };
-        v.iter().any(|r| {
-            r.call_id != *call_id && r.out == Some(RangOut::Missed) && (0..=CALLS_AGAIN_WITHIN_MS).contains(&(this.at_ms - r.at_ms))
+    pub fn again(&self, call_id: &[u8; 32], person: &dyn Fn(&str, &str) -> Option<String>) -> bool {
+        let Some(this) = self.0.iter().find(|r| r.call_id == *call_id) else { return false };
+        let who = person(&this.room, &this.voice);
+        self.0.iter().any(|r| {
+            r.call_id != *call_id
+                && r.out == Some(RangOut::Missed)
+                && (0..=CALLS_AGAIN_WITHIN_MS).contains(&(this.at_ms - r.at_ms))
+                && ((r.room == this.room && r.voice == this.voice) || (who.is_some() && person(&r.room, &r.voice) == who))
         })
     }
 }
@@ -585,39 +614,78 @@ mod tests {
     }
 
     #[test]
+    fn switched_off_nothing_is_shown_whatever_else_is_set() {
+        let mut s = Settings { on: false, requests: mode(Mode::Sound), ..Settings::default() };
+        *ada(&mut s) = ForPerson { calls: mode(Mode::Sound), always: true, ..ForPerson::default() };
+        for what in [AGAIN, CALL, What::Message, What::Request] {
+            let t = s.decide(two(what), NOON);
+            assert_eq!(t, Tell { show: false, sound: None, vibrate: false, through_dnd: false }, "{what:?}");
+        }
+        assert!(Settings::parse(br#"{"v":1}"#).unwrap().on, "on where nothing is said");
+    }
+
+    #[test]
     fn vibration_alone_is_possible() {
         let s = Settings { calls: How { sound: Some("none".into()), ..How::default() }, ..Settings::default() };
         assert_eq!(s.decide(two(CALL), NOON), Tell { show: true, sound: None, vibrate: true, through_dnd: false });
+    }
+
+    /// Ada's key is `a2` in the chat and `ag` in the group, Bob's `bg`.
+    fn whose(_room: &str, voice: &str) -> Option<String> {
+        match voice {
+            "a2" | "ag" => Some("ada".into()),
+            "bg" => Some("bob".into()),
+            _ => None,
+        }
     }
 
     #[test]
     fn calling_again_is_another_call_after_a_missed_one() {
         let (a, b) = ([1; 32], [2; 32]);
         let mut r = Rang::default();
-        r.rings("ada", a, 0);
-        r.rings("ada", a, 9_000);
-        assert!(!r.again("ada", &a), "one call rings on");
-        r.rings("ada", b, 20_000);
-        assert!(!r.again("ada", &b), "the first still rings");
+        r.rings("r2", "a2", a, 0);
+        r.rings("r2", "a2", a, 9_000);
+        assert!(!r.again(&a, &whose), "one call rings on");
+        r.rings("r2", "a2", b, 20_000);
+        assert!(!r.again(&b, &whose), "the first still rings");
         r.over(&a, RangOut::Missed);
-        assert!(r.again("ada", &b));
-        assert!(!r.again("bob", &b));
+        assert!(r.again(&b, &whose));
         r.over(&b, RangOut::Missed);
-        assert!(!r.again("ada", &a), "a list read later says the same of the first call");
+        assert!(!r.again(&a, &whose), "a list read later says the same of the first call");
         for heard in [RangOut::Declined, RangOut::Answered] {
+            let mut r = Rang::default();
+            r.rings("r2", "a2", a, 0);
             r.over(&a, heard);
-            assert!(!r.again("ada", &b), "{heard:?}");
+            r.over(&a, RangOut::Missed);
+            r.rings("r2", "a2", b, 20_000);
+            assert!(!r.again(&b, &whose), "{heard:?}, and its late end changes nothing");
         }
+    }
+
+    #[test]
+    fn it_is_the_person_who_calls_again_not_the_room() {
+        for (room, voice, again) in [("g", "ag", true), ("g", "bg", false), ("r2", "x", false), ("g", "x", false)] {
+            let mut r = Rang::default();
+            r.rings("r2", "a2", [1; 32], 0);
+            r.over(&[1; 32], RangOut::Missed);
+            r.rings(room, voice, [2; 32], 9_000);
+            assert_eq!(r.again(&[2; 32], &whose), again, "{room} {voice}");
+        }
+        let mut r = Rang::default();
+        r.rings("r9", "x", [1; 32], 0);
+        r.over(&[1; 32], RangOut::Missed);
+        r.rings("r9", "x", [2; 32], 9_000);
+        assert!(r.again(&[2; 32], &whose), "one key is one person, known or not");
     }
 
     #[test]
     fn calling_again_counts_for_three_minutes() {
         for (gap, again) in [(CALLS_AGAIN_WITHIN_MS, true), (CALLS_AGAIN_WITHIN_MS + 1, false)] {
             let mut r = Rang::default();
-            r.rings("ada", [1; 32], 0);
+            r.rings("r2", "a2", [1; 32], 0);
             r.over(&[1; 32], RangOut::Missed);
-            r.rings("ada", [2; 32], gap);
-            assert_eq!(r.again("ada", &[2; 32]), again, "{gap}");
+            r.rings("r2", "a2", [2; 32], gap);
+            assert_eq!(r.again(&[2; 32], &whose), again, "{gap}");
         }
     }
 

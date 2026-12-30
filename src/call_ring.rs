@@ -549,6 +549,8 @@ pub(crate) struct RingState {
     rate: StdMutex<HashMap<String, RingLog>>,
     /// The last calls that rang here and are over ([`Past`]), newest last.
     past: StdMutex<VecDeque<([u8; 32], Instant, Past)>>,
+    /// Who rang here lately, for "calls again".
+    pub(crate) rang: StdMutex<crate::notifications::Rang>,
     bus: tokio::sync::broadcast::Sender<serde_json::Value>,
 }
 
@@ -560,6 +562,7 @@ impl Default for RingState {
             outgoing: StdMutex::new(HashMap::new()),
             rate: StdMutex::new(HashMap::new()),
             past: StdMutex::new(VecDeque::new()),
+            rang: StdMutex::default(),
             bus: tokio::sync::broadcast::channel(64).0,
         }
     }
@@ -649,6 +652,10 @@ impl RingState {
             .is_some_and(|i| call_id.is_none_or(|c| *c == i.call_id));
         let gone = if hit { map.remove(room) } else { None };
         drop(map);
+        // A ring that ran out may have left the map before this is said.
+        if let Some(c) = call_id.or(gone.as_ref().map(|i| &i.call_id)) {
+            lock(&self.rang).over(c, crate::notifications::RangOut::of(why));
+        }
         if let Some(i) = &gone {
             self.publish(ended_json(room, &i.call_id, why));
         }
@@ -712,6 +719,7 @@ impl Calls {
             return;
         }
         tracing::info!(room = %room, "call: ringing");
+        lock(&self.ring.rang).rings(room, &i.caller.voice, i.call_id, now_ms() as i64);
         self.ring.publish(ringing_json(room, &i));
         self.open_ahead(room, i.call_id, i.node.iter().cloned().collect());
         let (me, room) = (self.self_arc(), room.to_owned());

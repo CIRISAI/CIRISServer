@@ -30,11 +30,13 @@ sent by the canonicals; no message is held in between.
 ## 2. Settings
 
 `GET /v1/self/notifications` and `PUT` of the whole document with the `revision`
-that was read (an older one is refused). Owner's session, this device only.
+that was read. Both answer `{ settings, dnd_on }`; `dnd_on` is whether do not disturb
+is on at this moment. An older `revision` is refused with 409 and the present
+document, an unknown field with 400 and its name. Owner's session, this device only.
 
 ```json
 {
-  "v": 1, "revision": 7,
+  "v": 1, "revision": 7, "on": true,
   "messages": { "mode": "sound", "sound": "default", "vibrate": true },
   "calls":    { "mode": "sound", "sound": "default", "vibrate": true },
   "requests": { "mode": "silent" },
@@ -52,12 +54,14 @@ that was read (an older one is refused). Owner's session, this device only.
 
 - `mode`: `sound` (rings, or makes its sound), `silent` (shown, no sound, no
   vibration), `off` (nothing shown outside the app; the chat still counts it).
+- `on`: notifications on this device at all. Off: `show` is false for everything.
 - A field left out takes the next more general value, at last `sound`,
   `default` and `true`; for `requests` the last is `silent`.
 - `mute` and `dnd.now`: not there is off; `until_ms` null is on until it is turned
   off; a time is on until then.
-- `requests` are contact requests. They come from strangers, so they are shown
-  while CIRIS runs and never wake a closed device.
+- `requests` are contact requests and invitations to a room. They can come from
+  strangers, so they are shown while CIRIS runs, silently (the owner, 2026-12-30),
+  and never wake a closed device.
 - `days`: 1 is Monday, 7 is Sunday, the day the span begins. `to` not later than
   `from` ends the next day.
 - `utc_offset_min`: this device's zone in minutes ahead of UTC. The app sends it
@@ -96,6 +100,23 @@ thing it announces: on `call_ringing`, on `call_notice`, in `GET /v1/calls/ringi
 and on the event for a new message or request, which names the chat so that a tap
 opens it. (`alert` is taken: on a call it is the caller's wish.) `sound` null is no
 sound. An app that finds no `tell` does what it does today.
+
+`GET /v1/self/notifications/events` (owner's session) is the stream of what comes in:
+
+- `message { room, person, at_ms, tell }`: a message or a file in a chat. `room` is
+  the id the chat has in the list; `person` is null where this device does not know
+  yet whose key it is. It never says what the message holds.
+- `request { person, tell }`: somebody asks to be a contact.
+- `invitation { room, person, tell }`: somebody invites into a room; the setting is
+  the one of `requests`. `person` is null until it is proven that the invitation is
+  from them: a claim could put any name on a locked phone. The same invitation sent
+  again is no event.
+- `resync {}`: more came than this reader took; the lists hold everything.
+
+No event for a person's own words from another of their devices, for somebody they
+block, for edits and withdrawals, and for what was written before this device was in
+the chat. Many at once are one event for each writer and chat. Rings stay on
+`GET /v1/calls/events`.
 
 ## 4. Who may wake
 
