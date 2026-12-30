@@ -148,7 +148,7 @@ async fn set_push(State(st): State<ChatState>, headers: HeaderMap, body: axum::b
         return unavailable(r);
     }
     tracing::info!(platform = ?reach.platform, sealed = reach.p256dh.is_some(), "notifications: the app handed over how its push service reaches this device");
-    st.rooms.waking_upkeep().await;
+    st.rooms.waking_upkeep_soon(Duration::from_secs(5)).await;
     read_push(State(st), headers).await
 }
 
@@ -161,7 +161,7 @@ async fn drop_push(State(st): State<ChatState>, headers: HeaderMap) -> Response 
     if let Err(r) = st.rooms.set_reach(&owner.key_id, None).await {
         return unavailable(r);
     }
-    st.rooms.waking_upkeep().await;
+    st.rooms.waking_upkeep_soon(Duration::from_secs(5)).await;
     read_push(State(st), headers).await
 }
 

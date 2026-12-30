@@ -20,7 +20,7 @@
 //! computer.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -47,7 +47,10 @@ const ANSWER_WAIT: Duration = Duration::from_secs(10);
 const AWAKE_WAIT: Duration = Duration::from_secs(3);
 /// A registration that did not change is renewed so often.
 const RENEW_EVERY: Duration = Duration::from_secs(12 * 3_600);
-/// One device is asked for a message at most so often.
+/// So long an upkeep holds where nothing it rests on changed: the quiet times ahead
+/// and a mute that ran out are looked at again then.
+const SETTLED_FOR: Duration = Duration::from_secs(10 * 60);
+/// One device is asked for a message in one room at most so often.
 const MESSAGE_EVERY: Duration = Duration::from_secs(20);
 /// How far ahead the quiet times of the schedule are told.
 const QUIET_AHEAD_MIN: i64 = 14 * 24 * 60;
@@ -143,16 +146,20 @@ pub(crate) struct AtGateway {
 /// Kept in memory.
 #[derive(Default)]
 pub(crate) struct Waking {
-    running: AtomicBool,
-    again: AtomicBool,
+    /// How many upkeeps were asked for.
+    asked_for: AtomicU64,
+    /// One runs at a time; up to which asking the last one served.
+    served: tokio::sync::Mutex<u64>,
     standing: Mutex<Standing>,
     /// What each gateway took, and when.
     taken: Mutex<HashMap<String, (String, Instant)>>,
     said: Mutex<BTreeMap<String, AtGateway>>,
     /// What each device was told.
     told: Mutex<HashMap<String, String>>,
-    /// When each device was last asked for a message.
+    /// When a device was last asked for a message in a room.
     asked: Mutex<HashMap<String, Instant>>,
+    /// What the last whole upkeep went by.
+    settled: Mutex<Option<(String, Instant)>>,
     /// In place of the canonicals.
     gateways: Mutex<Option<Vec<String>>>,
 }
@@ -291,20 +298,33 @@ impl RoomsHost {
         Ok(out)
     }
 
-    /// Bring the gateways and the others up to what the person wants now. One at a
-    /// time; asked for while it runs, it runs once more.
+    /// Bring the gateways and the others up to what the person wants now. One runs
+    /// at a time, and it is over for whoever asked once one that began after them
+    /// is: many who ask while one runs share the next.
     pub(crate) async fn waking_upkeep(&self) {
-        self.waking.again.store(true, Ordering::SeqCst);
-        if self.waking.running.swap(true, Ordering::SeqCst) {
+        let mine = self.waking.asked_for.fetch_add(1, Ordering::SeqCst) + 1;
+        let mut served = self.waking.served.lock().await;
+        if *served >= mine {
             return;
         }
-        while self.waking.again.swap(false, Ordering::SeqCst) {
-            match self.waking_once().await {
-                Ok(s) => *lock(&self.waking.standing) = s,
-                Err(e) => tracing::debug!(refusal = %e, "wake: what this device wants is not read now"),
-            }
+        let upto = self.waking.asked_for.load(Ordering::SeqCst);
+        match self.waking_once().await {
+            Ok(s) => *lock(&self.waking.standing) = s,
+            Err(e) => tracing::debug!(refusal = %e, "wake: what this device wants is not read now"),
         }
-        self.waking.running.store(false, Ordering::SeqCst);
+        *served = upto;
+    }
+
+    /// [`Self::waking_upkeep`] in a task of its own, waited for a little: whoever
+    /// asked may go away, and a gateway may not answer.
+    pub(crate) async fn waking_upkeep_soon(&self, wait: Duration) {
+        let host = self.clone();
+        let (done, over) = tokio::sync::oneshot::channel::<()>();
+        crate::workload::spawn_carried(async move {
+            host.waking_upkeep().await;
+            let _ = done.send(());
+        });
+        let _ = tokio::time::timeout(wait, over).await;
     }
 
     async fn waking_once(&self) -> Result<Standing, Refusal> {
@@ -328,11 +348,19 @@ impl RoomsHost {
             self.stop_being_woken().await?;
             return Ok(why);
         };
-        let mine = self.my_handles(&person, &s).await?;
-        let at = self.register(&reach, &s, &mine).await?;
-        if !at.is_empty() {
-            self.tell_handles(&at, &mine).await;
+        // It goes over every room: only where something it rests on changed.
+        let dir = self.engine.federation_directory();
+        let state = crate::shared_read::state_of(dir.as_ref()).await;
+        let gateways = self.gateways().await;
+        let by = format!("{state:?} {} {reach:?} {gateways:?} {:?}", s.revision, self.linked_nodes());
+        let settled = lock(&self.waking.settled).as_ref().is_some_and(|(b, when)| *b == by && when.elapsed() < SETTLED_FOR);
+        if settled && state.is_some() {
+            return Ok(Standing::Registered);
         }
+        let mine = self.my_handles(&person, &s).await?;
+        let at = self.register(&reach, &s, &mine, &gateways).await?;
+        let told = at.is_empty() || self.tell_handles(&at, &mine).await;
+        *lock(&self.waking.settled) = (told && !at.is_empty() && at.len() == gateways.len()).then(|| (by, Instant::now()));
         Ok(if at.is_empty() { Standing::Waiting } else { Standing::Registered })
     }
 
@@ -357,6 +385,7 @@ impl RoomsHost {
         }
         lock(&self.waking.taken).clear();
         lock(&self.waking.said).clear();
+        *lock(&self.waking.settled) = None;
         let asked = at.into_iter().map(|g| async move { (self.say_to_gateway(&g, &Say::Unregister { v: V }).await.is_err(), g) });
         let all = futures_util::future::join_all(asked).await;
         let left: BTreeSet<String> = all.iter().filter(|(failed, _)| *failed).map(|(_, g)| g.clone()).collect();
@@ -365,7 +394,7 @@ impl RoomsHost {
     }
 
     /// Register at every gateway; answers those that have it.
-    async fn register(&self, reach: &Reach, s: &Settings, mine: &[Mine]) -> Result<Vec<String>, Refusal> {
+    async fn register(&self, reach: &Reach, s: &Settings, mine: &[Mine], gateways: &[String]) -> Result<Vec<String>, Refusal> {
         let offset = super::notify::moment_offset(s);
         // An app on Android decides itself: it runs before anything is shown.
         let quiet = if reach.platform == Platform::Fcm { Vec::new() } else { quiet_times(s, now_ms() as i64, offset) };
@@ -380,7 +409,7 @@ impl RoomsHost {
         let digest = json!([reach, steady, s.dnd.repeat_calls, list]).to_string();
         let mut kept = self.registered_at().await?;
         let mut at = Vec::new();
-        for g in self.gateways().await {
+        for g in gateways.iter().cloned() {
             let fresh = lock(&self.waking.taken).get(&g).is_some_and(|(d, when)| *d == digest && when.elapsed() < RENEW_EVERY);
             if fresh {
                 at.push(g);
@@ -420,9 +449,11 @@ impl RoomsHost {
         Ok(())
     }
 
-    /// Tell each linked device its handles, where they changed.
-    async fn tell_handles(&self, gateways: &[String], mine: &[Mine]) {
-        let Some(mesh) = self.mesh() else { return };
+    /// Tell each linked device its handles, where they changed; whether all of
+    /// those took them.
+    async fn tell_handles(&self, gateways: &[String], mine: &[Mine]) -> bool {
+        let Some(mesh) = self.mesh() else { return false };
+        let mut every = true;
         let mut by: BTreeMap<&str, BTreeMap<String, String>> = BTreeMap::new();
         for m in mine {
             by.entry(&m.node).or_default().insert(m.room.clone(), b64(&m.handle));
@@ -445,7 +476,9 @@ impl RoomsHost {
             if took {
                 lock(&self.waking.told).insert(node.to_owned(), digest);
             }
+            every &= took;
         }
+        every
     }
 
     /// Take a word of another device ([`HANDLES_KIND`]).
@@ -511,7 +544,7 @@ impl RoomsHost {
             for node in host.others_in(&room).await {
                 let Ok(Some(t)) = host.handles_of(&node).await else { continue };
                 let Some(handle) = t.rooms.get(&room).cloned() else { continue };
-                if kind == Kind::Message && !host.may_ask_again(&node) {
+                if kind == Kind::Message && !host.may_ask_again(&format!("{node} {room}")) {
                     continue;
                 }
                 let h = host.clone();
@@ -520,13 +553,13 @@ impl RoomsHost {
         });
     }
 
-    fn may_ask_again(&self, node: &str) -> bool {
+    fn may_ask_again(&self, node_and_room: &str) -> bool {
         let mut asked = lock(&self.waking.asked);
         asked.retain(|_, t| t.elapsed() < MESSAGE_EVERY);
-        if asked.contains_key(node) {
+        if asked.contains_key(node_and_room) {
             return false;
         }
-        asked.insert(node.to_owned(), Instant::now());
+        asked.insert(node_and_room.to_owned(), Instant::now());
         true
     }
 

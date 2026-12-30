@@ -189,7 +189,7 @@ Folder mode 700, files mode 600, owned by the user the node runs as. The key id 
 off the file's name; the team and the app are the publisher's (`src/wake/senders.rs`).
 Another publisher sets `notify.apns_team_id` and `notify.apns_topic`.
 
-The node tries each key at once and says so in its log: `wake: Apple takes this node's
+The node tries each key at once and once a day, and says so in its log: `wake: Apple takes this node's
 key`, `wake: Google takes this node's key`, or why not. `wake: this node is a gateway`
 gives how many phones are registered. The registrations lie in `phones/` beside
 `secrets/`; if they are lost, each phone registers again by itself.

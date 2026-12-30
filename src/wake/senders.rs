@@ -47,6 +47,9 @@ pub const APNS_TITLE_KEY: &str = "push_wake_title";
 pub const APNS_BODY_KEY: &str = "push_wake_body";
 /// So often the folder is looked at again.
 const LOOK_EVERY: Duration = Duration::from_secs(60);
+/// So often a key that did not change is tried again: one that was withdrawn would
+/// otherwise be noticed only by the first phone that is not woken.
+const CHECK_EVERY: Duration = Duration::from_secs(24 * 3_600);
 /// The longest endpoint of the open standard taken.
 pub const MAX_ENDPOINT: usize = 1_000;
 
@@ -468,6 +471,7 @@ impl Services {
             if let Some(s) = weak.upgrade() {
                 s.keys().check(&s.http).await;
             }
+            let mut checked = Instant::now();
             loop {
                 tokio::time::sleep(LOOK_EVERY).await;
                 let Some(s) = weak.upgrade() else { return };
@@ -478,6 +482,10 @@ impl Services {
                     tracing::info!(apple = k.apns.is_some(), google = k.fcm.is_some(), open = k.vapid.is_some(), "wake: the key files changed and were read again");
                     *s.keys.write().unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::clone(&k);
                     k.check(&s.http).await;
+                    checked = Instant::now();
+                } else if checked.elapsed() >= CHECK_EVERY {
+                    s.keys().check(&s.http).await;
+                    checked = Instant::now();
                 }
             }
         });
