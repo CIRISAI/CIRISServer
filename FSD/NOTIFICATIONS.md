@@ -106,8 +106,8 @@ sound. An app that finds no `tell` does what it does today.
 - `message { room, person, at_ms, tell }`: a message or a file in a chat. `room` is
   the id the chat has in the list; `person` is null where this device does not know
   yet whose key it is. It never says what the message holds.
-- `request { person, tell }`: somebody asks to be a contact.
-- `invitation { room, person, tell }`: somebody invites into a room; the setting is
+- `request { person, waiting, tell }`: somebody asks to be a contact.
+- `invitation { room, person, waiting, tell }`: somebody invites into a room; the setting is
   the one of `requests`. `person` is null until it is proven that the invitation is
   from them: a claim could put any name on a locked phone. The same invitation sent
   again is no event.
@@ -115,7 +115,9 @@ sound. An app that finds no `tell` does what it does today.
 
 No event for a person's own words from another of their devices, for somebody they
 block, for edits and withdrawals, and for what was written before this device was in
-the chat. Many at once are one event for each writer and chat. Rings stay on
+the chat. Many at once are one event for each writer and chat. `request` and `invitation`
+come at most every 5 seconds, each about the newest, with `waiting`, how many wait.
+Rings stay on
 `GET /v1/calls/events`.
 
 ## 4. Who may wake
@@ -215,7 +217,36 @@ Until step 4 a call to a closed phone is a notification and not a ring. The scre
 says so. A ring lasts 45 seconds; whether a woken phone is up in time to answer has
 to be measured on real phones in step 2.
 
-## 9. Who builds what
+## 9. However many ask
+
+Contact requests and invitations are the one door open to everybody who has a
+person's code (the owner, 2026-12-30: thousands or millions must be "just a number
+and some options to address"). Until 0.7.11 the node read one page of 512 rows
+addressed to the person, in the order of their ids: beyond that, which requests
+were seen was chance, and whether a contact had added the person back was read from
+the same page. Now (`src/rooms/asked.rs`, named by `contacts:requests_paged`):
+
+- Every request is read once and kept in the order it came to this device. The date
+  a sender states changes nothing.
+- `GET /v1/contacts/requests?limit=&before=` gives a page, the newest first: entries
+  with a `cursor`, `total`, `ignored_total`, and `next`, the cursor of the next page.
+  `&ignored=true` gives a page of the ignored ones. `limit` is 1 to 200. Without a
+  query the newest 100 of both.
+- `POST /v1/contacts/requests/ignore-all { up_to }` puts away everything up to a
+  cursor, answers `{ ignored, total, ignored_total }`; one that comes later is not
+  put away unseen. `DELETE` brings them back; what was ignored by itself stays so.
+- `GET`/`PUT /v1/contacts/requests/settings { who_may_ask: anyone | nobody }`, for
+  this device. With `nobody` none is shown or told and the sender learns nothing.
+  They still reach the store; a refusal at the door would be Edge's and Persist's.
+- `GET /v1/self/invites?limit=&before=` the same way. At most 100 invitations are
+  kept from people who are no contacts, and at most 5 that carry a contact's name
+  without its being proven. Further ones are not kept, only counted in the log.
+  With `nobody`, only those proven to be from a contact are shown.
+
+What fills the store is bounded by Edge (`mesh/strangers.rs`): 16 MiB on a phone,
+64 MiB on a home computer, an eighth of it a day.
+
+## 10. Who builds what
 
 - **Server**: settings, rule, events, handles, gateway, the three senders.
 - **Client**, once for every app: the screen, the sounds, the Android push service,

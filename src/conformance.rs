@@ -712,6 +712,8 @@ pub async fn declared(engine: &Arc<Engine>) -> DeclaredConformance {
                 crate::owner_requests::FEATURE_AGENT.to_owned(),
                 // How this device tells of messages and calls, decided here.
                 crate::notifications::FEATURE.to_owned(),
+                // However many ask to be a contact: pages and a number.
+                crate::contacts_chat::FEATURE_REQUESTS_PAGED.to_owned(),
             ];
             // 0.7.4: the routes this node does not serve reach its folded
             // agent through it (`crate::proxy::BrainProxy`).

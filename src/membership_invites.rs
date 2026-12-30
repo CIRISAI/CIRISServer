@@ -12,13 +12,16 @@
 //! | `GET /v1/self/device-rows` | the signed rows introducing the person's device here; replaces rev 6/7's per-person stand-in for the binding key each device's occurrence row carries |
 #![allow(clippy::result_large_err)]
 
-use axum::extract::{Path, State};
+use std::collections::BTreeMap;
+
+use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::{Json, Router};
 
 use crate::auth::gate::CapabilityVerb;
 use crate::contacts_chat::{require_owner, require_verb, ChatState};
+use crate::rooms::asked::{page, Came, Place, Wanted, WhoMayAsk};
 use crate::rooms::Writer;
 
 /// How long an invitation stands, days (the client's default display).
@@ -74,7 +77,13 @@ fn rfc3339(ms: u64) -> String {
         .to_rfc3339()
 }
 
-async fn inbox(State(st): State<ChatState>, headers: HeaderMap) -> Response {
+/// `GET /v1/self/invites?limit=&before=`: a page of them, the newest arrival
+/// first, with their number (`total`) and the cursor of the next page (`next`).
+async fn inbox(State(st): State<ChatState>, headers: HeaderMap, Query(q): Query<BTreeMap<String, String>>) -> Response {
+    let wanted = match Wanted::of(&q) {
+        Ok(w) => w,
+        Err(why) => return refuse(StatusCode::BAD_REQUEST, "membership.bad_page", "That page can't be read.", why.to_owned()),
+    };
     // A read: it wakes the mail loop, never runs or waits for a mail pass,
     // and opens NO PEN (owner's phone, 2026-12-21: the inbox took 5 to 26 s;
     // the agent's measurement, 12-22: opening the owner's key was about 0.7 s
@@ -104,36 +113,69 @@ async fn inbox(State(st): State<ChatState>, headers: HeaderMap) -> Response {
         owner
     };
     // Worked out once for everybody who asks now (`crate::shared_read`).
-    st.list_once(&owner, "self/invites", "", |st, owner| async move { invites_held(&st, &owner).await }).await
+    st.list_once(&owner, "self/invites", &format!("{wanted:?}"), move |st, owner| async move { invites_held(&st, &owner, wanted).await })
+        .await
 }
 
-async fn invites_held(st: &ChatState, owner: &crate::contacts_chat::Owner) -> Response {
-    let invites = match invites_listed(st, owner).await {
+async fn invites_held(st: &ChatState, owner: &crate::contacts_chat::Owner, wanted: Wanted) -> Response {
+    let l = match invites_listed(st, owner, wanted).await {
         Ok(l) => l,
         Err(r) => return refuse(StatusCode::SERVICE_UNAVAILABLE, r.reason, "The inbox is not readable.", r.detail),
     };
     Json(serde_json::json!({
         "invitee_key_id": owner.key_id,
-        "invites": invites,
-        "contact_requests": crate::contacts_chat::contact_requests_of(st, owner).await.unwrap_or_default(),
+        "invites": l.invites,
+        "total": l.total,
+        "next": l.next,
+        "contact_requests": crate::contacts_chat::newest_requests(st, owner).await.unwrap_or_default(),
     }))
     .into_response()
+}
+
+/// A page of the invitations.
+pub(crate) struct Listed {
+    pub(crate) invites: Vec<serde_json::Value>,
+    /// How many wait in all.
+    pub(crate) total: usize,
+    /// The cursor of the next page, where there is one.
+    pub(crate) next: Option<String>,
+}
+
+/// When it first came here, and which.
+pub(crate) fn place_of(i: &crate::rooms::Invitation) -> Place {
+    Place { came: Came { ms: i.received_at_ms, n: 0 }, row: crate::rooms::row_of_hex(&i.proposal_row).map_or([0; 32], |r| r.0) }
 }
 
 /// The invitations that wait for `owner`, as the inbox shows them.
 pub(crate) async fn invites_listed(
     st: &ChatState,
     owner: &crate::contacts_chat::Owner,
-) -> Result<Vec<serde_json::Value>, crate::rooms::Refusal> {
+    wanted: Wanted,
+) -> Result<Listed, crate::rooms::Refusal> {
     // 0.7.8: one that is over is not shown (it was, and could be accepted).
     st.rooms.drop_dead_invitations().await;
-    let held = st.rooms.invitations().await?;
+    let mut all = st.rooms.invitations().await?;
+    // Who takes no requests for now is shown those of their contacts alone.
+    if st.rooms.who_may_ask(&owner.key_id).await? == WhoMayAsk::Nobody {
+        let mine = st.rooms.contact_ids().await?;
+        let mut from_mine = Vec::new();
+        for i in all {
+            let by_contact = i.inviter_person.as_ref().or(i.pair_with.as_ref()).is_some_and(|p| mine.contains(p));
+            if by_contact && st.rooms.inviter_proven_lately(&i).await.told() == Some(true) {
+                from_mine.push(i);
+            }
+        }
+        all = from_mine;
+    }
+    all.sort_unstable_by_key(|i| std::cmp::Reverse(place_of(i)));
+    let (held, more) = page(&all, wanted.before, wanted.limit, place_of);
+    let next = held.last().filter(|_| more).map(|i| place_of(i).to_string());
     // Which of them can become the chat with their person at all, by the one
     // rule (`rooms::one_chat::may_accept`). Until 0.7.7 this compared the room
     // with the one remembered, so the invitation of somebody who had started
     // over, which IS the way back to them, was marked as overtaken.
     let mut overtaken = std::collections::HashSet::new();
-    for i in &held {
+    for i in held {
         let Some(o) = i.pair_with.as_deref() else { continue };
         let Ok(pair) = st.rooms.pair_weighed(&owner.key_id, o).await else { continue };
         if st.rooms.may_accept(&pair, i).await.is_overtaken() {
@@ -144,7 +186,7 @@ pub(crate) async fn invites_listed(
     // `expires_at`; when the row is not held, the latest it can be (the
     // proposal lifetime from arrival).
     let mut closes = std::collections::HashMap::new();
-    for i in &held {
+    for i in held {
         let at = match st.rooms.proposal_expiry_ms(&i.proposal_row).await {
             Some(ms) => ms,
             None => i.received_at_ms + crate::rooms::PROPOSAL_TTL_MS,
@@ -153,11 +195,11 @@ pub(crate) async fn invites_listed(
     }
     // The claim is proven first (`RoomsHost::inviter_proven`).
     let mut proven = std::collections::HashMap::new();
-    for i in &held {
+    for i in held {
         proven.insert(i.room.clone(), st.rooms.inviter_proven_lately(i).await.told());
     }
     let is_proven = |room: &str| proven.get(room).copied().flatten();
-    Ok(held
+    let invites = held
         .iter()
         .map(|i| {
             serde_json::json!({
@@ -186,9 +228,11 @@ pub(crate) async fn invites_listed(
                 "proposer_key_id": i.inviter,
                 "proposed_at": rfc3339(i.received_at_ms),
                 "expires_at": closes.get(&i.room).copied().map(rfc3339),
+                "cursor": place_of(i).to_string(),
             })
         })
-        .collect())
+        .collect();
+    Ok(Listed { invites, total: all.len(), next })
 }
 
 async fn answer(st: ChatState, headers: HeaderMap, room: String, accept: bool) -> Response {

@@ -8,14 +8,16 @@
 //! `GET /v1/self/notifications/events`: the stream of what comes in, each with
 //! `tell` (what this device does with it, section 3): `message {room, person,
 //! at_ms, tell}`, `request {person, tell}` (somebody asks to be a contact) and
-//! `invitation {room, person, tell}`. It says that there is something and where,
-//! never what. Rings are on `GET /v1/calls/events`. A stream that
+//! `invitation {room, person, tell}`, both with `waiting`, how many wait, and at
+//! most one of each in [`ASKS_EVERY`]: a flood is a number. It says that there is
+//! something and where, never what. Rings are on `GET /v1/calls/events`. A stream that
 //! breaks loses only the prompt: the lists hold everything.
 
-use std::collections::BTreeMap;
+use std::time::Duration;
 
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
+use axum::response::sse::Event as SseEvent;
 use axum::response::{IntoResponse, Response};
 use axum::{Json, Router};
 use serde_json::json;
@@ -23,6 +25,7 @@ use serde_json::json;
 use crate::auth::refusal::{refuse_detail, refuse_with};
 use crate::contacts_chat::{require_owner, ChatState, Owner};
 use crate::notifications::{Event as Came, Settings, What};
+use crate::rooms::asked::{Place, Wanted};
 use crate::rooms::notify::{moment, Changed, News};
 
 /// The document, and whether do not disturb is on at this moment.
@@ -99,91 +102,146 @@ async fn tell(st: &ChatState, owner: &str, what: What, person: Option<&str>, roo
     }
 }
 
-/// Somebody asks for something: to be a contact, or to come into a room.
-struct Asks {
-    ty: &'static str,
-    room: Option<String>,
+/// The least time between two events of the same kind about somebody asking.
+const ASKS_EVERY: Duration = Duration::from_secs(5);
+
+/// The newest that asks for something, and how many wait.
+struct Newest {
+    place: Place,
     /// Who asks. An invitation claims its person until that is proven, and a
     /// claim is not shown: anybody could put any name on a locked phone.
     person: Option<String>,
+    room: Option<String>,
+    waiting: usize,
 }
 
-/// What waits for `owner`'s answer, each by its own name; none where the lists
-/// do not read now.
-async fn asks(st: &ChatState, owner: &Owner) -> Option<BTreeMap<String, Asks>> {
+/// What a look found: the newest that is shown, and the newest of all that came,
+/// shown or not. What came while the person took none is old when they take them
+/// again.
+type Found = (Option<Newest>, Option<Place>);
+
+/// The contact requests; `Err` where the list does not read now.
+async fn newest_request(st: &ChatState, owner: &Owner) -> Result<Found, ()> {
+    let came = st.rooms.asked(&owner.key_id).await.map_err(|_| ())?.first().map(|a| a.place);
+    let (pending, _) = crate::contacts_chat::requests_split(st, owner).await.map_err(|_| ())?;
+    let shown = pending.first().map(|a| Newest { place: a.place, person: Some(a.who.to_string()), room: None, waiting: pending.len() });
+    Ok((shown, came))
+}
+
+/// The invitations that can still be accepted.
+async fn newest_invitation(st: &ChatState, owner: &Owner) -> Result<Found, ()> {
+    let came = st.rooms.invitations().await.map_err(|_| ())?.iter().map(crate::membership_invites::place_of).max();
+    let few = Wanted { limit: 5, before: None };
+    let l = crate::membership_invites::invites_listed(st, owner, few).await.map_err(|_| ())?;
     let text = |e: &serde_json::Value, k: &str| e[k].as_str().map(str::to_owned);
-    let mut out = BTreeMap::new();
-    for e in crate::contacts_chat::contact_requests_of(st, owner).await.ok()? {
-        if let Some(row) = text(&e, "grant_attestation_id") {
-            out.insert(row, Asks { ty: "request", room: None, person: text(&e, "requester_key_id") });
+    let shown = l.invites.iter().find(|e| e["superseded"] != json!(true)).and_then(|e| {
+        Some(Newest {
+            place: text(e, "cursor")?.parse().ok()?,
+            person: text(e, "inviter_person"),
+            room: text(e, "group_id"),
+            waiting: l.total,
+        })
+    });
+    Ok((shown, came))
+}
+
+/// One reader of the stream.
+struct Reader {
+    st: ChatState,
+    owner: Owner,
+    news: tokio::sync::broadcast::Receiver<News>,
+    /// The newest request and the newest invitation looked at.
+    told: [Option<Place>; 2],
+    /// Whether that was read: until then what is found is old.
+    began: [bool; 2],
+    /// Not before then is anything told about somebody asking.
+    not_before: tokio::time::Instant,
+    /// Something came meanwhile.
+    owed: bool,
+}
+
+fn event(ty: &str, mut v: serde_json::Value, tell: serde_json::Value) -> SseEvent {
+    v["type"] = json!(ty);
+    if !tell.is_null() {
+        v["tell"] = tell;
+    }
+    SseEvent::default().event(ty).data(v.to_string())
+}
+
+impl Reader {
+    /// Look who asks, and say what is new since the last look.
+    async fn look(&mut self) -> Vec<SseEvent> {
+        let mut out = Vec::new();
+        for (n, ty) in ["request", "invitation"].into_iter().enumerate() {
+            let found = if n == 0 { newest_request(&self.st, &self.owner).await } else { newest_invitation(&self.st, &self.owner).await };
+            let Ok((shown, came)) = found else {
+                self.owed = true;
+                continue;
+            };
+            let first = !std::mem::replace(&mut self.began[n], true);
+            let before = self.told[n];
+            self.told[n] = before.max(came).max(shown.as_ref().map(|a| a.place));
+            let Some(a) = shown.filter(|a| !first && before.is_none_or(|t| a.place > t)) else { continue };
+            let tell = tell(&self.st, &self.owner.key_id, What::Request, a.person.as_deref(), "", false).await;
+            let mut v = json!({ "person": a.person, "waiting": a.waiting });
+            if let Some(room) = a.room {
+                v["room"] = json!(room);
+            }
+            out.push(event(ty, v, tell));
+        }
+        out
+    }
+
+    /// What is to be said next; none when the node hears nothing any more.
+    async fn next(&mut self) -> Option<Vec<SseEvent>> {
+        use tokio::sync::broadcast::error::RecvError;
+        loop {
+            let came = tokio::select! {
+                came = self.news.recv() => came,
+                () = tokio::time::sleep_until(self.not_before), if self.owed => Ok(News::Asked),
+            };
+            match came {
+                Ok(News::Message { owner, room, person, at_ms, group }) if owner == self.owner.key_id => {
+                    // Under the one chat with somebody, whichever room it lies in.
+                    let shown = self.st.rooms.shown_as(&room).await;
+                    let tell = tell(&self.st, &owner, What::Message, person.as_deref(), &shown, group).await;
+                    return Some(vec![event("message", json!({ "room": shown, "person": person, "at_ms": at_ms }), tell)]);
+                }
+                Ok(News::Message { .. }) => {}
+                Ok(News::Asked) if tokio::time::Instant::now() < self.not_before => self.owed = true,
+                Ok(News::Asked) => {
+                    self.owed = false;
+                    self.not_before = tokio::time::Instant::now() + ASKS_EVERY;
+                    let said = self.look().await;
+                    if !said.is_empty() {
+                        return Some(said);
+                    }
+                }
+                // More came than this reader took: the lists hold it.
+                Err(RecvError::Lagged(_)) => return Some(vec![SseEvent::default().event("resync").data(r#"{"type":"resync"}"#)]),
+                Err(RecvError::Closed) => return None,
+            }
         }
     }
-    for e in crate::membership_invites::invites_listed(st, owner).await.ok()? {
-        if e["superseded"] == json!(true) {
-            continue;
-        }
-        // The same invitation sent again keeps the time it first came.
-        if let (Some(room), Some(at)) = (text(&e, "group_id"), text(&e, "proposed_at")) {
-            out.insert(format!("{room} {at}"), Asks { ty: "invitation", room: Some(room), person: text(&e, "inviter_person") });
-        }
-    }
-    Some(out)
 }
 
 async fn events(State(st): State<ChatState>, headers: HeaderMap) -> Response {
-    use axum::response::sse::{Event, KeepAlive, Sse};
+    use axum::response::sse::{KeepAlive, Sse};
     use futures_util::StreamExt;
-    use tokio::sync::broadcast::error::RecvError;
     let owner = match require_owner(&st, &headers).await {
         Ok(o) => o,
         Err(r) => return r,
     };
     // Listened for before what waits is read, so nothing falls between.
     let news = st.rooms.news();
-    let known = asks(&st, &owner).await;
-    let said = |ty: &str, mut v: serde_json::Value, tell: serde_json::Value| {
-        v["type"] = json!(ty);
-        if !tell.is_null() {
-            v["tell"] = tell;
-        }
-        Event::default().event(ty).data(v.to_string())
-    };
-    let live = futures_util::stream::unfold((news, known, st, owner), move |(mut news, mut known, st, owner)| async move {
-        let mut out = Vec::new();
-        match news.recv().await {
-            Ok(News::Message { owner: of, room, person, at_ms, group }) if of == owner.key_id => {
-                // Under the one chat with somebody, whichever room it lies in.
-                let shown = st.rooms.shown_as(&room).await;
-                let tell = tell(&st, &of, What::Message, person.as_deref(), &shown, group).await;
-                out.push(said("message", json!({ "room": shown, "person": person, "at_ms": at_ms }), tell));
-            }
-            Ok(News::Message { .. }) => {}
-            Ok(News::Asked) => {
-                if let Some(now) = asks(&st, &owner).await {
-                    // The first reading that succeeds only says what is old.
-                    if let Some(old) = &known {
-                        for (_, a) in now.iter().filter(|(k, _)| !old.contains_key(*k)) {
-                            let tell = tell(&st, &owner.key_id, What::Request, a.person.as_deref(), "", false).await;
-                            let mut v = json!({ "person": a.person });
-                            if let Some(room) = &a.room {
-                                v["room"] = json!(room);
-                            }
-                            out.push(said(a.ty, v, tell));
-                        }
-                    }
-                    known = Some(now);
-                }
-            }
-            // More came than this reader took: the lists hold it.
-            Err(RecvError::Lagged(_)) => out.push(Event::default().event("resync").data("{}")),
-            Err(RecvError::Closed) => return None,
-        }
-        Some((futures_util::stream::iter(out), (news, known, st, owner)))
-    })
-    .flatten()
-    .take_until(Box::pin(crate::node_control::stopping()));
-    Sse::new(live.map(Ok::<Event, std::convert::Infallible>))
-        .keep_alive(KeepAlive::new().interval(std::time::Duration::from_secs(15)))
+    let mut reader =
+        Reader { st, owner, news, told: [None; 2], began: [false; 2], not_before: tokio::time::Instant::now(), owed: false };
+    let _ = reader.look().await;
+    let live = futures_util::stream::unfold(reader, |mut reader| async move { reader.next().await.map(|said| (futures_util::stream::iter(said), reader)) })
+        .flatten()
+        .take_until(Box::pin(crate::node_control::stopping()));
+    Sse::new(live.map(Ok::<SseEvent, std::convert::Infallible>))
+        .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
         .into_response()
 }
 

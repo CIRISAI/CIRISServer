@@ -315,6 +315,7 @@ mod held;
 mod pass_steps;
 // 0.7.11: a person's other devices and their contacts' learn where each is.
 mod addresses;
+pub(crate) mod asked;
 pub(crate) use addresses::{AddressesHandler, ADDRESSES_KIND};
 // 0.7.11: when a contact that could not be reached is dialled again (#1152).
 pub(crate) mod redial;
@@ -1861,6 +1862,8 @@ pub struct RoomsHost {
     notify: Arc<notify::Kept>,
     /// Who hears of what comes in.
     teller: Arc<notify::Teller>,
+    /// Who addressed a binding to the person of this device.
+    asked: Arc<tokio::sync::Mutex<BTreeMap<String, asked::Index>>>,
     /// Whether a public room may be founded, invited into or joined here:
     /// `false` on every node ([`Self::public_rooms_for_tests`]).
     public_rooms: Arc<std::sync::atomic::AtomicBool>,
@@ -2341,50 +2344,8 @@ impl RoomsHost {
     /// # Errors
     /// The store's.
     pub async fn inbound_contact_bindings(&self, owner: &str) -> Result<Vec<(String, String, String, u64)>, Refusal> {
-        let dir = self.engine.federation_directory();
-        let ids = dir.edition2_rows_addressed_to(owner, None, 512).await.map_err(store)?;
-        // requester -> [(binding, node, asserted_at)]
-        let mut by: BTreeMap<String, Vec<(RowId, String, u64)>> = BTreeMap::new();
-        // The bindings a held withdrawal or recant names.
-        let mut ended: BTreeSet<RowId> = BTreeSet::new();
-        for id in ids {
-            let Some(st) = first_statement(&self.engine, &id).await? else { continue };
-            let Ok(r) = rows::decode_statement(&st) else { continue };
-            if !r.family.starts_with("ownership:") {
-                continue;
-            }
-            // An end of a binding (its withdrawal or recant) carries the
-            // binding's `for_key_id` too: it is no binding.
-            if matches!(r.row_type.as_str(), "withdraws" | "recants") {
-                ended.extend(ref_of(&r.payload, "target"));
-                continue;
-            }
-            if text_of(&r.payload, "for_key_id").as_deref() != Some(owner) {
-                continue;
-            }
-            // The person who signed it: the stated author, else the issuer
-            // (the node's own voice of the same row names the node as `iss`).
-            let requester = r.author.clone().unwrap_or_else(|| r.iss.clone());
-            if requester == owner || requester == r.sub {
-                continue;
-            }
-            by.entry(requester).or_default().push((id, r.sub.clone(), r.asserted_at_ms));
-        }
-        let mut out = Vec::with_capacity(by.len());
-        for (who, mut bindings) in by {
-            match crate::shared_read::contacts_of(dir.as_ref(), &who).await {
-                Ok(live) => {
-                    let live: BTreeSet<RowId> = live.iter().filter(|c| c.contact == owner).map(|c| c.binding).collect();
-                    bindings.retain(|(id, ..)| live.contains(id) || !ended.contains(id));
-                }
-                Err(e) => tracing::debug!(requester = %who, error = %e,
-                    "rooms: a requester's bindings cannot be read as live or ended yet; listed as written"),
-            }
-            if let Some((id, node, at)) = bindings.into_iter().max_by_key(|(_, _, at)| *at) {
-                out.push((who, node, row_hex(&id), at));
-            }
-        }
-        Ok(out)
+        let asked = self.asked(owner).await?;
+        Ok(asked.iter().map(|a| (a.who.to_string(), a.node.to_string(), a.row(), a.at_ms)).collect())
     }
 
     /// Name one node to edge as needed. `Some(false)`: no usable route is held
@@ -3491,6 +3452,7 @@ impl RoomsHost {
             names_dirty: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             notify: Arc::default(),
             teller: Arc::default(),
+            asked: Arc::default(),
             public_rooms: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             rooms_changed: Arc::new(tokio::sync::Notify::new()),
             own_named_ms: Arc::default(),
@@ -7560,6 +7522,10 @@ impl RoomsHost {
         {
             let declined = voices.declined_inviter(&room).await.map_err(store)?.is_some_and(|d| d == inviter);
             return Ok(Shown::No(if declined { reason::IN_DECLINED_BEFORE } else { reason::IN_ANSWERED_BEFORE }));
+        }
+        let says = text_of(v, "pair_with").or_else(|| text_of(v, "inviter_person"));
+        if !self.has_room_for_an_invitation(&room, says.as_deref()).await? {
+            return Ok(Shown::No(reason::IN_TOO_MANY));
         }
         // The same invitation again (the sender's later send of it) keeps the
         // time it first came: the list shows one invitation, not a newer one.

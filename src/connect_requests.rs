@@ -179,6 +179,8 @@ pub mod reason {
     pub const IN_NOT_READABLE: &str = "connect.in_not_readable";
     /// In, not shown: its proposal names another person.
     pub const IN_FOR_SOMEONE_ELSE: &str = "connect.in_for_someone_else";
+    /// In, not kept: more wait here than are kept (0.7.12).
+    pub const IN_TOO_MANY: &str = "connect.in_too_many";
     /// In, not shown: this node's store did not take it.
     pub const IN_NOT_SAVED: &str = "connect.in_not_saved";
 }
@@ -209,6 +211,7 @@ pub const REASONS: &[(&str, &str)] = &[
     ("connect.in_waits_on_details", "This device is waiting for more details about this person before you can answer."),
     ("connect.in_not_readable", "An invitation arrived that this device couldn't read."),
     ("connect.in_for_someone_else", "An invitation arrived that was made for someone else."),
+    ("connect.in_too_many", "Too many invitations are waiting here. New ones from people you don't know aren't kept for now."),
     ("connect.in_not_saved", "An invitation arrived, but this device couldn't save it."),
 ];
 
@@ -2388,7 +2391,7 @@ mod tests {
         let all = [
             LOOKING, NOBODY_TO_ASK, KEY_NOT_FOUND, ROWS_NOT_KEPT, NO_ANSWER, NOT_CONNECTED, NO_ROUTE_YET, BUSY_THERE,
             DEVICE_NOT_READY, CANNOT_SIGN, DEVICE_ON_HOLD, GETTING_CHATS, SOMEONE_UNPROVEN, CANCELLED, CONTACT_REMOVED, BLOCKED, ID_UNREADABLE, IN_BLOCKED,
-            IN_IGNORED, IN_DECLINED_BEFORE, IN_ANSWERED_BEFORE, IN_WAITS_ON_DETAILS, IN_NOT_READABLE, IN_FOR_SOMEONE_ELSE,
+            IN_IGNORED, IN_DECLINED_BEFORE, IN_ANSWERED_BEFORE, IN_WAITS_ON_DETAILS, IN_NOT_READABLE, IN_FOR_SOMEONE_ELSE, IN_TOO_MANY,
             IN_NOT_SAVED,
         ];
         for id in all {

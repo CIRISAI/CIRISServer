@@ -116,10 +116,10 @@
 //! membership in a cohort, and that is the whole point of the tier.
 
 use crate::attestation_reads::AllAttestations as _;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::{Json, Router};
@@ -132,6 +132,7 @@ use crate::gone::persist::prelude::{CallerScope, Engine};
 use crate::auth::refusal::refuse;
 use crate::auth::roles::{Permission, UserRole};
 use crate::auth::session::{resolve_bearer, SessionCaller};
+use crate::rooms::asked::{page, split, Asked, Wanted, WhoMayAsk, NEWEST};
 
 // ─── Vocabulary ─────────────────────────────────────────────────────────────
 
@@ -484,36 +485,22 @@ pub(crate) async fn contact_persons(
 }
 
 
+/// The word in `features` that says: contact requests and invitations are given
+/// in pages with their true number, all can be put away at once, and the person
+/// can take none for now.
+pub const FEATURE_REQUESTS_PAGED: &str = "contacts:requests_paged";
+
 /// **0.6 contact requests** (FSD/MEMBERSHIP_INVITES.md §8 on the 0.6 rows):
 /// the people who addressed an owner binding to this owner and are not yet
-/// this owner's contacts. Accepting is adding the person back
+/// this owner's contacts, split into (pending, ignored) (CIRISServer#1060), the
+/// newest arrival at this device first. Accepting is adding the person back
 /// (`POST /v1/contacts {key_id: <their fedID>}`), which clears the entry.
-/// A request the owner ignored on this device is left out here
-/// ([`contact_requests_split_of`] lists it).
-pub(crate) async fn contact_requests_of(st: &ChatState, owner: &Owner) -> Result<Vec<serde_json::Value>, String> {
-    contact_requests_split_of(st, owner).await.map(|(pending, _)| pending)
-}
-
-/// Every unanswered request, split into (pending, ignored) (CIRISServer#1060).
-/// A pending entry carries `accept` and `ignore`, the answers this node
-/// keeps; an ignored one carries its `ignore_id` (the request's
-/// `grant_attestation_id`; the ignore is a mark kept on this device, not a
-/// row) and `unignore`. A NEW binding from the same person is a new request:
-/// an ignore answers one request.
-pub(crate) async fn contact_requests_split_of(
-    st: &ChatState,
-    owner: &Owner,
-) -> Result<(Vec<serde_json::Value>, Vec<serde_json::Value>), String> {
-    let inbound = st.rooms.inbound_contact_bindings(&owner.key_id).await.map_err(|e| e.to_string())?;
-    let ignores = st.rooms.contact_request_ignores(&owner.key_id).await.map_err(|e| e.to_string())?;
-    let dir = st.engine.federation_directory();
-    let mine: std::collections::BTreeSet<String> =
-        ciris_persist::federation::edition2::contact::list_dial_hints(dir.as_ref())
-            .await
-            .map_err(|e| e.to_string())?
-            .into_iter()
-            .filter_map(|h| h.identity)
-            .collect();
+/// An ignore answers one request: a NEW binding from the same person is a new
+/// one. Where the person takes no requests for now none is pending.
+pub(crate) async fn requests_split(st: &ChatState, owner: &Owner) -> Result<(Vec<Asked>, Vec<Asked>), String> {
+    let all = st.rooms.asked(&owner.key_id).await.map_err(|e| e.to_string())?;
+    let ignored = st.rooms.ignored(&owner.key_id).await.map_err(|e| e.to_string())?;
+    let mine = st.rooms.contact_ids().await.map_err(|e| e.to_string())?;
     // A person this node refuses (a block with `"refuse": true`) is shown
     // nothing, whatever its kind (CIRISServer#1023, CC 3.4). Persist's door
     // takes no new request from them (63.3.1, `taken_anyway`), but a binding
@@ -521,47 +508,58 @@ pub(crate) async fn contact_requests_split_of(
     // and it would otherwise be listed here as a request. Nothing tells the
     // sender. After an unblock it is listed again.
     let refused = crate::peer_block::refused_here(&st.engine).await;
-    let (mut pending, mut ignored) = (Vec::new(), Vec::new());
-    for (who, node, row, at) in inbound
-        .into_iter()
-        .filter(|(who, ..)| !mine.contains(who))
-        .filter(|(who, node, ..)| !refused.contains(who) && !refused.contains(node))
-    {
-        let path = format!("/v1/contacts/requests/{row}/ignore");
-        let mut entry = serde_json::json!({
-            "kind": "contact",
-            "requester_key_id": who,
-            "requester_label": serde_json::Value::Null,
-            "requester_node_key_id": node,
-            "grant_attestation_id": row,
-            "granted_by_key_id": who,
-            "granted_to_key_id": owner.key_id,
-            "requested_at": chrono::DateTime::from_timestamp_millis(i64::try_from(at).unwrap_or(0))
-                .map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)),
-            "accept": {"method": "POST", "path": "/v1/contacts", "body": {"key_id": who}},
-        });
-        if let Some(o) = entry.as_object_mut() {
-            if ignores.contains_key(&row) {
-                o.insert("ignore_id".into(), serde_json::json!(row));
-                o.insert("unignore".into(), serde_json::json!({"method": "DELETE", "path": path}));
-            } else {
-                o.insert("ignore".into(), serde_json::json!({"method": "POST", "path": path}));
-            }
-        }
-        if ignores.contains_key(&row) {
-            ignored.push(entry);
-        } else {
-            pending.push(entry);
-        }
+    let shown = |a: &Asked| !mine.contains(&*a.who) && !refused.contains(&*a.who) && !refused.contains(&*a.node);
+    let (mut pending, ignored) = split(&all, shown, &ignored);
+    if st.rooms.who_may_ask(&owner.key_id).await.map_err(|e| e.to_string())? == WhoMayAsk::Nobody {
+        pending.clear();
     }
     Ok((pending, ignored))
 }
 
+/// One request as the list gives it. A pending entry carries `accept` and
+/// `ignore`, the answers this node keeps; an ignored one its `ignore_id` (the
+/// request's `grant_attestation_id`; the ignore is a mark kept on this device,
+/// not a row) and `unignore`. `cursor` is its place in the list.
+fn request_entry(owner: &Owner, a: &Asked, ignored: bool) -> serde_json::Value {
+    let (row, who) = (a.row(), &*a.who);
+    let path = format!("/v1/contacts/requests/{row}/ignore");
+    let mut entry = serde_json::json!({
+        "kind": "contact",
+        "requester_key_id": who,
+        "requester_label": serde_json::Value::Null,
+        "requester_node_key_id": &*a.node,
+        "grant_attestation_id": row,
+        "granted_by_key_id": who,
+        "granted_to_key_id": owner.key_id,
+        "requested_at": chrono::DateTime::from_timestamp_millis(i64::try_from(a.at_ms).unwrap_or(0))
+            .map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)),
+        "accept": {"method": "POST", "path": "/v1/contacts", "body": {"key_id": who}},
+        "cursor": a.place.to_string(),
+    });
+    if ignored {
+        entry["ignore_id"] = serde_json::json!(row);
+        entry["unignore"] = serde_json::json!({"method": "DELETE", "path": path});
+    } else {
+        entry["ignore"] = serde_json::json!({"method": "POST", "path": path});
+    }
+    entry
+}
 
+/// The newest pending requests as the list gives them.
+pub(crate) async fn newest_requests(st: &ChatState, owner: &Owner) -> Result<Vec<serde_json::Value>, String> {
+    let (pending, _) = requests_split(st, owner).await?;
+    Ok(pending.iter().take(NEWEST).map(|a| request_entry(owner, a, false)).collect())
+}
 
-
-/// `GET /v1/contacts/requests` — [`incoming_contact_requests`] for the owner.
-async fn list_contact_requests(State(st): State<ChatState>, headers: HeaderMap) -> Response {
+/// `GET /v1/contacts/requests?limit=&before=&ignored=true`: a page of the
+/// requests, or of the ignored ones, the newest arrival first, with the numbers
+/// of both (`total`, `ignored_total`) and the cursor of the next page (`next`).
+/// Without a query the newest of both, as an app from before the pages reads it.
+async fn list_contact_requests(
+    State(st): State<ChatState>,
+    headers: HeaderMap,
+    Query(q): Query<BTreeMap<String, String>>,
+) -> Response {
     let owner = match require_owner(&st, &headers).await {
         Ok(o) => o,
         Err(r) => return r,
@@ -573,26 +571,135 @@ async fn list_contact_requests(State(st): State<ChatState>, headers: HeaderMap) 
     ) {
         return resp;
     }
-    st.list_once(&owner, "contacts/requests", "", |st, owner| async move { contact_requests(&st, &owner).await }).await
+    let wanted = match Wanted::of(&q) {
+        Ok(w) => w,
+        Err(why) => return refuse(StatusCode::BAD_REQUEST, "contacts.bad_page", why),
+    };
+    let ignored = q.get("ignored").is_some_and(|v| v == "true");
+    let plain = q.is_empty();
+    let asked = format!("{wanted:?} {ignored} {plain}");
+    st.list_once(&owner, "contacts/requests", &asked, move |st, owner| async move {
+        contact_requests(&st, &owner, wanted, ignored, plain).await
+    })
+    .await
 }
 
-async fn contact_requests(st: &ChatState, owner: &Owner) -> Response {
-    match contact_requests_split_of(st, owner).await {
-        Ok((requests, ignored)) => {
-            let total = requests.len();
-            (
-                StatusCode::OK,
-                Json(
-                    serde_json::json!({ "requests": requests, "total": total, "ignored": ignored }),
-                ),
-            )
-                .into_response()
+async fn contact_requests(st: &ChatState, owner: &Owner, wanted: Wanted, ignored: bool, plain: bool) -> Response {
+    let (pending, away) = match requests_split(st, owner).await {
+        Ok(x) => x,
+        Err(e) => return refuse(StatusCode::SERVICE_UNAVAILABLE, "contacts.store_unavailable", e),
+    };
+    let entries = |l: &[Asked], away: bool| -> Vec<serde_json::Value> { l.iter().map(|a| request_entry(owner, a, away)).collect() };
+    let (list, more) = page(if ignored { &away } else { &pending }, wanted.before, wanted.limit, |a| a.place);
+    let mut answer = serde_json::json!({
+        "total": pending.len(),
+        "ignored_total": away.len(),
+        "next": list.last().filter(|_| more).map(|a| a.place.to_string()),
+    });
+    answer[if ignored { "ignored" } else { "requests" }] = entries(list, ignored).into();
+    if plain {
+        answer["ignored"] = entries(&away[..away.len().min(NEWEST)], true).into();
+    }
+    Json(answer).into_response()
+}
+
+fn requests_unavailable(e: impl std::fmt::Display) -> Response {
+    crate::auth::refusal::refuse_detail(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "contacts.store_unavailable",
+        "This device could not read its contact records. Nothing was changed. Try again shortly.",
+        e,
+    )
+}
+
+/// The owner of this node, who answers requests in person.
+async fn answering_owner(st: &ChatState, headers: &HeaderMap) -> Result<Owner, Response> {
+    let owner = require_owner(st, headers).await?;
+    owner_only(&owner)?;
+    Ok(owner)
+}
+
+/// `POST /v1/contacts/requests/ignore-all {up_to}`: put away every request up to
+/// the one whose `cursor` is given, privately as [`ignore_contact_request`] does.
+/// One that arrives after it is not put away unseen.
+async fn ignore_all_requests(State(st): State<ChatState>, headers: HeaderMap, body: axum::body::Bytes) -> Response {
+    let owner = match answering_owner(&st, &headers).await {
+        Ok(o) => o,
+        Err(r) => return r,
+    };
+    let up_to = serde_json::from_slice::<serde_json::Value>(&body).ok().and_then(|v| v["up_to"].as_str()?.parse().ok());
+    let Some(up_to) = up_to else {
+        return refuse(StatusCode::BAD_REQUEST, "contacts.bad_page", "up_to is the cursor of a request in the list");
+    };
+    let done = async {
+        let before = requests_split(&st, &owner).await?.0.len();
+        st.rooms.ignore_all(&owner.key_id, up_to).await.map_err(|e| e.to_string())?;
+        let (pending, away) = requests_split(&st, &owner).await?;
+        Ok::<_, String>((before.saturating_sub(pending.len()), pending.len(), away.len()))
+    };
+    match done.await {
+        Ok((ignored, total, ignored_total)) => {
+            tracing::info!(ignored, total, "contacts: all requests up to a point were put away on this device");
+            Json(serde_json::json!({ "ignored": ignored, "total": total, "ignored_total": ignored_total })).into_response()
         }
-        Err(e) => refuse(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "contacts.store_unavailable",
-            e,
-        ),
+        Err(e) => requests_unavailable(e),
+    }
+}
+
+/// `DELETE /v1/contacts/requests/ignore-all`: bring them back. What was ignored
+/// one by one stays so.
+async fn unignore_all_requests(State(st): State<ChatState>, headers: HeaderMap) -> Response {
+    let owner = match answering_owner(&st, &headers).await {
+        Ok(o) => o,
+        Err(r) => return r,
+    };
+    let done = async {
+        let before = requests_split(&st, &owner).await?.1.len();
+        st.rooms.unignore_all(&owner.key_id).await.map_err(|e| e.to_string())?;
+        let (pending, away) = requests_split(&st, &owner).await?;
+        Ok::<_, String>((before.saturating_sub(away.len()), pending.len(), away.len()))
+    };
+    match done.await {
+        Ok((unignored, total, ignored_total)) => {
+            Json(serde_json::json!({ "unignored": unignored, "total": total, "ignored_total": ignored_total })).into_response()
+        }
+        Err(e) => requests_unavailable(e),
+    }
+}
+
+/// `GET` and `PUT /v1/contacts/requests/settings {who_may_ask: anyone | nobody}`,
+/// for this device.
+async fn read_request_settings(State(st): State<ChatState>, headers: HeaderMap) -> Response {
+    let owner = match require_owner(&st, &headers).await {
+        Ok(o) => o,
+        Err(r) => return r,
+    };
+    match st.rooms.who_may_ask(&owner.key_id).await {
+        Ok(who) => Json(serde_json::json!({ "who_may_ask": who })).into_response(),
+        Err(e) => requests_unavailable(e),
+    }
+}
+
+async fn set_request_settings(State(st): State<ChatState>, headers: HeaderMap, body: axum::body::Bytes) -> Response {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Set {
+        who_may_ask: WhoMayAsk,
+    }
+    let owner = match answering_owner(&st, &headers).await {
+        Ok(o) => o,
+        Err(r) => return r,
+    };
+    let set: Set = match serde_json::from_slice(&body) {
+        Ok(s) => s,
+        Err(e) => return refuse(StatusCode::BAD_REQUEST, "contacts.bad_request_settings", format!("who_may_ask is anyone or nobody: {e}")),
+    };
+    match st.rooms.set_who_may_ask(&owner.key_id, set.who_may_ask).await {
+        Ok(()) => {
+            tracing::info!(who = ?set.who_may_ask, "contacts: who may ask to be a contact was set on this device");
+            Json(serde_json::json!({ "who_may_ask": set.who_may_ask })).into_response()
+        }
+        Err(e) => requests_unavailable(e),
     }
 }
 
@@ -627,28 +734,22 @@ async fn ignore_contact_request(
     if let Err(r) = owner_only(&owner) {
         return r;
     }
-    let pending = match contact_requests_of(&st, &owner).await {
-        Ok(p) => p,
-        Err(e) => {
-            return crate::auth::refusal::refuse_detail(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "contacts.store_unavailable",
-                "This device could not read its contact records. Nothing was changed. Try again shortly.",
-                e,
-            )
-        }
+    let pending = match requests_split(&st, &owner).await {
+        Ok((p, _)) => p,
+        Err(e) => return requests_unavailable(e),
     };
-    let Some(entry) = pending
-        .iter()
-        .find(|e| e["grant_attestation_id"].as_str() == Some(grant_id.as_str()))
-    else {
+    let Some(entry) = pending.iter().find(|a| a.row() == grant_id) else {
         return refuse(
             StatusCode::NOT_FOUND,
             "contacts.request_not_found",
             format!("{grant_id} is not a pending contact request for this owner"),
         );
     };
-    let requester = entry["requester_key_id"].as_str().unwrap_or_default().to_owned();
+    let requester = entry.who.to_string();
+    // Brought back from under "all of them" earlier, and put away again.
+    if let Err(e) = st.rooms.keep_out_of_the_mark(&owner.key_id, &grant_id, false).await {
+        return requests_unavailable(e);
+    }
     if let Err(e) = st.rooms.set_contact_request_ignored(&owner.key_id, &grant_id, Some(&requester)).await {
         return crate::auth::refusal::refuse_detail(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -684,17 +785,13 @@ async fn unignore_contact_request(
     if let Err(r) = owner_only(&owner) {
         return r;
     }
-    let ignored = match st.rooms.contact_request_ignores(&owner.key_id).await {
-        Ok(m) => m.contains_key(&grant_id),
-        Err(e) => {
-            return crate::auth::refusal::refuse_detail(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "contacts.store_unavailable",
-                "This device could not read its contact records. Nothing was changed. Try again shortly.",
-                e,
-            )
-        }
+    let away = match requests_split(&st, &owner).await {
+        Ok((_, away)) => away,
+        Err(e) => return requests_unavailable(e),
     };
+    let ignored = away.iter().any(|a| a.row() == grant_id)
+        // A mark whose request is gone can be taken off as well.
+        || st.rooms.contact_request_ignores(&owner.key_id).await.is_ok_and(|m| m.contains_key(&grant_id));
     if !ignored {
         return refuse(
             StatusCode::NOT_FOUND,
@@ -702,7 +799,12 @@ async fn unignore_contact_request(
             format!("{grant_id} is not an ignored contact request"),
         );
     }
-    if let Err(e) = st.rooms.set_contact_request_ignored(&owner.key_id, &grant_id, None).await {
+    // Put away by itself, or with all the others: either way it is back.
+    let back = match st.rooms.set_contact_request_ignored(&owner.key_id, &grant_id, None).await {
+        Ok(()) => st.rooms.keep_out_of_the_mark(&owner.key_id, &grant_id, true).await,
+        e => e,
+    };
+    if let Err(e) = back {
         return crate::auth::refusal::refuse_detail(
             StatusCode::SERVICE_UNAVAILABLE,
             "contacts.store_unavailable",
@@ -2176,6 +2278,14 @@ pub fn router(
         .route(
             "/v1/contacts/requests",
             axum::routing::get(list_contact_requests),
+        )
+        .route(
+            "/v1/contacts/requests/ignore-all",
+            axum::routing::post(ignore_all_requests).delete(unignore_all_requests),
+        )
+        .route(
+            "/v1/contacts/requests/settings",
+            axum::routing::get(read_request_settings).put(set_request_settings),
         )
         .route(
             "/v1/contacts/requests/{grant_id}/ignore",

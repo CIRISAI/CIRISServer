@@ -1069,6 +1069,10 @@ impl RoomsHost {
             requests::say_in(&id, &from, &format!("an invitation arrived (by {by}), room {}", requests::short(&room)));
         }
         let got = self.hold_invitation_checked(person, v, pt, by).await;
+        // A flood leaves no note of each: it would push out those of others.
+        if matches!(got, Ok(Shown::No(reason::IN_TOO_MANY))) {
+            return Ok(false);
+        }
         // The claim is proven first, against the rows here, those it brought
         // included; a line of its own says where it is not.
         let proof = match &got {
@@ -1186,11 +1190,15 @@ impl RoomsHost {
             }
             out.push(a);
         }
-        let ignored = self.contact_request_ignores(owner).await?;
-        if !ignored.is_empty() {
-            for (who, _, row, at) in self.inbound_contact_bindings(owner).await.unwrap_or_default() {
+        let ignored = self.ignored(owner).await?;
+        {
+            // Those put away one by one. Many at once are a number in the list of
+            // requests, not a line each here.
+            let away: Vec<_> = self.asked(owner).await.map(|l| l.iter().filter(|a| ignored.by_itself(a)).cloned().collect()).unwrap_or_default();
+            for a in away {
+                let (who, row, at) = (a.who.to_string(), a.row(), a.at_ms);
                 let answered = out.iter().any(|a| a.key_id == who && a.proven == Some(true)) || self.is_contact(owner, &who).await == Some(true);
-                if ignored.contains_key(&row) && !answered {
+                if !answered {
                     out.push(Arrival {
                         request_id: requests::id_from(&row),
                         owner: owner.to_owned(),
