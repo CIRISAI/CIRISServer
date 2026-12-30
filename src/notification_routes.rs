@@ -306,8 +306,9 @@ impl Reader {
                 Ok(News::Asked) if tokio::time::Instant::now() < self.not_before => self.owed = true,
                 Ok(News::Asked) => {
                     self.owed = false;
-                    self.not_before = tokio::time::Instant::now() + ASKS_EVERY;
                     let said = self.look().await;
+                    // From when it is said: a look at many takes its time.
+                    self.not_before = tokio::time::Instant::now() + ASKS_EVERY;
                     if !said.is_empty() {
                         return Some(said);
                     }

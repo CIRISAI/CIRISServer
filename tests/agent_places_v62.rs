@@ -242,8 +242,15 @@ async fn add_device(a: &Node, b: &Node) {
     assert_eq!((end["state"].as_str(), end["node_owner"].as_str()), (Some("seated"), Some("bound")), "{end}");
 }
 
+/// One at a time, as in `chat_pair_two_node_v62`: a node keeps process-wide state
+/// (the mesh that runs, `mesh_runtime::current`), and a real process is one node.
+/// Side by side, the second of these failed about once in six runs, on 0.7.11 as
+/// well ("the one agent never came"), and never in ten runs by itself.
+static ONE_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_agent_is_one_on_every_device_its_owner_adds_it_to() {
+    let _serial = ONE_AT_A_TIME.lock().await;
     let _ = tracing_subscriber::fmt()
         .with_env_filter("warn,ciris_server::agent_state=info,ciris_server::agent_decisions=info,ciris_server::agent_places=info,ciris_server::auth::ownership=info")
         .with_ansi(false)
@@ -521,6 +528,7 @@ async fn an_agent_is_one_on_every_device_its_owner_adds_it_to() {
 /// them) replaces nothing the agent knows.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_home_an_agent_began_on_is_started_over() {
+    let _serial = ONE_AT_A_TIME.lock().await;
     let _ = tracing_subscriber::fmt()
         .with_env_filter("warn,ciris_server::agent_state=info,ciris_server::agent_decisions=info,ciris_server::agent_places=info,ciris_server::auth::ownership=info")
         .with_ansi(false)
