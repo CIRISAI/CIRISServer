@@ -11,8 +11,8 @@ name: desktop-installers
 # "Upgrade now" (payload.json upgrade_argv) upgrades it in place.
 #
 # SIGNING: with `sign: true` the Windows installer is signed with Azure Artifact
-# Signing. Everything else is unsigned (Eric 2026-11-27); each shell has a marked
-# SIGNING place.
+# Signing. With `sign_mac: true` the Mac app and its .dmg are signed with CIRIS
+# L3C's Developer ID and checked by Apple's notary. Linux is unsigned.
 # The frozen installers (this repo's windows-installer.yml, the agent's
 # build-windows-installer) retire once this passes install, upgrade and
 # uninstall on Windows.
@@ -63,6 +63,10 @@ on:
         description: "sign the Windows installer; the caller must grant id-token: write and own the `windows-signing` environment"
         type: boolean
         default: false
+      sign_mac:
+        description: "sign the Mac app and .dmg and have Apple notarize them; the caller must own the `mac-signing` environment and pass on the three secrets below"
+        type: boolean
+        default: false
       server_ref:
         # No default: `main` was one, and its installers/ are older than the
         # releases' (3.1.4 nearly shipped a Mac app without the right to reach
@@ -70,6 +74,18 @@ on:
         description: "CIRISServer ref the shells are checked out at: the tag of the server version in the payload"
         type: string
         required: true
+    # They live in the caller's `mac-signing` environment, but reach the job only
+    # when the caller names them, too (`secrets:` beside `with:`).
+    secrets:
+      MAC_CERT_P12:
+        description: "the Developer ID Application certificate and its key, a .p12 in base64"
+        required: false
+      MAC_CERT_PASSWORD:
+        description: "the .p12's password"
+        required: false
+      NOTARY_KEY_P8:
+        description: "the text of the App Store Connect team key the notary is asked with"
+        required: false
   push:
     tags: ['v*']
   # A PR that touches the shells runs them (5 legs, 2 macOS: only then).
@@ -336,7 +352,9 @@ jobs:
           - target: macos-x86_64
             runner: macos-15-intel
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 45
+    timeout-minutes: ${{ inputs.sign_mac && 120 || 45 }}   # the notary's answer can take an hour
+    # The CALLER's environment (CIRISAgent's) holds the certificate, and its rules say which refs get it. None when unsigned.
+    environment: ${{ inputs.sign_mac && 'mac-signing' || '' }}
     steps:
       # Under workflow_call (the agent's release) a bare checkout fetches the CALLER's
       # repo, which has no installers/desktop (agent v2.24.1-stable run 46344054525).
@@ -356,11 +374,35 @@ jobs:
         run: |
           python -m pip install -q zstandard
           python -I installers/desktop/stage.py --payload-dir payload-in --out stage --github-output "$GITHUB_OUTPUT"
-      - name: Build CIRIS.app and the .dmg (unsigned)
+      - name: The certificate, in a keychain for this job
+        id: identity
+        if: inputs.sign_mac
+        env:
+          MAC_CERT_P12: ${{ secrets.MAC_CERT_P12 }}
+          MAC_CERT_PASSWORD: ${{ secrets.MAC_CERT_PASSWORD }}
+        run: |
+          # The shells come from server_ref, this workflow from main: an older server_ref would build unsigned.
+          [ -f installers/desktop/macos/sign_app.py ] || { echo "::error::sign_mac: true, but this server_ref has no sign_app.py: raise server_ref"; exit 1; }
+          hash=$(sh installers/desktop/macos/import_identity.sh)
+          echo "hash=$hash" >> "$GITHUB_OUTPUT"
+      - name: Build CIRIS.app and the .dmg
         id: dmg
+        env:
+          # A pull request signs ad hoc (-): everything but the certificate and the notary is tried there.
+          CIRIS_MAC_IDENTITY: ${{ steps.identity.outputs.hash || (github.event_name == 'pull_request' && '-') || '' }}
         run: |
           sh installers/desktop/macos/build_app.sh stage "${{ steps.stage.outputs.version }}" dist
           echo "path=$(ls dist/*.dmg)" >> "$GITHUB_OUTPUT"
+      - name: Remove the keychain
+        if: always() && inputs.sign_mac
+        run: security delete-keychain "$RUNNER_TEMP/ciris-signing.keychain-db" || true
+      - name: Apple's notary checks it
+        if: inputs.sign_mac
+        env:
+          NOTARY_KEY_P8: ${{ secrets.NOTARY_KEY_P8 }}
+          NOTARY_KEY_ID: ${{ vars.NOTARY_KEY_ID }}
+          NOTARY_ISSUER_ID: ${{ vars.NOTARY_ISSUER_ID }}
+        run: sh installers/desktop/macos/notarize.sh "${{ steps.dmg.outputs.path }}"
       - name: Smoke - mount, install to ~/Applications, run, remove
         run: |
           set -eu
@@ -372,6 +414,9 @@ jobs:
           "$HOME/Applications/CIRIS.app/Contents/MacOS/CIRIS" upgrade --help
           rm -rf "$HOME/Applications/CIRIS.app"
           echo "install, run and remove: OK"
+      - name: The signed app runs, and is unchanged after it
+        if: inputs.sign_mac || github.event_name == 'pull_request'
+        run: sh installers/desktop/macos/check_signed.sh "${{ steps.dmg.outputs.path }}" ${{ !inputs.sign_mac && 'adhoc' || '' }}
       - uses: actions/upload-artifact@v4
         with:
           name: ciris-installer-${{ matrix.target }}

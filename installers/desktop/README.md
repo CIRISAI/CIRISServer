@@ -47,9 +47,24 @@ CIRIS L3C. The caller grants `id-token: write` and owns the `windows-signing`
 environment, which holds the six variables. Without `sign`, Windows shows
 SmartScreen's "unknown publisher".
 
-The macOS app is unsigned: it needs right-click > Open the first time. Its shell
-has a marked `SIGNING` place for the Apple Developer ID (codesign, notarize,
-staple).
+The macOS app and its `.dmg` are signed as CIRIS L3C and notarized by Apple when the
+caller passes `sign_mac: true`. The caller owns the `mac-signing` environment and
+passes on its three secrets by name: `MAC_CERT_P12` (the Developer ID Application
+certificate with its key, exported from Xcode, in base64), `MAC_CERT_PASSWORD` and
+`NOTARY_KEY_P8` (an App Store Connect team key, Developer access). Its variables
+`NOTARY_KEY_ID` and `NOTARY_ISSUER_ID` belong to that key. In `macos/`:
+
+- `sign_app.py` signs every program and library in the payload, those inside the JARs too.
+- `entitlements.plist` is what the hardened runtime leaves allowed; `sign_app.py` says why.
+- `notarize.sh` has Apple check the `.dmg` and staples the answer to it.
+- `check_signed.sh` starts the signed app and checks that running it changed nothing.
+
+A pull request that touches the shells does all of this ad hoc, without the
+certificate and the notary.
+
+Not covered: "Upgrade now" changes files inside the app, so its signature no longer
+matches afterwards. The upgraded app goes on running where it is, but macOS may
+refuse a copy of it on another Mac.
 
 ## Retiring the frozen installers
 
