@@ -183,6 +183,7 @@ async fn a_flood_of_requests_is_a_number_and_a_page() {
     tokio::time::sleep(Duration::from_secs(5)).await;
     assert!(heard.lock().unwrap().is_empty(), "what came while nobody might ask is not told, then or later");
     let mut last = String::new();
+    let began = std::time::Instant::now();
     for n in 0..20 {
         last = ask(&b, STRANGERS + 2 + n, &node, now_ms()).await;
         let _ = b.rooms.read_mail(&b.pen).await;
@@ -195,7 +196,10 @@ async fn a_flood_of_requests_is_a_number_and_a_page() {
     let (_, end) = told.unwrap_or_else(|| panic!("the whole number was never told: {all_told:?}"));
     assert_eq!(end["person"], json!(last), "{end}");
     assert_eq!(end["tell"]["sound"], Value::Null, "{end}");
-    assert!(all_told.len() <= 5, "{} events for twenty requests", all_told.len());
+    // At once, then every five seconds while they come, however long a slow machine
+    // takes for the twenty.
+    let most = 2 + usize::try_from(began.elapsed().as_secs() / 5).unwrap();
+    assert!(all_told.len() <= most.min(19), "{} events for twenty requests in {:?}", all_told.len(), began.elapsed());
     assert!(all_told.windows(2).all(|w| w[1].0 - w[0].0 >= Duration::from_millis(4_900)), "not more often than every five seconds");
     println!("step 5: twenty requests were {} events, the last said {}", all_told.len(), end["waiting"]);
 }
