@@ -416,3 +416,67 @@ impl RoomsHost {
         Ok(dw.pen.iss.clone())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::super::Voices;
+    use std::path::Path;
+    use std::sync::Arc;
+
+    fn every_file(dir: &Path) -> Vec<(std::path::PathBuf, Vec<u8>)> {
+        let mut out = Vec::new();
+        for e in std::fs::read_dir(dir).unwrap().flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                out.extend(every_file(&p));
+            } else {
+                out.push((p.clone(), std::fs::read(&p).unwrap()));
+            }
+        }
+        out
+    }
+
+    /// The seeds of a device key, both halves, and of the key invitations are
+    /// sealed to lie in the sealed store and nowhere in plain: not in it, not in
+    /// the node's database, not in what either writes beside it (the WAL), while
+    /// the store is open and after it was closed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_secrets_of_a_device_key_are_nowhere_in_plain() {
+        use base64::Engine as _;
+        let tmp = std::env::temp_dir().join(format!("device-key-secrets-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let signer = crate::ceremony_sign::seed_signer(&[7; 32], &[8; 32]).await.unwrap();
+        let dsn = format!("sqlite:///{}", tmp.join("ciris_engine.db").display());
+        let engine = Arc::new(ciris_persist::prelude::Engine::with_signer(signer, &dsn).await.unwrap());
+        let voices = Voices::open(&engine, &tmp.join("data")).await.unwrap();
+        let (_, minted) = voices.device_minting("somebody").await.unwrap();
+        assert!(minted);
+        voices.binding("somebody").await.unwrap();
+        let seeds = voices.kv.get(b"device/somebody").await.unwrap().expect("the device key's seeds");
+        let xwing = voices.kv.get(b"binding/somebody").await.unwrap().expect("the binding key's seed");
+        assert_eq!((seeds.len(), xwing.len()), (64, 32), "both halves are one entry");
+        let secrets = [&seeds[..32], &seeds[32..], &xwing[..]];
+
+        let look = |when: &str| {
+            let files = every_file(&tmp);
+            assert!(files.iter().any(|(p, _)| p.ends_with("server-room-voices.db")), "the sealed store is where it is looked for");
+            for (path, bytes) in &files {
+                for s in secrets {
+                    // In base64 the first 30 bytes read the same whatever follows.
+                    let b64 = base64::engine::general_purpose::STANDARD.encode(&s[..30]);
+                    let url = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&s[..30]);
+                    let hex = hex::encode(s);
+                    for (form, what) in [("raw", s), ("hex", hex.as_bytes()), ("base64", b64.as_bytes()), ("base64url", url.as_bytes())] {
+                        assert!(!bytes.windows(what.len()).any(|w| w == what), "{when}: {} holds a secret, {form}", path.display());
+                    }
+                }
+            }
+        };
+        look("open");
+        drop(voices);
+        drop(engine);
+        look("closed");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+}

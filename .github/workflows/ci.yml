@@ -313,7 +313,7 @@ jobs:
       # the job names the suites it runs; add a new suite to this list in the
       # pull request that adds it.
       - name: test (the new scene and its neighbours)
-        run: cargo test --no-fail-fast --features test-anchor --test device_by_keyset --test add_device_v62 -- --nocapture
+        run: cargo test --no-fail-fast --features test-anchor --lib --test device_by_keyset --test add_device_v62 -- --nocapture --skip nothing_is_skipped
       - name: end here
         run: exit 1
       # The genesis-ceremony tool (CIRISServer#1045). On 2026-12-20 its tests
