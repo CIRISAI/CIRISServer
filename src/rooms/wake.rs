@@ -206,9 +206,31 @@ impl RoomsHost {
         .map_err(store)
     }
 
-    /// How it stands with being woken, and what each gateway said.
-    pub(crate) fn waking_now(&self) -> (Standing, Vec<AtGateway>) {
-        (*lock(&self.waking.standing), lock(&self.waking.said).values().cloned().collect())
+    /// How it stands with being woken, and what each gateway said. What the device
+    /// itself holds is read now: asking the gateways takes its time, and "no token"
+    /// was still said 19 seconds after the app had handed one over (Client).
+    pub(crate) async fn waking_now(&self, person: &str) -> Result<(Standing, Vec<AtGateway>), Refusal> {
+        let last = *lock(&self.waking.standing);
+        let said = || lock(&self.waking.said).values().cloned().collect();
+        Ok(match self.wanted(person).await? {
+            (None, why) => (why, Vec::new()),
+            (Some(_), _) if last == Standing::Registered => (last, said()),
+            (Some(_), waiting) => (waiting, said()),
+        })
+    }
+
+    /// How this device is to be woken, or why it is not.
+    async fn wanted(&self, person: &str) -> Result<(Option<Reach>, Standing), Refusal> {
+        let Some(mesh) = self.mesh() else { return Ok((None, Standing::Off)) };
+        let s = self.notify_settings(person).await?;
+        if !s.on || !s.push.on {
+            return Ok((None, Standing::Off));
+        }
+        let Some(reach) = self.reach(person).await? else { return Ok((None, Standing::NoToken)) };
+        // Not read is not "no".
+        let announced = crate::auth::ownership::announced_nodes_of(&self.engine, person).await.map_err(|e| store(anyhow::anyhow!("{e}")))?;
+        let here = announced.iter().any(|n| n == mesh.key_id());
+        Ok(if here { (Some(reach), Standing::Waiting) } else { (None, Standing::NotAnnounced) })
     }
 
     /// How many devices know how to have this one woken.
@@ -332,18 +354,7 @@ impl RoomsHost {
         let me = mesh.key_id().to_owned();
         let Ok(Some(person)) = node_owner(&self.engine, &me).await else { return Ok(Standing::Off) };
         let s = self.notify_settings(&person).await?;
-        let reach = self.reach(&person).await?;
-        let announced = async { crate::auth::ownership::announced_nodes_of(&self.engine, &person).await.map(|n| n.contains(&me)) };
-        let (reach, why) = match reach {
-            _ if !s.on || !s.push.on => (None, Standing::Off),
-            None => (None, Standing::NoToken),
-            Some(r) => match announced.await {
-                Ok(true) => (Some(r), Standing::Waiting),
-                Ok(false) => (None, Standing::NotAnnounced),
-                // Not read is not "no": what stands, stands.
-                Err(e) => return Err(store(anyhow::anyhow!("{e}"))),
-            },
-        };
+        let (reach, why) = self.wanted(&person).await?;
         let Some(reach) = reach else {
             self.stop_being_woken().await?;
             return Ok(why);
@@ -408,14 +419,12 @@ impl RoomsHost {
         let steady: Vec<_> = quiet.iter().map(|(a, b)| (if *a > now_ms() as i64 { *a } else { 0 }, b)).collect();
         let digest = json!([reach, steady, s.dnd.repeat_calls, list]).to_string();
         let mut kept = self.registered_at().await?;
-        let mut at = Vec::new();
-        for g in gateways.iter().cloned() {
-            let fresh = lock(&self.waking.taken).get(&g).is_some_and(|(d, when)| *d == digest && when.elapsed() < RENEW_EVERY);
-            if fresh {
-                at.push(g);
-                continue;
-            }
-            let done = self.register_at(&g, reach, &phone, &list).await;
+        let fresh = |g: &String| lock(&self.waking.taken).get(g).is_some_and(|(d, when)| *d == digest && when.elapsed() < RENEW_EVERY);
+        let (mut at, owed): (Vec<String>, Vec<String>) = gateways.iter().cloned().partition(fresh);
+        // All at once: one that does not answer holds up nobody.
+        let (phone, list_of) = (&phone, &list);
+        let asked = owed.into_iter().map(|g| async move { (self.register_at(&g, reach, phone, list_of).await, g) });
+        for (done, g) in futures_util::future::join_all(asked).await {
             let said = AtGateway { node: g.clone(), registered: done.is_ok(), why: done.err() };
             if said.registered {
                 tracing::info!(handles = list.len(), platform = ?reach.platform, "wake: this device is registered at a gateway");

@@ -61,6 +61,11 @@ impl Recorder {
     }
 }
 
+/// A name no node has.
+fn a_node_that_is_not_there(n: u8) -> String {
+    ciris_verify_core::edition2::identity_ref(&[n; 32])
+}
+
 async fn put(n: &rooms_support::Node, path: &str, body: Value) -> Value {
     let (st, v) = rooms_support::call(&n.chat, "PUT", path, Some(&n.token), Some(body)).await;
     assert_eq!(st.as_u16(), 200, "{path}: {v}");
@@ -116,12 +121,34 @@ async fn a_phone_that_sleeps_is_woken_by_those_it_allows() {
     let v = put(&b, PUSH, reach.clone()).await;
     assert_eq!(v["state"], json!("not_announced"), "{v}");
     assert!(!v.to_string().contains("token-of-the-phone"), "the token is not told back: {v}");
-    let (st, v) = rooms_support::call(&b.chat, "PUT", PUSH, Some(&b.token), Some(json!({ "platform": "fcm", "token": 7 }))).await;
-    assert_eq!(st.as_u16(), 400, "{v}");
+    for bad in [
+        json!({ "platform": "fcm", "token": 7 }),
+        json!({ "platform": "fcm", "token": "" }),
+        json!({ "platform": "fcm" }),
+        json!({ "platform": "apns", "token": "no hex" }),
+        json!({ "platform": "web", "token": "https://push.example.org/x" }),
+        json!({ "platform": "fcm", "token": "secret-token", "auth": "AAAA" }),
+    ] {
+        let (st, v) = rooms_support::call(&b.chat, "PUT", PUSH, Some(&b.token), Some(bad.clone())).await;
+        assert_eq!((st.as_u16(), &v["reason_id"]), (400, &json!("notifications.not_a_push_address")), "{bad}: {v}");
+        assert!(!v.to_string().contains("secret-token"), "{v}");
+    }
     for n in [&g, &a, &b] {
         ciris_server::auth::ownership::promote_owner_binding_to_federation(&n.engine, n.pen.signer(), &n.node_key).await.expect("announce");
     }
     println!("step 1: only an announced device is woken");
+
+    // 1b. No gateway answers: the state is true at once all the same, and gone at
+    // once when the token is taken back.
+    b.rooms.gateways_for_tests(vec![a_node_that_is_not_there(1), a_node_that_is_not_there(2), a_node_that_is_not_there(3)]);
+    let began = std::time::Instant::now();
+    let v = put(&b, PUSH, reach.clone()).await;
+    assert_eq!((&v["state"], &v["platform"]), (&json!("waiting"), &json!("fcm")), "{v}");
+    let (_, v) = b.delete(PUSH).await;
+    assert_eq!((&v["state"], &v["platform"], &v["gateways"]), (&json!("no_token"), &Value::Null, &json!([])), "{v}");
+    assert!(began.elapsed() < Duration::from_secs(12), "{:?}", began.elapsed());
+    println!("step 1b: said at once, {:?} for both, with no gateway in reach", began.elapsed());
+    b.rooms.gateways_for_tests(vec![g.node_key.clone()]);
 
     // 2. Ada and the phone have a chat; each device of hers gets a handle.
     for (at, of) in [(&a, &b), (&b, &a)] {

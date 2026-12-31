@@ -148,6 +148,26 @@ pub struct Phone {
     at_ms: u64,
 }
 
+/// Whether this can be how a push service reaches a phone. The phone's own node
+/// asks it as well, so that its app hears of it at once.
+#[must_use]
+pub fn is_an_address(platform: Platform, token: &str, p256dh: Option<&str>, auth: Option<&str>) -> bool {
+    if token.is_empty() || token.len() > MAX_TOKEN || !token.bytes().all(|b| b.is_ascii_graphic()) {
+        return false;
+    }
+    let sealed_to = match (p256dh, auth) {
+        (None, None) => false,
+        (Some(k), Some(a)) if seal::Receiver::read(k, a).is_some() => true,
+        _ => return false,
+    };
+    match platform {
+        // It goes into the path of the address.
+        Platform::Apns => token.bytes().all(|b| b.is_ascii_hexdigit()),
+        Platform::Fcm => true,
+        Platform::Web => sealed_to && senders::endpoint_url(token).is_some(),
+    }
+}
+
 /// What leaves for a phone.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Push {
@@ -432,21 +452,7 @@ impl Gateway {
 
     /// Whether a phone can be reached as it says.
     fn takes(&self, p: &Phone) -> Result<(), &'static str> {
-        if p.token.is_empty() || p.token.len() > MAX_TOKEN || !p.token.bytes().all(|b| b.is_ascii_graphic()) || p.quiet.len() > MOST_QUIET {
-            return Err(REFUSED_TOKEN);
-        }
-        let sealed_to = match (&p.p256dh, &p.auth) {
-            (None, None) => false,
-            (Some(k), Some(a)) if seal::Receiver::read(k, a).is_some() => true,
-            _ => return Err(REFUSED_TOKEN),
-        };
-        let reads = match p.platform {
-            // It goes into the path of the address.
-            Platform::Apns => p.token.bytes().all(|b| b.is_ascii_hexdigit()),
-            Platform::Fcm => true,
-            Platform::Web => sealed_to && senders::endpoint_url(&p.token).is_some(),
-        };
-        if !reads {
+        if !is_an_address(p.platform, &p.token, p.p256dh.as_deref(), p.auth.as_deref()) || p.quiet.len() > MOST_QUIET {
             return Err(REFUSED_TOKEN);
         }
         if self.sender.serves(p.platform) { Ok(()) } else { Err(REFUSED_PLATFORM) }

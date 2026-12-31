@@ -105,7 +105,7 @@ fn upkeep(st: &ChatState) {
 async fn push_shown(st: &ChatState, owner: &Owner) -> Result<serde_json::Value, crate::rooms::Refusal> {
     let s = st.rooms.notify_settings(&owner.key_id).await?;
     let reach = st.rooms.reach(&owner.key_id).await?;
-    let (state, gateways) = st.rooms.waking_now();
+    let (state, gateways) = st.rooms.waking_now(&owner.key_id).await?;
     let mut handles = Vec::new();
     if s.push.on {
         for m in st.rooms.my_handles(&owner.key_id, &s).await? {
@@ -136,12 +136,15 @@ async fn set_push(State(st): State<ChatState>, headers: HeaderMap, body: axum::b
         Ok(o) => o,
         Err(r) => return r,
     };
-    let reach: Reach = match serde_json::from_slice(&body) {
+    // What is wrong with it is said without quoting it: the token is not for the log.
+    let read = serde_json::from_slice::<Reach>(&body).map_err(|e| format!("line {} column {}", e.line(), e.column())).and_then(|r| {
+        let good = crate::wake::is_an_address(r.platform, &r.token, r.p256dh.as_deref(), r.auth.as_deref());
+        if good { Ok(r) } else { Err("the token, or p256dh and auth, do not read as this service's".to_owned()) }
+    });
+    let reach = match read {
         Ok(r) => r,
-        Err(e) => {
-            // Its text can quote what was sent; the token is not for the log.
-            let at = format!("line {} column {}", e.line(), e.column());
-            return refuse_detail(StatusCode::BAD_REQUEST, "notifications.not_a_push_address", "That isn't a way to reach this device.", at);
+        Err(why) => {
+            return refuse_detail(StatusCode::BAD_REQUEST, "notifications.not_a_push_address", "That isn't a way to reach this device.", why);
         }
     };
     if let Err(r) = st.rooms.set_reach(&owner.key_id, Some(&reach)).await {
