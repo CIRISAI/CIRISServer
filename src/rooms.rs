@@ -285,6 +285,7 @@ const VOICES_FILE: &str = "server-room-voices.db";
 
 // 0.6 rev 19: add a device (the persist half; `crate::add_device` drives it).
 mod device_add;
+pub(crate) use device_add::device_occurrence_draft;
 pub use device_add::{JoinOffer, Seated};
 
 // 0.7.2: this device's seat in the rooms' MLS groups.
@@ -474,7 +475,7 @@ fn all_heads(head: &Digest32, further: &[Digest32]) -> Vec<Digest32> {
     std::iter::once(*head).chain(further.iter().copied()).collect()
 }
 
-fn now_ms() -> u64 {
+pub(crate) fn now_ms() -> u64 {
     u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or(0)
 }
 
@@ -762,6 +763,15 @@ struct Outgoing {
     sent_as: Option<String>,
 }
 
+/// Whether the keyring reaches a usable TPM here (Linux, through its plugin).
+/// Elsewhere this isn't asked.
+fn chip_is_here() -> bool {
+    #[cfg(target_os = "linux")]
+    return ciris_keyring::tpm_plugin::TpmPlugin::load().is_ok_and(|p| p.available());
+    #[cfg(not(target_os = "linux"))]
+    false
+}
+
 pub struct Voices {
     kv: SealedKv,
     /// The `pairgroup/` facts (room of two → person), read from the store once
@@ -777,6 +787,15 @@ impl Voices {
         let kv = SealedKv::open(&store, data_dir.join(VOICES_FILE))
             .await
             .map_err(|e| anyhow!("sealed voices store: {e}"))?;
+        if !kv.custody().starts_with("Hardware:") && chip_is_here() {
+            // Said once a start: the home looks sealed (the node's own key is under
+            // the chip), and what lies in this store is not.
+            tracing::warn!(
+                key_store = kv.custody(),
+                "this device has a security chip, and this home's sealed store does not lie under it: a home gets the \
+                 one or the other at its first start and keeps it, and this one's root is in software"
+            );
+        }
         Ok(Self { kv, pairs: tokio::sync::Mutex::new(None) })
     }
 

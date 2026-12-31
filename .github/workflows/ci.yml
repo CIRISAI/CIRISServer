@@ -325,7 +325,7 @@ jobs:
           --test key_open_delay --test mesh_stop_is_bounded --test claim_v62
           --test folded_health --test login_identifier --test setup_first_run
           --test chat_pair_two_node_v62 --test notifications_two_node --test contact_requests_flood --test wake_three_node --test rooms_private_two_node_v62 --test public_invite_on_a_second_device
-          --test connect_requests_v077 --test lists_are_read_once
+          --test connect_requests_v077 --test lists_are_read_once --test device_by_keyset
           --test accord_halt_status_v62 --test one_chat_v078 --test pictures_v0710
           --test claim_split_home_v62 --test self_key_record_v62 --test apple_browser_signin --test several_sign_ins --test strangers_change_nothing
           --test agent_places_v62 --test agent_owner_requests --test amendment_profile --test deferral_v62

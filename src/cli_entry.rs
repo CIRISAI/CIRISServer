@@ -116,12 +116,15 @@ pub async fn run_cli(argv: Vec<String>, worker_threads: usize) -> Result<()> {
         Some("identity") => match args.next().as_deref() {
             Some("create") => run_identity_create(args).await,
             Some("key-record") => run_identity_key_record(args).await,
+            Some("add-device") => crate::device_by_keyset::run_cli(args).await,
             other => Err(anyhow::anyhow!(
                 "usage: ciris-server identity create [--backend pkcs11|platform-sealed|software] \
                  [--label <name>] [--piv-slot 9c] [--seed-dir <dir>]\n       \
                  ciris-server identity create --portable <folder> [--alias <name>]\n       \
                  ciris-server identity key-record --owner-key-dir <dir> [--owner-key-alias <alias>] \
-                 --from-url <node read-API URL> (got {:?})",
+                 --from-url <node read-API URL>\n       \
+                 ciris-server identity add-device --owner-key-dir <dir> [--owner-key-alias <alias>] \
+                 --target-url <this device's node> [--device-class laptop|phone] (got {:?})",
                 other
             )),
         },

@@ -66,6 +66,71 @@ fn identity_types(payload: &ciris_verify_core::cde::Value) -> Vec<String> {
     }
 }
 
+/// **The person's voice that makes a key a device of theirs**, drafted and not
+/// signed: `identity:occurrence`, `DeviceUnderPerson`, over the device key's own
+/// `record`. The device key, and the draft. Pure: whoever holds the person's pen
+/// draws it up from the parts and signs what it drew up itself
+/// ([`RoomsHost::seat_device`], and `crate::device_by_keyset` off the node).
+///
+/// # Errors
+/// `add_device.record_*` when the record is not a device key's record issued by
+/// this person; `add_device.occurrence_refused`, persist's producer.
+pub(crate) fn device_occurrence_draft(
+    pen: &super::Pen,
+    record: &[u8],
+    binding: &[u8],
+    device_class: &str,
+    head: &Digest32,
+    further: &[Digest32],
+    now_ms: u64,
+) -> Result<(String, super::Draft), Refusal> {
+    use ciris_persist::ask::produce::{Occurrence, OccurrenceKind};
+    let person = pen.iss.as_str();
+    let r = rows::decode_statement(record)
+        .map_err(|why| refuse("add_device.record_malformed", format!("the device key record does not decode: {why}")))?;
+    if r.family != ciris_verify_core::edition2::keys::KEY_RECORD_FAMILY {
+        return Err(refuse("add_device.record_malformed", format!("a {} row, not a key:record", r.family)));
+    }
+    let device = identity_ref(&r.kid);
+    if r.sub != device || r.iss != person || device == person {
+        return Err(refuse(
+            "add_device.record_not_issued_by_the_person",
+            format!("the record names key {} issued by {}; a device key's record issued by {person} is needed", r.sub, r.iss),
+        ));
+    }
+    let types = identity_types(&r.payload);
+    let bound: Vec<&str> = types.iter().map(String::as_str).collect();
+    if bound.is_empty() || bound.iter().any(|t| matches!(*t, "node" | "agent")) {
+        return Err(refuse(
+            "add_device.record_not_a_device_key",
+            format!("the record's identity types are {types:?}; a person's device key is a user key"),
+        ));
+    }
+    let d = pr::occurrence(
+        pen,
+        &Occurrence {
+            kind: OccurrenceKind::DeviceUnderPerson { bound_key_types: &bound },
+            identity_key_id: person,
+            occurrence_key_id: &device,
+            device_class,
+            asserted_at_ms: now_ms,
+            valid_until_ms: None,
+            hardware_attestation: None,
+            encryption_pubkeys: None,
+            transport: None,
+            dial_hints: &[],
+            head,
+            further_heads: further,
+            cites: &[],
+            room_binding_xwing_pubkey: Some(binding),
+            at: ciris_persist::ask::produce::BindingScope::SelfScope,
+            for_key_id: None,
+        },
+    )
+    .map_err(|e| refuse("add_device.occurrence_refused", e.to_string()))?;
+    Ok((device, d))
+}
+
 impl RoomsHost {
     /// Put one statement and require the door kept it. A refusal is the
     /// door's, by its words.
@@ -123,6 +188,37 @@ impl RoomsHost {
         })
     }
 
+    /// What a change of `person`'s device list names as its head here, and the
+    /// further ones of a list that forked.
+    pub(crate) async fn list_heads(&self, person: &str) -> Result<(Digest32, Vec<Digest32>), Refusal> {
+        let dir = self.engine.federation_directory();
+        let heads = ciris_persist::federation::edition2::occurrence::current_roster_heads(dir.as_ref(), person)
+            .await
+            .ok()
+            .flatten();
+        match heads {
+            Some((h, f)) => Ok((h.0, f.into_iter().map(|r| r.0).collect())),
+            None => {
+                let st = self
+                    .person_record(person)
+                    .await?
+                    .ok_or_else(|| Refusal::new(409, "rooms.person_record_not_held", person.to_owned()))?;
+                Ok((RowId::of_statement(&st).ok_or_else(|| store("person key record"))?.0, Vec::new()))
+            }
+        }
+    }
+
+    /// What the store that a device key would lie in is sealed by: whether by
+    /// this device's hardware, and persist's words for it. Read from the store as
+    /// it was opened, never from a marker or a name beside it.
+    ///
+    /// # Errors
+    /// The sealed store.
+    pub(crate) async fn device_key_store(&self) -> Result<(bool, String), Refusal> {
+        let said = self.voices().await?.kv.custody().to_owned();
+        Ok((said.starts_with("Hardware:"), said))
+    }
+
     /// **A**: seat the device of a confirmed join under `person` (whose pen
     /// this is): put the device key's record (issued by the person), then the
     /// person's voice of the `DeviceUnderPerson` occurrence. Refused, with
@@ -138,70 +234,11 @@ impl RoomsHost {
         binding: &[u8],
         device_class: &str,
     ) -> Result<Seated, Refusal> {
-        use ciris_persist::ask::produce::{Occurrence, OccurrenceKind};
-        let r = rows::decode_statement(record)
-            .map_err(|why| refuse("add_device.record_malformed", format!("the device key record does not decode: {why}")))?;
-        if r.family != ciris_verify_core::edition2::keys::KEY_RECORD_FAMILY {
-            return Err(refuse("add_device.record_malformed", format!("a {} row, not a key:record", r.family)));
-        }
-        let device = identity_ref(&r.kid);
-        if r.sub != device || r.iss != person.iss() || device == person.iss() {
-            return Err(refuse(
-                "add_device.record_not_issued_by_the_person",
-                format!(
-                    "the record names key {} issued by {}; a device key's record issued by {} is needed",
-                    r.sub,
-                    r.iss,
-                    person.iss()
-                ),
-            ));
-        }
-        let types = identity_types(&r.payload);
-        let bound: Vec<&str> = types.iter().map(String::as_str).collect();
-        if bound.is_empty() || bound.iter().any(|t| matches!(*t, "node" | "agent")) {
-            return Err(refuse(
-                "add_device.record_not_a_device_key",
-                format!("the record's identity types are {types:?}; a person's device key is a user key"),
-            ));
-        }
         // Draft the occurrence first: a refusal by the producer writes nothing.
         let dir = self.engine.federation_directory();
-        let heads = ciris_persist::federation::edition2::occurrence::current_roster_heads(dir.as_ref(), person.iss())
-            .await
-            .ok()
-            .flatten();
-        let (head, further): (Digest32, Vec<Digest32>) = match heads {
-            Some((h, f)) => (h.0, f.into_iter().map(|r| r.0).collect()),
-            None => {
-                let st = self
-                    .person_record(person.iss())
-                    .await?
-                    .ok_or_else(|| Refusal::new(409, "rooms.person_record_not_held", person.iss().to_owned()))?;
-                (RowId::of_statement(&st).ok_or_else(|| store("person key record"))?.0, Vec::new())
-            }
-        };
-        let d = pr::occurrence(
-            &person.pen,
-            &Occurrence {
-                kind: OccurrenceKind::DeviceUnderPerson { bound_key_types: &bound },
-                identity_key_id: person.iss(),
-                occurrence_key_id: &device,
-                device_class,
-                asserted_at_ms: super::now_ms(),
-                valid_until_ms: None,
-                hardware_attestation: None,
-                encryption_pubkeys: None,
-                transport: None,
-                dial_hints: &[],
-                head: &head,
-                further_heads: &further,
-                cites: &[],
-                room_binding_xwing_pubkey: Some(binding),
-                at: ciris_persist::ask::produce::BindingScope::SelfScope,
-                for_key_id: None,
-            },
-        )
-        .map_err(|e| refuse("add_device.occurrence_refused", e.to_string()))?;
+        let (head, further) = self.list_heads(person.iss()).await?;
+        let (device, d) =
+            device_occurrence_draft(&person.pen, record, binding, device_class, &head, &further, super::now_ms())?;
         self.put_kept(record, "key:record (device key, issued by the person)").await?;
         let statement = person
             .sign(&d)
@@ -377,5 +414,69 @@ impl RoomsHost {
             .await
             .map_err(store)?;
         Ok(dw.pen.iss.clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::Voices;
+    use std::path::Path;
+    use std::sync::Arc;
+
+    fn every_file(dir: &Path) -> Vec<(std::path::PathBuf, Vec<u8>)> {
+        let mut out = Vec::new();
+        for e in std::fs::read_dir(dir).unwrap().flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                out.extend(every_file(&p));
+            } else {
+                out.push((p.clone(), std::fs::read(&p).unwrap()));
+            }
+        }
+        out
+    }
+
+    /// The seeds of a device key, both halves, and of the key invitations are
+    /// sealed to lie in the sealed store and nowhere in plain: not in it, not in
+    /// the node's database, not in what either writes beside it (the WAL), while
+    /// the store is open and after it was closed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_secrets_of_a_device_key_are_nowhere_in_plain() {
+        use base64::Engine as _;
+        let tmp = std::env::temp_dir().join(format!("device-key-secrets-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let signer = crate::ceremony_sign::seed_signer(&[7; 32], &[8; 32]).await.unwrap();
+        let dsn = format!("sqlite:///{}", tmp.join("ciris_engine.db").display());
+        let engine = Arc::new(ciris_persist::prelude::Engine::with_signer(signer, &dsn).await.unwrap());
+        let voices = Voices::open(&engine, &tmp.join("data")).await.unwrap();
+        let (_, minted) = voices.device_minting("somebody").await.unwrap();
+        assert!(minted);
+        voices.binding("somebody").await.unwrap();
+        let seeds = voices.kv.get(b"device/somebody").await.unwrap().expect("the device key's seeds");
+        let xwing = voices.kv.get(b"binding/somebody").await.unwrap().expect("the binding key's seed");
+        assert_eq!((seeds.len(), xwing.len()), (64, 32), "both halves are one entry");
+        let secrets = [&seeds[..32], &seeds[32..], &xwing[..]];
+
+        let look = |when: &str| {
+            let files = every_file(&tmp);
+            assert!(files.iter().any(|(p, _)| p.ends_with("server-room-voices.db")), "the sealed store is where it is looked for");
+            for (path, bytes) in &files {
+                for s in secrets {
+                    // In base64 the first 30 bytes read the same whatever follows.
+                    let b64 = base64::engine::general_purpose::STANDARD.encode(&s[..30]);
+                    let url = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&s[..30]);
+                    let hex = hex::encode(s);
+                    for (form, what) in [("raw", s), ("hex", hex.as_bytes()), ("base64", b64.as_bytes()), ("base64url", url.as_bytes())] {
+                        assert!(!bytes.windows(what.len()).any(|w| w == what), "{when}: {} holds a secret, {form}", path.display());
+                    }
+                }
+            }
+        };
+        look("open");
+        drop(voices);
+        drop(engine);
+        look("closed");
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
