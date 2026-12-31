@@ -793,7 +793,7 @@ impl Voices {
             tracing::warn!(
                 key_store = kv.custody(),
                 "this device has a security chip, and this home's sealed store does not lie under it: a home gets the \
-                 one or the other at its first start, by whether CIRIS_DATA_DIR was set and the chip could be reached"
+                 one or the other at its first start and keeps it, and this one's root is in software"
             );
         }
         Ok(Self { kv, pairs: tokio::sync::Mutex::new(None) })

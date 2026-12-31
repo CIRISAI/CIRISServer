@@ -336,6 +336,38 @@ pub fn pin_process_tier(home: &Path) -> HomeTier {
     pin_tier_for(home)
 }
 
+/// **A new home's sealed stores lie under the chip where there is one**
+/// (CIRISServer#1168; the owner, 2026-12-31: the TPM by default if there is one).
+///
+/// The keys of a person's device, of their rooms and of the kept sign-ins lie in
+/// stores whose root persist seals: under the TPM where it knows a directory for
+/// it (`$CIRIS_DATA_DIR/keyring`), else with a root in software, kept in the
+/// store itself. An app with an assistant names the directory; a node started
+/// with `--home` alone did not, so its home had a software root on a computer
+/// with a chip, beside a node key that was under it. The home's first start
+/// decides, and what it decided stays.
+///
+/// So this names `<home>/data` for a home that has no store yet, and again at
+/// every later start of a home that has its seal there. A home from before keeps
+/// the root it has. What the environment names is left as it is. Linux alone: on
+/// a Mac and on Windows nobody has tried it for a node without the app.
+pub fn name_sealed_root_dir(data_dir: &Path) {
+    let named = std::env::var_os("CIRIS_DATA_DIR").is_some_and(|v| !v.is_empty());
+    if cfg!(target_os = "linux") && !named && root_goes_under(data_dir) {
+        // SAFETY: as in `pin_tier_for`: the first boot step, before any thread
+        // this crate spawns reads the environment.
+        unsafe { std::env::set_var("CIRIS_DATA_DIR", data_dir) };
+        tracing::info!(dir = %data_dir.join("keyring").display(), "the root of this home's sealed stores is looked for here");
+    }
+}
+
+/// No store yet, or a root sealed here before.
+fn root_goes_under(data_dir: &Path) -> bool {
+    let sealed_here = std::fs::read_dir(data_dir.join("keyring"))
+        .is_ok_and(|d| d.flatten().any(|e| e.file_name().to_string_lossy().ends_with(".tpmplugin_seal")));
+    sealed_here || !data_dir.join("ciris_engine.db").exists()
+}
+
 /// What [`pin_process_tier_at_import`] changed: the home it scanned and the
 /// `CIRIS_TPM_PLUGIN` value it replaced. `None` when it changed nothing.
 type ImportPin = Option<(std::path::PathBuf, Option<String>)>;
@@ -474,6 +506,25 @@ fn import_home(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A new home and one whose root was sealed here are named; a home that has a
+    /// store and no seal keeps the root it has.
+    #[test]
+    fn only_a_new_home_or_a_sealed_one_gets_its_root_under_the_chip() {
+        let data = std::env::temp_dir().join(format!("sealed-root-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&data);
+        assert!(root_goes_under(&data), "nothing there yet");
+        std::fs::create_dir_all(data.join("keyring")).unwrap();
+        assert!(root_goes_under(&data), "no store yet");
+        std::fs::write(data.join("ciris_engine.db"), b"a store").unwrap();
+        assert!(!root_goes_under(&data), "a home from before, with a software root");
+        std::fs::write(data.join("keyring/ciris-persist-secrets.master.key"), b"software").unwrap();
+        assert!(!root_goes_under(&data));
+        std::fs::write(data.join("keyring/ciris-persist-secrets.tpmplugin_seal"), b"a seal").unwrap();
+        assert!(root_goes_under(&data), "its root is sealed here");
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
 
     #[test]
     fn a_plugin_seal_with_no_key_behind_it_is_not_a_key() {

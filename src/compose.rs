@@ -163,6 +163,7 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
     // are software-tier must not meet a newly loadable TPM plugin (#783).
     crate::key_tier::apply_apple_store_defaults();
     crate::key_tier::pin_process_tier(&cfg.home);
+    crate::key_tier::name_sealed_root_dir(&cfg.data_dir);
     tracing::info!(
         version = env!("CARGO_PKG_VERSION"),
         substrate = crate::substrate_line(),

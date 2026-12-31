@@ -137,9 +137,9 @@ async fn terms(State(st): State<Routes>, headers: HeaderMap, body: axum::body::B
             "this_device.no_hardware_store",
             "This device's keys are kept in software here, not under its security chip, so no key was made.",
             format!(
-                "{key_store}. A home gets a root under the chip or one in software at its first start, and keeps it. \
-                 Take a new home, and start its node from the first time on with access to the chip and with \
-                 CIRIS_DATA_DIR=<home>/data set"
+                "{key_store}. A home gets a root under the chip or one in software at its first start, and keeps it: \
+                 this one's is in software. Take a new home, and start its node from the first time on with access to \
+                 the chip"
             ),
         );
     }
@@ -255,9 +255,8 @@ The node makes a key of its own; the keyset is read in place for one signature
 and nothing of it is written or sent. The node's key lies in its sealed store,
 under this device's security chip (TPM, keystore). A home that keeps its keys in
 software is refused before a key is made, unless you pass --software-key. Which
-of the two a home has is decided at its first start. For one under the chip start
-the node of a new home, the first time and every time after, with access to the
-chip and with CIRIS_DATA_DIR=<home>/data in its environment.
+of the two a home has is decided at its first start: start the node of a new home
+with access to the chip from the first time on.
 Not for a server: that one is claimed and holds no key of yours.
 Shows what will be signed and asks, unless you pass --yes.";
 
