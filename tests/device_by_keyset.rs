@@ -194,7 +194,7 @@ async fn the_portable_keyset_makes_the_laptop_a_device_of_its_persons() {
     // 4. The person's server reads it, over the mesh.
     let began = Instant::now();
     let reader = ciris_server::identity::portable_owner_local_signer(&keys, "k").await.unwrap();
-    let store = files(&server.home).into_iter().map(|(p, _)| p).find(|p| p.ends_with("ciris.db")).expect("the server's store");
+    let store = server.home.join("data/ciris_engine.db");
     let store = Engine::with_signer_pre_genesis(Arc::new(reader), &format!("sqlite:///{}", store.display())).await.expect("its store");
     let dir = store.federation_directory();
     loop {
