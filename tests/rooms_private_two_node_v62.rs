@@ -1190,13 +1190,12 @@ async fn a_member_of_three_leaves_and_is_invited_back() {
     let _ = (std::fs::remove_dir_all(&a.home), std::fs::remove_dir_all(&b.home), std::fs::remove_dir_all(&c.home));
 }
 
-/// 0.7.13: a member's leaving reaches a node without a row it names (the
-/// leaver's newest message there, `refs.trusted_through`). The room goes on for
-/// that node, with the leaver still in it; what is missing is fetched as soon as
-/// somebody who holds it is reached, and from then on the leaver is out and the
-/// node's next message is under a key the leaver has not.
+/// 0.7.13: a member's leaving reaches a node that is away, without the leaver's
+/// last message. It counts there at once: the leaver is out, and the first thing the
+/// node writes when it is back is under a key the leaver has not. The message comes
+/// with the node's catching up.
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
-async fn a_leaving_that_came_alone_counts_once_the_rest_is_here() {
+async fn a_leaving_that_came_alone_counts_at_once() {
     use std::time::{Duration, Instant};
     let ([a, b, c], id, [_, _, c_voice]) = three_seated(["ra", "rb", "rc"], 0xa1).await;
     let (st, s) = b.post(&format!("/v1/chat/{id}/messages"), json!({"body": "all three are here"})).await;
@@ -1224,24 +1223,22 @@ async fn a_leaving_that_came_alone_counts_once_the_rest_is_here() {
     let said = a.engine.federation_directory().edition2_voices(&row).await.expect("A's store").remove(0);
     b.engine.put_edition2_statement(&said, None).await.expect("step 9: B's store takes the leaving");
     let r = roster_on(&b, &id).await;
-    assert!(r.contains(&c_voice), "step 9: the leaving waits for C's last message, and C is in: {r:?}");
-    let (st, s) = b.post(&format!("/v1/chat/{id}/messages"), json!({"body": "written while away"})).await;
-    assert_eq!(st.as_u16(), 200, "step 9: the room goes on for B: {s}");
-    println!("step 9: B holds the leaving alone: {r:?}");
+    assert!(r.len() == 2 && !r.contains(&c_voice), "step 9: C is still in for B, who holds the leaving: {r:?}");
+    let (_, t) = b.get(&format!("/v1/chat/{id}/messages")).await;
+    assert!(body_of(&t, "that was it").is_none(), "step 9: B holds C's last message already: {t}");
+    println!("step 9: C is out for B by the leaving alone");
 
-    // B is back.
+    // B is back, and the first thing B does is to write.
     let back = Instant::now();
     let b = b.started_again(format!("127.0.0.1:{}", free_port()).parse().unwrap(), to_a).await;
-    let r = rooms_support::until(120, || gone(&b, &id)).await;
-    let took = back.elapsed();
-    assert!(r.is_some(), "step 10: B never read C gone: {:?}; notes {:?}", roster_on(&b, &id).await, b.rooms.notes());
-    println!("step 10: B read C gone {took:?} after its start");
-    assert!(took < Duration::from_secs(60), "step 10: what was missing took {took:?}");
     let (st, s) = b.post(&format!("/v1/chat/{id}/messages"), json!({"body": "after C left"})).await;
-    assert_eq!(st.as_u16(), 200, "step 11 send: {s}");
-    assert!(reads(&a, &id, "after C left", 120).await, "step 11: A never read B's message");
+    assert_eq!(st.as_u16(), 200, "step 10 send: {s}");
+    assert!(reads(&b, &id, "that was it", 60).await, "step 10: C's last message never came to B; notes {:?}", b.rooms.notes());
+    println!("step 10: B reads C's last message {:?} after its start", back.elapsed());
+    assert!(reads(&a, &id, "after C left", 60).await, "step 10: A never read what B wrote first");
+    println!("step 10: A reads what B wrote first, {:?} after B's start", back.elapsed());
     assert!(!opens_on(&c, &id, "after C left", 30).await, "step 11: C's node opened a message written after C left");
-    println!("step 11: B's next message opens on A, not on C's node");
+    println!("step 11: and it does not open on C's node");
     let _ = (std::fs::remove_dir_all(&a.home), std::fs::remove_dir_all(&b.home), std::fs::remove_dir_all(&c.home));
 }
 
