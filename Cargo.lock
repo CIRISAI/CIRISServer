@@ -360,7 +360,7 @@ dependencies = [
  "bitflags 2.13.1",
  "cexpr",
  "clang-sys",
- "itertools 0.12.1",
+ "itertools 0.10.5",
  "log",
  "prettyplease",
  "proc-macro2",
@@ -753,8 +753,8 @@ dependencies = [
 
 [[package]]
 name = "ciris-crypto"
-version = "27.4.0"
-source = "git+https://github.com/CIRISAI/CIRISVerify?tag=v27.4.0#1abdcbd7c60a72f169d4a8c034bca133289f4090"
+version = "27.4.1"
+source = "git+https://github.com/CIRISAI/CIRISVerify?tag=v27.4.1#6f30946882a14d326061d44d8bdebf8428284b21"
 dependencies = [
  "aes-gcm 0.10.3",
  "chacha20poly1305 0.10.1",
@@ -782,8 +782,8 @@ dependencies = [
 
 [[package]]
 name = "ciris-edge"
-version = "47.11.0"
-source = "git+https://github.com/CIRISAI/CIRISEdge?tag=v47.11.0#4eb9661aae6be165778d0c96ba0dc69ad4f34daa"
+version = "47.11.1"
+source = "git+https://github.com/CIRISAI/CIRISEdge?rev=c1b86478c7d9f4e49a69ce638588b6441ded0c8c#c1b86478c7d9f4e49a69ce638588b6441ded0c8c"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -819,13 +819,13 @@ dependencies = [
 
 [[package]]
 name = "ciris-kernel"
-version = "0.16.2"
-source = "git+https://github.com/CIRISAI/CIRISKernel?tag=kernel-v0.16.2#84c40ac753eb021d163c22b6d487c3ccc43f3fa8"
+version = "0.17.0"
+source = "git+https://github.com/CIRISAI/CIRISKernel?tag=kernel-v0.17.0#65d1ba4d8d68e2766e590b06ae37b97bdcf06d29"
 
 [[package]]
 name = "ciris-keyring"
-version = "27.4.0"
-source = "git+https://github.com/CIRISAI/CIRISVerify?tag=v27.4.0#1abdcbd7c60a72f169d4a8c034bca133289f4090"
+version = "27.4.1"
+source = "git+https://github.com/CIRISAI/CIRISVerify?tag=v27.4.1#6f30946882a14d326061d44d8bdebf8428284b21"
 dependencies = [
  "aes-gcm 0.10.3",
  "async-trait",
@@ -861,8 +861,8 @@ dependencies = [
 
 [[package]]
 name = "ciris-persist"
-version = "63.9.0"
-source = "git+https://github.com/CIRISAI/CIRISPersist?tag=v63.9.0#240124d06dbead48bce9b550670b2e4324d2b73e"
+version = "63.10.1"
+source = "git+https://github.com/CIRISAI/CIRISPersist?tag=v63.10.1#37efa020228fbd385f87190b345a5b3d0ee43d1c"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -909,7 +909,7 @@ dependencies = [
 
 [[package]]
 name = "ciris-server"
-version = "0.7.12"
+version = "0.7.13"
 dependencies = [
  "aes-gcm 0.10.3",
  "anyhow",
@@ -967,8 +967,8 @@ dependencies = [
 
 [[package]]
 name = "ciris-verify-core"
-version = "27.4.0"
-source = "git+https://github.com/CIRISAI/CIRISVerify?tag=v27.4.0#1abdcbd7c60a72f169d4a8c034bca133289f4090"
+version = "27.4.1"
+source = "git+https://github.com/CIRISAI/CIRISVerify?tag=v27.4.1#6f30946882a14d326061d44d8bdebf8428284b21"
 dependencies = [
  "android_system_properties",
  "base64 0.21.7",
@@ -1010,8 +1010,8 @@ dependencies = [
 
 [[package]]
 name = "ciris-verify-ffi"
-version = "27.4.0"
-source = "git+https://github.com/CIRISAI/CIRISVerify?tag=v27.4.0#1abdcbd7c60a72f169d4a8c034bca133289f4090"
+version = "27.4.1"
+source = "git+https://github.com/CIRISAI/CIRISVerify?tag=v27.4.1#6f30946882a14d326061d44d8bdebf8428284b21"
 dependencies = [
  "aes-gcm 0.10.3",
  "android_logger",
@@ -3459,8 +3459,8 @@ checksum = "bbd2bcb4c963f2ddae06a2efc7e9f3591312473c50c6685e1f298068316e66fe"
 
 [[package]]
 name = "leviculum-alloc"
-version = "0.36.0+ciris.5"
-source = "git+https://github.com/CIRISAI/leviculum?tag=v0.36.0%2Bciris.5#541c7a16598cd6122a61d90d0fb92f04b5c9ba78"
+version = "0.36.0+ciris.6"
+source = "git+https://github.com/CIRISAI/leviculum?tag=v0.36.0%2Bciris.6#c3a51ae73f58175b66d98e876c9bf027a64c6639"
 dependencies = [
  "libc",
 ]
@@ -3468,7 +3468,7 @@ dependencies = [
 [[package]]
 name = "leviculum-announce-policy"
 version = "0.1.0"
-source = "git+https://github.com/CIRISAI/leviculum?tag=v0.36.0%2Bciris.5#541c7a16598cd6122a61d90d0fb92f04b5c9ba78"
+source = "git+https://github.com/CIRISAI/leviculum?tag=v0.36.0%2Bciris.6#c3a51ae73f58175b66d98e876c9bf027a64c6639"
 dependencies = [
  "leviculum-telemetry-policy",
 ]
@@ -3476,7 +3476,7 @@ dependencies = [
 [[package]]
 name = "leviculum-ble-tx"
 version = "0.1.0"
-source = "git+https://github.com/CIRISAI/leviculum?tag=v0.36.0%2Bciris.5#541c7a16598cd6122a61d90d0fb92f04b5c9ba78"
+source = "git+https://github.com/CIRISAI/leviculum?tag=v0.36.0%2Bciris.6#c3a51ae73f58175b66d98e876c9bf027a64c6639"
 dependencies = [
  "leviculum-core",
 ]
@@ -3484,15 +3484,15 @@ dependencies = [
 [[package]]
 name = "leviculum-channel-access"
 version = "0.1.0"
-source = "git+https://github.com/CIRISAI/leviculum?tag=v0.36.0%2Bciris.5#541c7a16598cd6122a61d90d0fb92f04b5c9ba78"
+source = "git+https://github.com/CIRISAI/leviculum?tag=v0.36.0%2Bciris.6#c3a51ae73f58175b66d98e876c9bf027a64c6639"
 dependencies = [
  "leviculum-core",
 ]
 
 [[package]]
 name = "leviculum-core"
-version = "0.36.0+ciris.5"
-source = "git+https://github.com/CIRISAI/leviculum?tag=v0.36.0%2Bciris.5#541c7a16598cd6122a61d90d0fb92f04b5c9ba78"
+version = "0.36.0+ciris.6"
+source = "git+https://github.com/CIRISAI/leviculum?tag=v0.36.0%2Bciris.6#c3a51ae73f58175b66d98e876c9bf027a64c6639"
 dependencies = [
  "aes 0.8.4",
  "aes 0.9.4",
@@ -3513,8 +3513,8 @@ dependencies = [
 
 [[package]]
 name = "leviculum-lxmf"
-version = "0.36.0+ciris.5"
-source = "git+https://github.com/CIRISAI/leviculum?tag=v0.36.0%2Bciris.5#541c7a16598cd6122a61d90d0fb92f04b5c9ba78"
+version = "0.36.0+ciris.6"
+source = "git+https://github.com/CIRISAI/leviculum?tag=v0.36.0%2Bciris.6#c3a51ae73f58175b66d98e876c9bf027a64c6639"
 dependencies = [
  "leviculum-core",
  "rand_core 0.6.4",
@@ -3526,20 +3526,20 @@ dependencies = [
 [[package]]
 name = "leviculum-queue-budget"
 version = "0.1.0"
-source = "git+https://github.com/CIRISAI/leviculum?tag=v0.36.0%2Bciris.5#541c7a16598cd6122a61d90d0fb92f04b5c9ba78"
+source = "git+https://github.com/CIRISAI/leviculum?tag=v0.36.0%2Bciris.6#c3a51ae73f58175b66d98e876c9bf027a64c6639"
 
 [[package]]
 name = "leviculum-serial-mux"
 version = "0.1.0"
-source = "git+https://github.com/CIRISAI/leviculum?tag=v0.36.0%2Bciris.5#541c7a16598cd6122a61d90d0fb92f04b5c9ba78"
+source = "git+https://github.com/CIRISAI/leviculum?tag=v0.36.0%2Bciris.6#c3a51ae73f58175b66d98e876c9bf027a64c6639"
 dependencies = [
  "leviculum-core",
 ]
 
 [[package]]
 name = "leviculum-std"
-version = "0.36.0+ciris.5"
-source = "git+https://github.com/CIRISAI/leviculum?tag=v0.36.0%2Bciris.5#541c7a16598cd6122a61d90d0fb92f04b5c9ba78"
+version = "0.36.0+ciris.6"
+source = "git+https://github.com/CIRISAI/leviculum?tag=v0.36.0%2Bciris.6#c3a51ae73f58175b66d98e876c9bf027a64c6639"
 dependencies = [
  "bluer",
  "clap",
@@ -3586,7 +3586,7 @@ dependencies = [
 [[package]]
 name = "leviculum-telemetry-policy"
 version = "0.1.0"
-source = "git+https://github.com/CIRISAI/leviculum?tag=v0.36.0%2Bciris.5#541c7a16598cd6122a61d90d0fb92f04b5c9ba78"
+source = "git+https://github.com/CIRISAI/leviculum?tag=v0.36.0%2Bciris.6#c3a51ae73f58175b66d98e876c9bf027a64c6639"
 
 [[package]]
 name = "libbz2-rs-sys"
