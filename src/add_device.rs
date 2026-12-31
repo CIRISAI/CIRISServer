@@ -3435,8 +3435,8 @@ pub fn router(engine: Arc<Engine>, user_seed_dir: std::path::PathBuf, rooms: Roo
         )
         .route("/v1/self/add-device/{link}/confirm", axum::routing::post(confirm))
         .route("/v1/self/add-device/{link}/deny", axum::routing::post(deny))
-        .with_state(state);
-    setup.merge(owner)
+        .with_state(state.clone());
+    setup.merge(owner).merge(crate::device_by_keyset::router(state.chat))
 }
 
 /// **Is `record` a roster key of `fed_id`, named the way CC 3.3.6.3 names one?**

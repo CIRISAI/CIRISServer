@@ -285,6 +285,7 @@ const VOICES_FILE: &str = "server-room-voices.db";
 
 // 0.6 rev 19: add a device (the persist half; `crate::add_device` drives it).
 mod device_add;
+pub(crate) use device_add::device_occurrence_draft;
 pub use device_add::{JoinOffer, Seated};
 
 // 0.7.2: this device's seat in the rooms' MLS groups.
@@ -474,7 +475,7 @@ fn all_heads(head: &Digest32, further: &[Digest32]) -> Vec<Digest32> {
     std::iter::once(*head).chain(further.iter().copied()).collect()
 }
 
-fn now_ms() -> u64 {
+pub(crate) fn now_ms() -> u64 {
     u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or(0)
 }
 

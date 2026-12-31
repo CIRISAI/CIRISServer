@@ -779,6 +779,11 @@ KNOWN_UNLOCALIZED: Tuple[str, ...] = (
     # room.
     # QUEUED 0.7.2, read by ceremony tools and test builds only (no client
     # screen shows them):
+    # QUEUED 0.7.13: read by a command alone (`identity add-device`); no screen
+    # shows them yet.
+    "this_device.no_hardware_store",
+    "this_device.not_asked",
+    "this_device.not_what_was_asked",
     # QUEUED 0.7.12: for the client's version with the notifications page and the
     # pages of requests; it shows the server's sentence until then.
     "connect.in_too_many",
