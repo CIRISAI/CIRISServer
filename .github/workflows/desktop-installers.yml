@@ -31,11 +31,11 @@ on:
       upgrade_from:
         description: "Windows upgrade leg: agent version installed first (pip)"
         required: false
-        default: "2.23.1"
+        default: "3.1.4"
       upgrade_to:
         description: "Windows upgrade leg: version `ciris-agent upgrade --to` installs while CIRIS runs"
         required: false
-        default: "2.23.2"
+        default: "3.1.5"
   # THE AGENT'S RELEASE calls this (Eric 2026-11-29: the installers are agent
   # release assets). CIRISAgent's release job calls
   #   uses: CIRISAI/CIRISServer/.github/workflows/desktop-installers.yml@main
@@ -232,12 +232,13 @@ jobs:
     # run_upgrade exists only under workflow_call; on a direct dispatch it is null, and
     # `null != false` is false in Actions (both coerce to 0), which skipped the leg
     # (run 46354294185). Compare its text instead: only an explicit false skips.
-    if: format('{0}', inputs.run_upgrade) != 'false'
+    # And not only when all five payloads were built: a missing Mac took this leg away.
+    if: ${{ !cancelled() && needs.windows.result == 'success' && format('{0}', inputs.run_upgrade) != 'false' }}
     runs-on: windows-latest
     timeout-minutes: 45
     env:
-      FROM: ${{ inputs.upgrade_from || '2.23.1' }}
-      TO: ${{ inputs.upgrade_to || '2.23.2' }}
+      FROM: ${{ inputs.upgrade_from || '3.1.4' }}
+      TO: ${{ inputs.upgrade_to || '3.1.5' }}
     steps:
       - uses: actions/download-artifact@v4
         with:
