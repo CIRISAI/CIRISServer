@@ -8,10 +8,15 @@
 # into that payload, so the app must stay where the user can write it
 # (/Applications for an admin user, or ~/Applications).
 #
-# UNSIGNED for 2.24 (Eric 2026-11-27): Gatekeeper will say the app is from an
-# unidentified developer; right-click > Open the first time. SIGNING goes in the
-# marked step below once an Apple Developer ID exists (codesign --deep with the
-# hardened runtime, then notarytool and stapler on the .dmg).
+# SIGNING: with CIRIS_MAC_IDENTITY set (a Developer ID Application identity in the
+# keychain, or - for ad hoc) the app and the .dmg are signed; notarize.sh then has
+# Apple check the .dmg. Without it the app is unsigned, and Gatekeeper says it is
+# from an unidentified developer.
+#
+# An in-place upgrade changes the app, so its signature no longer matches then.
+# macOS checks an app whole when it is first opened, not at each start: the
+# upgraded app goes on running, but a copy of it carried to another Mac may be
+# refused there.
 set -eu
 
 payload=$1
@@ -24,16 +29,14 @@ app="$work/CIRIS.app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp -a "$payload" "$app/Contents/Resources/payload"
 
-cat > "$app/Contents/MacOS/CIRIS" <<'EOF'
-#!/bin/sh
-# CIRIS.app: payload.json launch_argv, run from the payload directory. Never the
-# payload's bin/ciris-agent (it names the build machine's interpreter), never
-# -I or -s (ciris-no-user-site.pth keeps the user site out).
-here=$(cd "$(dirname "$0")/../Resources/payload" && pwd)
-cd "$here"
-exec "$here/python/bin/python3" -m ciris_engine.cli "$@"
-EOF
-chmod +x "$app/Contents/MacOS/CIRIS"
+here=$(cd "$(dirname "$0")" && pwd)
+target=$(python3 -c "import json;print(json.load(open('$payload/payload.json'))['target'])")
+cc -Wall -Wextra -Werror -Os -arch "${target#macos-}" -mmacosx-version-min=12.0 -o "$app/Contents/MacOS/CIRIS" "$here/launcher.c"
+
+# The launcher keeps Python from writing its cache into the app. The payload has
+# none for part of the standard library, so make that now, once.
+"$app/Contents/Resources/payload/python/bin/python3" -I -m compileall -q -j 0 --invalidation-mode unchecked-hash \
+  "$app/Contents/Resources/payload/python/lib" || echo "build_app.sh: not all of Python's own files compile" >&2
 
 cat > "$app/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -56,13 +59,12 @@ cat > "$app/Contents/Info.plist" <<EOF
 </plist>
 EOF
 
-# SIGNING: not yet (2.24 ships unsigned). With a Developer ID:
-#   codesign --force --deep --options runtime --sign "$CIRIS_MAC_IDENTITY" "$app"
-#   (then notarize and staple the .dmg below)
+if [ -n "${CIRIS_MAC_IDENTITY:-}" ]; then
+  python3 -I "$here/sign_app.py" "$app" --identity "$CIRIS_MAC_IDENTITY"
+fi
 
 mkdir -p "$out"
-arch=$(python3 -c "import json;print(json.load(open('$payload/payload.json'))['target'])")
-dmg="$out/CIRIS-$version-$arch.dmg"
+dmg="$out/CIRIS-$version-$target.dmg"
 ln -s /Applications "$work/Applications"
 # `hdiutil create` fails now and then with "Resource busy" on CI runners
 # (a transient lock on the scratch image): try a few times.
@@ -74,4 +76,8 @@ until hdiutil create -volname "CIRIS $version" -srcfolder "$work" -ov -format UD
   sleep $((n * 10))
 done
 rm -rf "$work"
+case "${CIRIS_MAC_IDENTITY:-}" in
+  ""|-) ;;
+  *) codesign --force --timestamp --sign "$CIRIS_MAC_IDENTITY" "$dmg" ;;
+esac
 echo "$dmg"
