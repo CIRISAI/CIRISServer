@@ -530,7 +530,7 @@ async fn an_agent_is_one_on_every_device_its_owner_adds_it_to() {
 async fn the_home_an_agent_began_on_is_started_over() {
     let _serial = ONE_AT_A_TIME.lock().await;
     let _ = tracing_subscriber::fmt()
-        .with_env_filter("warn,ciris_server::agent_state=info,ciris_server::agent_decisions=info,ciris_server::agent_places=info,ciris_server::auth::ownership=info")
+        .with_env_filter("ciris_edge=debug,ciris_persist=info,warn,ciris_server::agent_state=info,ciris_server::agent_decisions=info,ciris_server::agent_places=info,ciris_server::auth::ownership=info")
         .with_ansi(false)
         .try_init();
     let al: SocketAddr = format!("127.0.0.1:{}", free_port()).parse().unwrap();
