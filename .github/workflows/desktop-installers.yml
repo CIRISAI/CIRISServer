@@ -10,7 +10,9 @@ name: desktop-installers
 # Because the payload is a real interpreter, not a frozen bundle, the app's
 # "Upgrade now" (payload.json upgrade_argv) upgrades it in place.
 #
-# UNSIGNED for 2.24 (Eric 2026-11-27): each shell has a marked SIGNING place.
+# SIGNING: with `sign: true` the Windows installer is signed with Azure Artifact
+# Signing. Everything else is unsigned (Eric 2026-11-27); each shell has a marked
+# SIGNING place.
 # The frozen installers (this repo's windows-installer.yml, the agent's
 # build-windows-installer) retire once this passes install, upgrade and
 # uninstall on Windows.
@@ -29,15 +31,15 @@ on:
       upgrade_from:
         description: "Windows upgrade leg: agent version installed first (pip)"
         required: false
-        default: "2.23.1"
+        default: "3.1.4"
       upgrade_to:
         description: "Windows upgrade leg: version `ciris-agent upgrade --to` installs while CIRIS runs"
         required: false
-        default: "2.23.2"
+        default: "3.1.5"
   # THE AGENT'S RELEASE calls this (Eric 2026-11-29: the installers are agent
   # release assets). CIRISAgent's release job calls
   #   uses: CIRISAI/CIRISServer/.github/workflows/desktop-installers.yml@main
-  #   with: { agent_ref: <its tag> }
+  #   with: { agent_ref: <its tag>, server_ref: <the server's tag> }
   # then downloads the `ciris-installer-<target>` artifacts and attaches them
   # to its own release with its own token. Both repos are public, so no
   # cross-repo token is needed.
@@ -57,10 +59,17 @@ on:
       upgrade_to:
         type: string
         default: ""
+      sign:
+        description: "sign the Windows installer; the caller must grant id-token: write and own the `windows-signing` environment"
+        type: boolean
+        default: false
       server_ref:
-        description: "CIRISServer ref the shells are checked out at (a branch, tag or SHA of THIS repo)"
+        # No default: `main` was one, and its installers/ are older than the
+        # releases' (3.1.4 nearly shipped a Mac app without the right to reach
+        # the home network).
+        description: "CIRISServer ref the shells are checked out at: the tag of the server version in the payload"
         type: string
-        default: main
+        required: true
   push:
     tags: ['v*']
   # A PR that touches the shells runs them (5 legs, 2 macOS: only then).
@@ -80,8 +89,17 @@ jobs:
 
   windows:
     needs: payload
+    # Not only when all five payloads were built: a missing Mac kept Windows and
+    # Linux from being built, too. Its own missing payload stops a leg below.
+    if: ${{ !cancelled() }}
     runs-on: windows-latest
     timeout-minutes: 45
+    # The CALLER's environment (CIRISAgent's). It fixes the OIDC subject that Azure
+    # trusts, whatever the tag, and holds the signing variables. None when unsigned.
+    environment: ${{ inputs.sign && 'windows-signing' || '' }}
+    permissions:
+      contents: read
+      id-token: write   # azure/login by OIDC: no certificate or password is stored
     steps:
       # Under workflow_call (the agent's release) a bare checkout fetches the CALLER's
       # repo, which has no installers/desktop (agent v2.24.1-stable run 46344054525).
@@ -102,18 +120,82 @@ jobs:
         run: |
           python -m pip install -q zstandard
           python -I installers/desktop/stage.py --payload-dir payload-in --out stage --github-output "$GITHUB_OUTPUT"
-      - name: Build the installer (Inno Setup, unsigned)
+      - name: Azure login (signing)
+        if: inputs.sign
+        uses: azure/login@v3
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      # The same pinned tools and options as CIRISAgent's sign-release-installer.yml.
+      - name: Fetch SignTool and the Artifact Signing client (pinned)
+        if: inputs.sign
         shell: pwsh
+        env:
+          SIGN_ENDPOINT: ${{ vars.SIGNING_ENDPOINT }}
+          SIGN_ACCOUNT: ${{ vars.SIGNING_ACCOUNT }}
+          SIGN_PROFILE: ${{ vars.SIGNING_PROFILE }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          foreach ($n in 'SIGN_ENDPOINT','SIGN_ACCOUNT','SIGN_PROFILE') {
+            if (-not [Environment]::GetEnvironmentVariable($n)) { throw "sign: true, but $n is empty in the windows-signing environment" }
+          }
+          # The shells come from server_ref, this workflow from main: an older server_ref would build unsigned.
+          if (-not (Select-String -Quiet -SimpleMatch '#ifdef Sign' installers\desktop\windows\ciris.iss)) { throw "sign: true, but ciris.iss at this server_ref cannot sign: raise server_ref" }
+          $dir = "$env:RUNNER_TEMP\signing"
+          New-Item -ItemType Directory -Force $dir | Out-Null
+          $pkgs = @(
+            @{ id = 'microsoft.windows.sdk.buildtools';  v = '10.0.26100.4188'; sha = '180deb372659029864c10a0c04787833234d64aacd1d2c0661d2c00295d8e022'; to = 'sdk' },
+            @{ id = 'microsoft.artifactsigning.client'; v = '1.0.128';         sha = '74bd7d27e6ce1051409c38d9b46bc8df0400ecd643d51ffbf2ac00869061e40b'; to = 'client' }
+          )
+          foreach ($p in $pkgs) {
+            $zip = "$dir\$($p.to).zip"
+            Invoke-WebRequest "https://api.nuget.org/v3-flatcontainer/$($p.id)/$($p.v)/$($p.id).$($p.v).nupkg" -OutFile $zip
+            $got = (Get-FileHash $zip -Algorithm SHA256).Hash
+            if ($got -ne $p.sha) { throw "$($p.id) $($p.v): sha256 $got, expected $($p.sha)" }
+            Expand-Archive $zip "$dir\$($p.to)" -Force
+          }
+          # Only the Azure CLI login above may be used.
+          @{
+            Endpoint = $env:SIGN_ENDPOINT
+            CodeSigningAccountName = $env:SIGN_ACCOUNT
+            CertificateProfileName = $env:SIGN_PROFILE
+            ExcludeCredentials = @('EnvironmentCredential','WorkloadIdentityCredential','ManagedIdentityCredential',
+              'SharedTokenCacheCredential','VisualStudioCredential','VisualStudioCodeCredential',
+              'AzurePowerShellCredential','AzureDeveloperCliCredential','InteractiveBrowserCredential')
+          } | ConvertTo-Json | Set-Content "$dir\metadata.json" -Encoding utf8NoBOM
+      - name: Build the installer (Inno Setup)
+        shell: pwsh
+        env:
+          SIGN: ${{ inputs.sign && '1' || '' }}
         run: |
           $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
           if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress; }
-          & $iscc /DPayloadDir="$PWD\stage" /DCirisVersion="${{ steps.stage.outputs.version }}" `
+          $signArgs = @()
+          if ($env:SIGN) {
+            $d = "$env:RUNNER_TEMP\signing"
+            # Inno replaces $q with a quote and $f with the quoted file to sign.
+            $cmd = '$q{0}$q sign /v /fd SHA256 /tr http://timestamp.acs.microsoft.com /td SHA256 /dlib $q{1}$q /dmdf $q{2}$q $f' -f `
+              "$d\sdk\bin\10.0.26100.0\x64\signtool.exe", "$d\client\bin\x64\Azure.CodeSigning.Dlib.dll", "$d\metadata.json"
+            $signArgs = @('/DSign', "/Scirissign=$cmd")
+          }
+          & $iscc @signArgs /DPayloadDir="$PWD\stage" /DCirisVersion="${{ steps.stage.outputs.version }}" `
             /DServerVersion="${{ steps.stage.outputs.server }}" /DClientVersion="${{ steps.stage.outputs.client }}" `
             /DOutputDir="$PWD\dist" installers\desktop\windows\ciris.iss
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Get-ChildItem dist
+      - name: Check the signature
+        if: inputs.sign
+        shell: pwsh
+        run: |
+          $sig = Get-AuthenticodeSignature (Get-ChildItem dist\CIRIS-Setup-*.exe)[0].FullName
+          $sig | Format-List Status, StatusMessage, SignerCertificate, TimeStamperCertificate
+          if ($sig.Status -ne 'Valid') { throw "installer signature: $($sig.Status)" }
+          if (-not $sig.TimeStamperCertificate) { throw "installer signature has no timestamp (the certificate lives three days)" }
       - name: Smoke - install, run the payload, reinstall, uninstall
         shell: pwsh
+        env:
+          SIGN: ${{ inputs.sign && '1' || '' }}
         run: |
           $setup = (Get-ChildItem dist\CIRIS-Setup-*.exe)[0].FullName
           $app = "$env:LOCALAPPDATA\Programs\CIRIS"
@@ -127,6 +209,7 @@ jobs:
           Start-Process $setup -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/CURRENTUSER' -Wait
           if (-not (Test-Path "$app\python\python.exe")) { throw "reinstall lost the interpreter" }
           $un = (Get-ChildItem "$app\unins*.exe")[0].FullName
+          if ($env:SIGN -and (Get-AuthenticodeSignature $un).Status -ne 'Valid') { throw "the uninstaller is not signed" }
           Start-Process $un -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART' -Wait
           Start-Sleep -Seconds 5
           if (Test-Path "$app\python") { throw "uninstall left $app\python" }
@@ -149,12 +232,13 @@ jobs:
     # run_upgrade exists only under workflow_call; on a direct dispatch it is null, and
     # `null != false` is false in Actions (both coerce to 0), which skipped the leg
     # (run 46354294185). Compare its text instead: only an explicit false skips.
-    if: format('{0}', inputs.run_upgrade) != 'false'
+    # And not only when all five payloads were built: a missing Mac took this leg away.
+    if: ${{ !cancelled() && needs.windows.result == 'success' && format('{0}', inputs.run_upgrade) != 'false' }}
     runs-on: windows-latest
     timeout-minutes: 45
     env:
-      FROM: ${{ inputs.upgrade_from || '2.23.1' }}
-      TO: ${{ inputs.upgrade_to || '2.23.2' }}
+      FROM: ${{ inputs.upgrade_from || '3.1.4' }}
+      TO: ${{ inputs.upgrade_to || '3.1.5' }}
     steps:
       - uses: actions/download-artifact@v4
         with:
@@ -240,6 +324,9 @@ jobs:
 
   macos:
     needs: payload
+    # Not only when all five payloads were built: a missing Mac kept Windows and
+    # Linux from being built, too. Its own missing payload stops a leg below.
+    if: ${{ !cancelled() }}
     strategy:
       fail-fast: false
       matrix:
@@ -293,6 +380,9 @@ jobs:
 
   linux:
     needs: payload
+    # Not only when all five payloads were built: a missing Mac kept Windows and
+    # Linux from being built, too. Its own missing payload stops a leg below.
+    if: ${{ !cancelled() }}
     strategy:
       fail-fast: false
       matrix:

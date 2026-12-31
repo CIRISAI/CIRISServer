@@ -39,12 +39,17 @@ prefix. `payload.json` is the install's marker: versions, interpreter,
    wrapper that forks. The agent's upgrade checks `systemctl --user show -p
    MainPID` and stops and starts `ciris.service` itself.
 
-## Unsigned (2.24)
+## Signing
 
-The 2.24 installers are unsigned for testing (Eric, 2026-11-27). Windows shows
-SmartScreen's "unknown publisher"; macOS needs right-click > Open the first
-time. Each shell has a marked `SIGNING` place for the Windows certificate and the
-Apple Developer ID (codesign, notarize, staple).
+The Windows installer and its uninstaller are signed with Azure Artifact Signing
+when the caller passes `sign: true` to `desktop-installers.yml`. The publisher is
+CIRIS L3C. The caller grants `id-token: write` and owns the `windows-signing`
+environment, which holds the six variables. Without `sign`, Windows shows
+SmartScreen's "unknown publisher".
+
+The macOS app is unsigned: it needs right-click > Open the first time. Its shell
+has a marked `SIGNING` place for the Apple Developer ID (codesign, notarize,
+staple).
 
 ## Retiring the frozen installers
 
