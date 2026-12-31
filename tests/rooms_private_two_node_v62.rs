@@ -1190,6 +1190,58 @@ async fn a_member_of_three_leaves_and_is_invited_back() {
     let _ = (std::fs::remove_dir_all(&a.home), std::fs::remove_dir_all(&b.home), std::fs::remove_dir_all(&c.home));
 }
 
+/// 0.7.13: a member's leaving reaches a node that is away, without the leaver's
+/// last message. It counts there at once: the leaver is out, and the first thing the
+/// node writes when it is back is under a key the leaver has not. The message comes
+/// with the node's catching up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn a_leaving_that_came_alone_counts_at_once() {
+    use std::time::{Duration, Instant};
+    let ([a, b, c], id, [_, _, c_voice]) = three_seated(["ra", "rb", "rc"], 0xa1).await;
+    let (st, s) = b.post(&format!("/v1/chat/{id}/messages"), json!({"body": "all three are here"})).await;
+    assert_eq!(st.as_u16(), 200, "step 7 send: {s}");
+    assert!(reads(&c, &id, "all three are here", 120).await, "step 7: C never read B's message");
+    let to_a = vec![a.mesh.as_ref().unwrap().listen().expect("A listens")];
+
+    // B is away. C says a last thing and leaves.
+    b.mesh.as_ref().unwrap().shutdown(Duration::from_secs(5)).await;
+    let (st, s) = c.post(&format!("/v1/chat/{id}/messages"), json!({"body": "that was it"})).await;
+    assert_eq!(st.as_u16(), 200, "step 8 send: {s}");
+    assert!(reads(&a, &id, "that was it", 120).await, "step 8: A never read C's last message");
+    let l = left_on(&c, &id, "step 8").await;
+    let row = ciris_persist::federation::edition2::names::RowId(
+        hex::decode(l["attestation_id"].as_str().expect("the row of the leaving")).unwrap().try_into().unwrap(),
+    );
+    async fn gone(n: &rooms_support::Node, id: &str) -> Option<Vec<String>> {
+        let r = roster_on(n, id).await;
+        (r.len() == 2).then_some(r)
+    }
+    let r = rooms_support::until(120, || gone(&a, &id)).await.expect("step 8: A never read C gone");
+    assert!(!r.contains(&c_voice), "step 8: {r:?}");
+
+    // The leaving alone comes to B.
+    let said = a.engine.federation_directory().edition2_voices(&row).await.expect("A's store").remove(0);
+    b.engine.put_edition2_statement(&said, None).await.expect("step 9: B's store takes the leaving");
+    let r = roster_on(&b, &id).await;
+    assert!(r.len() == 2 && !r.contains(&c_voice), "step 9: C is still in for B, who holds the leaving: {r:?}");
+    let (_, t) = b.get(&format!("/v1/chat/{id}/messages")).await;
+    assert!(body_of(&t, "that was it").is_none(), "step 9: B holds C's last message already: {t}");
+    println!("step 9: C is out for B by the leaving alone");
+
+    // B is back, and the first thing B does is to write.
+    let back = Instant::now();
+    let b = b.started_again(format!("127.0.0.1:{}", free_port()).parse().unwrap(), to_a).await;
+    let (st, s) = b.post(&format!("/v1/chat/{id}/messages"), json!({"body": "after C left"})).await;
+    assert_eq!(st.as_u16(), 200, "step 10 send: {s}");
+    assert!(reads(&b, &id, "that was it", 60).await, "step 10: C's last message never came to B; notes {:?}", b.rooms.notes());
+    println!("step 10: B reads C's last message {:?} after its start", back.elapsed());
+    assert!(reads(&a, &id, "after C left", 60).await, "step 10: A never read what B wrote first");
+    println!("step 10: A reads what B wrote first, {:?} after B's start", back.elapsed());
+    assert!(!opens_on(&c, &id, "after C left", 30).await, "step 11: C's node opened a message written after C left");
+    println!("step 11: and it does not open on C's node");
+    let _ = (std::fs::remove_dir_all(&a.home), std::fs::remove_dir_all(&b.home), std::fs::remove_dir_all(&c.home));
+}
+
 async fn moderating(n: &rooms_support::Node, room: &str) -> Value {
     // A node that holds a change and not yet all it names says so (503,
     // `community.undecided`); it is asked again, and has to decide in the end.
