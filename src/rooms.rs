@@ -763,6 +763,15 @@ struct Outgoing {
     sent_as: Option<String>,
 }
 
+/// Whether the keyring reaches a usable TPM here (Linux, through its plugin).
+/// Elsewhere this isn't asked.
+fn chip_is_here() -> bool {
+    #[cfg(target_os = "linux")]
+    return ciris_keyring::tpm_plugin::TpmPlugin::load().is_ok_and(|p| p.available());
+    #[cfg(not(target_os = "linux"))]
+    false
+}
+
 pub struct Voices {
     kv: SealedKv,
     /// The `pairgroup/` facts (room of two → person), read from the store once
@@ -778,6 +787,15 @@ impl Voices {
         let kv = SealedKv::open(&store, data_dir.join(VOICES_FILE))
             .await
             .map_err(|e| anyhow!("sealed voices store: {e}"))?;
+        if !kv.custody().starts_with("Hardware:") && chip_is_here() {
+            // Said once a start: the home looks sealed (the node's own key is under
+            // the chip), and what lies in this store is not.
+            tracing::warn!(
+                key_store = kv.custody(),
+                "this device has a security chip, and this home's sealed store does not lie under it: a home gets the \
+                 one or the other at its first start, by whether CIRIS_DATA_DIR was set and the chip could be reached"
+            );
+        }
         Ok(Self { kv, pairs: tokio::sync::Mutex::new(None) })
     }
 

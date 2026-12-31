@@ -136,7 +136,11 @@ async fn terms(State(st): State<Routes>, headers: HeaderMap, body: axum::body::B
             StatusCode::CONFLICT,
             "this_device.no_hardware_store",
             "This device's keys are kept in software here, not under its security chip, so no key was made.",
-            format!("{key_store}; which of the two a home has is decided at its first start (`identity add-device --help`)"),
+            format!(
+                "{key_store}. A home gets a root under the chip or one in software at its first start, and keeps it. \
+                 Take a new home, and start its node from the first time on with access to the chip and with \
+                 CIRIS_DATA_DIR=<home>/data set"
+            ),
         );
     }
     let offer = match rooms.device_join_offer(&person).await {
