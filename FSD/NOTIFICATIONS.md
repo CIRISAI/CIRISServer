@@ -166,7 +166,8 @@ visible text is always the app's own "Something new in CIRIS".
 | | Apple | Google | Open standard (Web Push, UnifiedPush) |
 |---|---|---|---|
 | Token | device token, `sandbox` | device token | endpoint address |
-| Sent as | visible alert, `mutable-content: 1`, the sealed body as `ciris` | data message, high priority, the sealed body as `sealed` | the sealed body itself, `Urgency`, `TTL`, `Topic` |
+| Sent as | visible alert, `mutable-content: 1`; the sealed body as `ciris` where the app gave keys | data message, high priority, `ciris` is `wake`; the sealed body as `sealed` where the app gave keys | the sealed body itself, `Urgency`, `TTL`, `Topic` |
+| How the app knows it | it is this app's alert; `ciris` only with keys | by `ciris: wake`, never by `sealed` | it opens |
 | Without a sound | no `sound`, `passive` | the app decides | the app decides; `Urgency: normal` |
 | Who shows it | iOS, or our extension with the person's sound | the app | the app |
 | Gateway's key | from the publisher | from the publisher | made by the gateway itself (VAPID) |
