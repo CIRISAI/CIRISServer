@@ -575,4 +575,4 @@ debug = "line-tables-only"
 ciris-crypto = { git = "https://github.com/emooreatx/CIRISEdge", rev = "4c53faaea8e766ca9d20636b8112c0e54ba3e8d6" }
 
 [patch."https://github.com/CIRISAI/CIRISPersist"]
-ciris-persist = { git = "https://www.github.com/CIRISAI/CIRISPersist", rev = "36ac2e0d3f9dff7ac95df91f55192f86e7764b88" }
+ciris-persist = { git = "https://www.github.com/CIRISAI/CIRISPersist", rev = "6536d6dbebcc61f5b5dd308cd2bc0d2b2be147a4" }

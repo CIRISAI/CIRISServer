@@ -837,7 +837,7 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
     // On a successful claim the founder's identity becomes WaRole::Root →
     // UserRole::SystemAdmin, which is what the owner-gated peering requires. Idempotent.
     let bootstrap_outcome =
-        match crate::auth::bootstrap::bootstrap_if_needed(&engine, &this_node).await {
+        match crate::auth::bootstrap::at_start(crate::auth::bootstrap::bootstrap_if_needed(&engine, &this_node).await) {
             Ok(outcome) => {
                 tracing::info!(?outcome, "root-user bootstrap evaluated");
                 // CIRISServer#992: mend a node the old first-run sign-in left

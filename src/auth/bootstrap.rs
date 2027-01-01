@@ -114,6 +114,22 @@ pub enum BootstrapOutcome {
     SeededRoot,
     /// No ROOT and no seed configured — first-run root-claim is available.
     NoSeedAvailable,
+    /// Whether there is an owner could not be read ([`at_start`]): no claim is open.
+    NotRead,
+}
+
+/// What a start makes of it. A record of a sign-in that cannot be read is an error of
+/// the whole list (persist 64), and would otherwise keep the node, and the app with it,
+/// from ever starting again. So it starts: [`is_first_run`] keeps setup shut for as long
+/// as the list cannot be read, and no claim PIN is made. A bad seed still ends the start.
+pub fn at_start(read: Result<BootstrapOutcome, BootstrapError>) -> Result<BootstrapOutcome, BootstrapError> {
+    match read {
+        Err(BootstrapError::Store(e)) => {
+            tracing::error!(error = %e, "whether this node has an owner could not be read: it starts, and setup stays shut");
+            Ok(BootstrapOutcome::NotRead)
+        }
+        other => other,
+    }
 }
 
 /// Errors a bootstrap can surface (kept distinct from a clean no-op).
@@ -1202,13 +1218,22 @@ async fn setup_root(State(st): State<SetupState>, body: axum::body::Bytes) -> Re
     };
 
     // (5) Bind this responsible user as ROOT (race-narrowed: re-check + claim).
-    if let Ok(v) = store::list_by_role(&st.engine, WaRole::Root, 1).await {
-        if !v.is_empty() && placeholder.is_none() {
+    match store::list_by_role(&st.engine, WaRole::Root, 1).await {
+        Ok(v) if !v.is_empty() && placeholder.is_none() => {
             return super::refusal::refuse(
                 StatusCode::CONFLICT,
                 "auth.claim.already_claimed",
                 "root already claimed; first-run setup is closed",
             );
+        }
+        Ok(_) => {}
+        // An owner that cannot be read is no free node.
+        Err(e) => {
+            return super::refusal::refuse(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "auth.claim.store_unavailable",
+                format!("store: {e}"),
+            )
         }
     }
     let identity_key_id = applied.responsible_user_key_id;
@@ -1975,6 +2000,16 @@ async fn setup_consent_disclosure() -> Response {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_sign_in_record_that_cannot_be_read_does_not_keep_the_node_from_starting() {
+        use super::{at_start, store::StoreError, BootstrapError, BootstrapOutcome};
+        let unread = crate::gone::persist::wa_cert::Error::InvalidArgument("a record".into());
+        // No claim PIN is made: that is for `NoSeedAvailable` alone.
+        assert_eq!(at_start(Err(BootstrapError::Store(StoreError::WaCert(unread)))).unwrap(), BootstrapOutcome::NotRead);
+        assert!(at_start(Err(BootstrapError::NotRoot("observer".into()))).is_err(), "a bad seed still ends the start");
+        assert_eq!(at_start(Ok(BootstrapOutcome::NoSeedAvailable)).unwrap(), BootstrapOutcome::NoSeedAvailable);
+    }
+
     /// The consent disclosure is served in the envelope the CLIENT reads.
     ///
     /// The vendored KMP client is the agent's, and its API returns

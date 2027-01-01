@@ -114,6 +114,12 @@ pub(crate) struct Mine {
 }
 
 impl Mine {
+    /// The handle itself: for the device it was made for. An app and a push name it
+    /// by its [`hash`](Self::hash).
+    pub(super) fn handle(&self) -> String {
+        b64(&self.handle)
+    }
+
     pub(crate) fn hash(&self) -> String {
         b64(&hash_of(&self.handle))
     }
