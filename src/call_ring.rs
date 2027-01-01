@@ -172,8 +172,8 @@ impl Alert {
     /// The mode when the client names none: ring a room of at most
     /// [`crate::call_routes::CALL_MAX_PEOPLE`] people, notify a bigger one.
     #[must_use]
-    pub const fn default_for(people_in_room: usize) -> Self {
-        if people_in_room <= crate::call_routes::CALL_MAX_PEOPLE {
+    pub fn default_for(people_in_room: usize) -> Self {
+        if people_in_room <= crate::call_routes::most_people(crate::call_routes::CALL_MAX_PEOPLE) {
             Self::Ring
         } else {
             Self::Notify

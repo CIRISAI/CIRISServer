@@ -87,6 +87,25 @@ pub const CALL_MAX_PEOPLE: usize = 4;
 /// in it says that it does that (`JoinBody::video_people`). With an older
 /// device among them pictures get lost between the new ones too.
 pub const VIDEO_MAX_PEOPLE: usize = 4;
+/// `most`, or what a measuring run asks for with `CIRIS_TEST_CALL_PEOPLE` (2 to
+/// 16, Edge's own limit). Only in a `test-anchor` build, which no release is: a
+/// released node always goes by `most`.
+#[must_use]
+pub fn most_people(most: usize) -> usize {
+    #[cfg(feature = "test-anchor")]
+    {
+        static ASKED: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+        let asked = *ASKED.get_or_init(|| {
+            let n = std::env::var("CIRIS_TEST_CALL_PEOPLE").ok()?.parse().ok().filter(|n| (2..=16).contains(n));
+            tracing::warn!(people = ?n, "call: TEST BUILD, the size of a call is set by CIRIS_TEST_CALL_PEOPLE");
+            n
+        });
+        if let Some(n) = asked {
+            return n;
+        }
+    }
+    most
+}
 /// How long a device in the call may leave that unsaid before the pictures of
 /// the others stop: its word comes a moment after it joins, and an app does not
 /// start a shared screen again by itself.
@@ -137,7 +156,7 @@ fn target_bitrate(bps: u64) -> serde_json::Value {
 /// with `said` people.
 #[must_use]
 pub fn video_max_people(said: usize) -> usize {
-    said.clamp(crate::video_limits::VIDEO_PEOPLE_UNSAID, VIDEO_MAX_PEOPLE)
+    said.clamp(crate::video_limits::VIDEO_PEOPLE_UNSAID, most_people(VIDEO_MAX_PEOPLE))
 }
 
 /// Whether there may be video among `people` people here at `now`, and in a call
@@ -184,15 +203,15 @@ struct VideoNow {
 /// Whether a call of `people` (this device's person included) is within
 /// [`CALL_MAX_PEOPLE`].
 #[must_use]
-pub const fn call_has_room(people: usize) -> bool {
-    people <= CALL_MAX_PEOPLE
+pub fn call_has_room(people: usize) -> bool {
+    people <= most_people(CALL_MAX_PEOPLE)
 }
 
 /// The `call_ended` a node sends before it leaves a call it made too big.
 #[must_use]
 pub fn call_full_json(people: usize) -> serde_json::Value {
     json!({ "type": "call_ended", "ended": "call_full", "reason_id": "call.full",
-            "max_people": CALL_MAX_PEOPLE, "people": people })
+            "max_people": most_people(CALL_MAX_PEOPLE), "people": people })
 }
 
 /// The server's own end for a call that rang with nobody joining.
@@ -1238,6 +1257,30 @@ impl Calls {
             all.insert(format!("call.{k}"), v);
         }
         all
+    }
+
+    /// What Edge measures of the running call: each link to a member, each stream,
+    /// the line and the pacer's budget, beside the counters. `None` when no mesh
+    /// runs.
+    pub async fn numbers(&self) -> Option<serde_json::Value> {
+        let w = self.wire().await?;
+        let egress = self.mesh()?.handle().await.as_ref().and_then(|h| h.egress()).map(|r| *r.borrow());
+        Some(json!({
+            "legs": w.call_leg_stats().iter().map(leg_json).collect::<Vec<_>>(),
+            "streams": w.call_stream_stats().iter().map(stream_json).collect::<Vec<_>>(),
+            "line": w.line().map(|l| json!({
+                "queue_ms": l.queue_ms, "now_ms": l.now_ms, "lost_per_1000": l.lost,
+                "through_bps": l.through_bps, "silent": l.silent, "limited": l.limited,
+            })),
+            "egress": egress.map(|e| json!({
+                "at_ms": e.at_ms, "rate_bps": e.rate_bps, "floor_bps": e.floor_bps, "media_bps": e.media_bps,
+                "backlog_ms": e.backlog_ms, "delivered_bps": e.delivered_bps, "stall": e.stall,
+                "classes": ["control", "audio", "video", "bulk", "blob"],
+                "queued": e.queued, "sent": e.sent, "stale": e.stale, "overflow": e.overflow,
+            })),
+            "counters": self.call_counters().await,
+            "mesh": self.mesh().map(|m| m.metrics_totals()),
+        }))
     }
 
     /// This node's call in `room`.
@@ -3491,6 +3534,42 @@ async fn client_stats(
     StatusCode::NO_CONTENT.into_response()
 }
 
+fn leg_json(l: &ciris_edge::call::core::LegStats) -> serde_json::Value {
+    json!({
+        "member": format!("{:?}", l.member), "link": l.link, "path": format!("{:?}", l.path),
+        "up_for_ms": l.up_for_ms, "opened_ms": l.opened_ms, "rtt_ms": l.rtt_ms, "queue_ms": l.queue_ms,
+        "send_bps": l.send_bps, "recv_bps": l.recv_bps, "datagrams_lost": l.datagrams_lost,
+        "datagrams_replayed": l.datagrams_replayed, "frames_lost": l.frames_lost,
+        "chunks_skipped": l.chunks_skipped, "jitter_ms": l.jitter_ms, "reorder_window": l.reorder_window,
+        "paused_ms": l.paused_ms, "media_congested": l.media_congested, "media_in_shed": l.media_in_shed,
+    })
+}
+
+fn stream_json(s: &ciris_edge::call::core::StreamStats) -> serde_json::Value {
+    json!({
+        "stream": s.stream.to_string(), "own": s.own, "publisher": format!("{:?}", s.publisher),
+        "kind": format!("{:?}", s.kind), "top_layer": format!("{:?}", s.top_layer),
+        "chunks": s.chunks, "bytes": s.bytes, "frames": s.frames, "fps_x100": s.fps_x100,
+        "keyframes_wanted": s.keyframes_wanted, "skipped": s.skipped, "late": s.late,
+        "duplicates": s.duplicates, "frames_incomplete": s.frames_incomplete, "truncated": s.truncated,
+        "since_ms": s.since_ms, "ended_at_ms": s.ended_at_ms,
+    })
+}
+
+/// `GET /v1/chat/{room}/call/numbers`: what this device's call measures, for whoever
+/// measures calls. Read-only, for the owner's session: it names the devices in it.
+async fn numbers(State(st): State<ChatState>, headers: HeaderMap, Path(room): Path<String>) -> Response {
+    let room = st.rooms.call_room(&room).await;
+    if let Err(r) = crate::contacts_chat::require_owner(&st, &headers).await {
+        return r;
+    }
+    let calls = st.rooms.calls();
+    match calls.numbers().await {
+        Some(v) if calls.current(&room).is_some() => (StatusCode::OK, Json(v)).into_response(),
+        _ => refuse_with(StatusCode::CONFLICT, "call.not_joined", "Join the call first.", json!({})),
+    }
+}
+
 fn leave_reason(q: Option<&str>) -> Option<&'static str> {
     match q.map(str::trim) {
         None | Some("" | "left") => Some("left"),
@@ -4301,6 +4380,7 @@ pub(crate) fn routes() -> Router<ChatState> {
         .route("/v1/chat/{room}/call/layers", axum::routing::post(layers))
         .route("/v1/chat/{room}/call/shows", axum::routing::post(shows))
         .route("/v1/chat/{room}/call/stats", axum::routing::post(client_stats))
+        .route("/v1/chat/{room}/call/numbers", axum::routing::get(numbers))
         .route("/v1/chat/{room}/call/relay", axum::routing::post(set_relay))
         .route("/v1/chat/{room}/call/share", axum::routing::post(share).delete(unshare))
         .route("/v1/chat/{room}/call/share/frames", axum::routing::get(share_socket))

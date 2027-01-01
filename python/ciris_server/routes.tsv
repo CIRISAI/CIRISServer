@@ -111,6 +111,7 @@ POST	/v1/chat/{room}/call
 POST	/v1/chat/{room}/call/decline
 GET	/v1/chat/{room}/call/frames
 POST	/v1/chat/{room}/call/layers
+GET	/v1/chat/{room}/call/numbers
 POST	/v1/chat/{room}/call/relay
 DELETE	/v1/chat/{room}/call/share
 POST	/v1/chat/{room}/call/share
