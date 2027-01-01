@@ -2687,6 +2687,11 @@ impl Calls {
             CallEvent::MediaWithheld { stream } => {
                 j.events.put(Some("own_media".into()), json!({ "type": "own_media_withheld", "stream": hex::encode(stream.0) }));
             }
+            // Edge 48 can keep a member's OWN stream of a call. This node never asks for
+            // it, so none of the first two is expected; they are for the log if one comes.
+            CallEvent::Keeping { on, .. } => tracing::warn!(room, on, "call: an own stream is kept, and nobody here asked for it"),
+            CallEvent::KeepingStopped { reason, .. } => tracing::info!(room, reason, "call: an own stream is not kept"),
+            CallEvent::RoomKeeping { keeping } => tracing::debug!(room, ?keeping, "call: what the room says of keeping a call"),
             CallEvent::MediaResumed { withheld_ms } => {
                 j.events.put(Some("own_media".into()), json!({ "type": "own_media_resumed", "withheld_ms": withheld_ms }));
             }
@@ -3536,7 +3541,7 @@ async fn client_stats(
 
 fn leg_json(l: &ciris_edge::call::core::LegStats) -> serde_json::Value {
     json!({
-        "member": format!("{:?}", l.member), "link": l.link, "path": format!("{:?}", l.path),
+        "member": l.member.0.to_string(), "link": l.link, "path": format!("{:?}", l.path),
         "up_for_ms": l.up_for_ms, "opened_ms": l.opened_ms, "rtt_ms": l.rtt_ms, "queue_ms": l.queue_ms,
         "send_bps": l.send_bps, "recv_bps": l.recv_bps, "datagrams_lost": l.datagrams_lost,
         "datagrams_replayed": l.datagrams_replayed, "frames_lost": l.frames_lost,
@@ -3547,7 +3552,7 @@ fn leg_json(l: &ciris_edge::call::core::LegStats) -> serde_json::Value {
 
 fn stream_json(s: &ciris_edge::call::core::StreamStats) -> serde_json::Value {
     json!({
-        "stream": s.stream.to_string(), "own": s.own, "publisher": format!("{:?}", s.publisher),
+        "stream": s.stream.to_string(), "own": s.own, "publisher": s.publisher.0.to_string(),
         "kind": format!("{:?}", s.kind), "top_layer": format!("{:?}", s.top_layer),
         "chunks": s.chunks, "bytes": s.bytes, "frames": s.frames, "fps_x100": s.fps_x100,
         "keyframes_wanted": s.keyframes_wanted, "skipped": s.skipped, "late": s.late,
