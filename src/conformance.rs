@@ -714,6 +714,9 @@ pub async fn declared(engine: &Arc<Engine>) -> DeclaredConformance {
                 crate::notifications::FEATURE.to_owned(),
                 // However many ask to be a contact: pages and a number.
                 crate::contacts_chat::FEATURE_REQUESTS_PAGED.to_owned(),
+                // 0.7.14: a device is taken off by the person's others
+                // (`/v1/self/devices`, and `device_removal` among the events).
+                crate::device_removal::FEATURE.to_owned(),
             ];
             // 0.7.4: the routes this node does not serve reach its folded
             // agent through it (`crate::proxy::BrainProxy`).

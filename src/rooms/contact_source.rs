@@ -21,6 +21,7 @@
 use anyhow::{anyhow, Result};
 
 use super::{now_ms, store, Refusal, RoomsHost, Voices};
+use std::collections::BTreeSet;
 
 /// The way a contact first came to this device.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -135,6 +136,19 @@ impl Voices {
             .map_err(|e| anyhow!("{e}"))
     }
 
+    /// The contacts of whom an address came here before the contact itself
+    /// ([`RoomsHost::came_by_address`]).
+    async fn by_address(&self, person: &str) -> Result<BTreeSet<String>> {
+        let k = format!("by_address/{person}/");
+        let kept = self.kv.list(k.as_bytes()).await.map_err(|e| anyhow!("{e}"))?;
+        Ok(kept.iter().filter_map(|(id, _)| Some(String::from_utf8_lossy(id).strip_prefix(&k)?.to_owned())).collect())
+    }
+
+    async fn set_by_address(&self, person: &str, contact: &str, is: bool) -> Result<()> {
+        let k = format!("by_address/{person}/{contact}");
+        if is { self.kv.put(k.as_bytes(), b"1").await } else { self.kv.delete(k.as_bytes()).await }.map_err(|e| anyhow!("{e}"))
+    }
+
     /// Forget how `contact` came: it was removed or ended here.
     pub(super) async fn drop_contact_source(&self, person: &str, contact: &str) -> Result<()> {
         self.kv
@@ -174,6 +188,35 @@ impl RoomsHost {
         // The contacts list shows it, and it is no statement of the store.
         crate::shared_read::changed();
         Ok(true)
+    }
+
+    /// Another device told where one of `contact`'s is, and this device holds
+    /// nothing of the contact yet. An address reads like a contact that was taken
+    /// over here long ago, so it is noted that this one was not
+    /// (`contacts_chat::adopt_contacts_of_owner` asks).
+    #[doc(hidden)] // public for its test
+    pub async fn note_came_by_address(&self, person: &str, contact: &str) {
+        if let Ok(v) = self.voices().await {
+            if let Err(e) = v.set_by_address(person, contact, true).await {
+                tracing::info!(contact, error = %e, "contacts: that an address came before its contact is not kept");
+            }
+        }
+    }
+
+    /// The contacts of whom only an address came so far, and who are still to be
+    /// taken over.
+    pub(crate) async fn came_by_address(&self, person: &str) -> BTreeSet<String> {
+        match self.voices().await {
+            Ok(v) => v.by_address(person).await.unwrap_or_default(),
+            Err(_) => BTreeSet::new(),
+        }
+    }
+
+    /// The contact is taken over.
+    pub(crate) async fn contact_taken_over(&self, person: &str, contact: &str) {
+        if let Ok(v) = self.voices().await {
+            let _ = v.set_by_address(person, contact, false).await;
+        }
     }
 
     /// Whether `group` is a group of `person` on this device: a room that

@@ -758,14 +758,10 @@ async fn live_bindings(
 /// What pressing Release on another node of the person's comes to on today's
 /// rows (CIRISServer#1157): `None` where the earlier form goes on.
 ///
-/// A node that holds a key of the person: NOTHING is done, and the answer says
-/// so. Its key could come off the person's list, but it has one in each private
-/// room as well, and with two devices that cannot be ended before persist
-/// 63.9.0: the device would go on reading while the app says it is no longer
-/// theirs. Until 0.7.10 two rows were signed that nothing reads, and the answer
-/// was "The release was signed, but this device still lists that device".
-///
-/// A node that holds none (a server the person owns): its ownership ends.
+/// A node that holds a key of the person is a device of theirs: it is taken off
+/// their list, and out of their rooms ([`take_off`]). A node that holds none (a
+/// server the person owns): its ownership ends. Where it cannot be told which of
+/// the two it is, nothing is done, and the answer says so.
 async fn as_todays_rows_have_it(st: &SelfState, caller: &OwnerCaller, node: &str) -> Option<Response> {
     let rooms = st.rooms.as_ref()?;
     let person = &caller.owner_key_id;
@@ -780,10 +776,13 @@ async fn as_todays_rows_have_it(st: &SelfState, caller: &OwnerCaller, node: &str
         Ok(d) => d,
         Err(e) => return Some(store_unavailable(e)),
     };
-    let is = dev.is(person, node);
-    if is != crate::own_devices::Is::Server {
-        tracing::info!(node, ?is, "self: a device of the person's was asked to be taken off; nothing is done before that ends its reading too (#1157)");
-        return Some(not_yet(node, is == crate::own_devices::Is::Device));
+    match dev.is(person, node) {
+        crate::own_devices::Is::Server => {}
+        crate::own_devices::Is::Device => return Some(take_off(st, caller, rooms, node, serde_json::json!({})).await),
+        crate::own_devices::Is::Unclear => {
+            tracing::info!(node, "self: a node was asked to be released, and whether it holds a key of the person's cannot be told; nothing is done");
+            return Some(not_removed(node));
+        }
     }
     let capsule = match pen(st, caller).await {
         Ok(c) => c,
@@ -820,20 +819,44 @@ async fn as_todays_rows_have_it(st: &SelfState, caller: &OwnerCaller, node: &str
     Some(Json(serde_json::json!({ "node_key_id": node, "released": true, "held": false, "released_self": false, "nodes_owned_by": left })).into_response())
 }
 
+/// Take the device on `node` off (`crate::device_removal`), and answer in the
+/// shape the app has known since 0.5.232: `held` while the day runs or another
+/// device has to say yes, never a plain success before its key is off the list.
+async fn take_off(st: &SelfState, caller: &OwnerCaller, rooms: &crate::rooms::RoomsHost, node: &str, extra: serde_json::Value) -> Response {
+    let person = caller.owner_key_id.as_str();
+    let r = crate::device_removal::Removals { engine: Arc::clone(&st.engine), rooms: rooms.clone(), user_seed_dir: st.user_seed_dir.clone() };
+    let done = match r.remove_device(person, node, true).await {
+        Ok(d) => d,
+        Err((status, detail)) => {
+            tracing::warn!(node, status, error = %detail, "self: a device was not taken off");
+            return store_unavailable(detail);
+        }
+    };
+    crate::compose::kick_replication("self:device_removed");
+    let off = done.is_off();
+    let left = nodes_owned_by(st.engine.federation_directory().as_ref(), person).await.unwrap_or_default();
+    tracing::info!(node, off, left = left.len(), "self: a device was asked to be taken off");
+    let removal = done.json();
+    let held: Vec<_> = if off { Vec::new() } else { done.keys.iter().map(|k| serde_json::json!({ "occurrence_key_id": k, "door": removal["state"] })).collect() };
+    let mut body = serde_json::json!({
+        "node_key_id": node, "released": off, "revoked": off, "held": !off, "released_self": false,
+        "nodes_owned_by": left, "removal": removal, "occurrences_held": held,
+    });
+    if let (Some(b), Some(x)) = (body.as_object_mut(), extra.as_object()) {
+        b.extend(x.clone());
+    }
+    Json(body).into_response()
+}
+
 /// A 4xx with a reason of its own: app 0.8.2 shows the sentence then, and takes
 /// anything else for "no answer came back".
-///
-/// `it_reads`: it is known to hold a live key of the person's. The second sentence
-/// is said only then (Eric, 2026-12-28: "that is fine if true"): a server the
-/// person owns reads no private message, and neither does a device that was erased
-/// and whose key is still on the list.
-pub(crate) fn not_yet(key: &str, it_reads: bool) -> Response {
-    let (id, says) = if it_reads {
-        ("self.device_removal_not_yet", "This device wasn't removed. It can still read your messages.")
-    } else {
-        ("self.device_not_removed", "This device wasn't removed.")
-    };
-    refuse_with(StatusCode::CONFLICT, id, says, key.to_owned())
+fn not_removed(key: &str) -> Response {
+    refuse_with(StatusCode::CONFLICT, "self.device_not_removed", "This device wasn't removed.", key.to_owned())
+}
+
+/// One id whether the key is somebody else's or nobody's.
+pub(crate) fn device_unknown(key: &str) -> Response {
+    refuse_with(StatusCode::NOT_FOUND, "self.not_your_device", "That key is not one of your devices.", key.to_owned())
 }
 
 /// **Release a node — an eviction** (0.5.218). The owner's signed `withdraws`
@@ -993,14 +1016,7 @@ async fn revoke_occurrence(
         Ok(r) => r,
         Err(e) => return bad_request(e.to_string()),
     };
-    let not_yours = |k: &str| {
-        refuse_with(
-            StatusCode::NOT_FOUND,
-            "self.not_your_device",
-            "That key is not one of your devices.",
-            k.to_owned(),
-        )
-    };
+    let not_yours = device_unknown;
     if req.identity_key_id != caller.owner_key_id {
         return not_yours(&req.occurrence_key_id);
     }
@@ -1013,10 +1029,14 @@ async fn revoke_occurrence(
         let this = own_key.as_deref().map(|k| (caller.node_key_id.as_str(), k));
         if let Ok(dev) = crate::own_devices::read(&st.engine, &caller.owner_key_id, &nodes, this).await {
             let what = &req.occurrence_key_id;
-            if dev.live.contains(what) || nodes.contains(what) {
-                let it_reads = dev.is_on_a_node_of(what, &nodes)
-                    || (nodes.contains(what) && dev.is(&caller.owner_key_id, what) == crate::own_devices::Is::Device);
-                return not_yet(what, it_reads);
+            let node = if nodes.contains(what) { Some(what.clone()) } else { dev.node_of(&caller.owner_key_id, what) };
+            match node {
+                Some(n) if n != caller.node_key_id && dev.is(&caller.owner_key_id, &n) == crate::own_devices::Is::Device => {
+                    let extra = serde_json::json!({ "identity_key_id": req.identity_key_id, "occurrence_key_id": what });
+                    return take_off(&st, &caller, rooms, &n, extra).await;
+                }
+                _ if dev.live.contains(what) || nodes.contains(what) => return not_removed(what),
+                _ => {}
             }
         }
     }

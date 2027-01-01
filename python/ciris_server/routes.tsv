@@ -225,6 +225,8 @@ GET	/v1/self/contact-code
 GET	/v1/self/decisions
 POST	/v1/self/decisions/{id}/answer
 GET	/v1/self/device-rows
+GET	/v1/self/devices
+DELETE	/v1/self/devices/{key}/removal
 GET	/v1/self/devices/{key}/removal
 POST	/v1/self/devices/{key}/remove
 POST	/v1/self/emergency-shutdown/compose

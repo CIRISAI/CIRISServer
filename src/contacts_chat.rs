@@ -980,6 +980,9 @@ pub(crate) async fn adopt_contacts_of_owner(st: &ChatState, owner: &Owner) -> us
             Ok(l) => l.into_iter().filter_map(|h| h.identity).collect(),
             Err(_) => return 0,
         };
+    // An address of theirs from another device may have been here first
+    // (`rooms::addresses`): that is no contact taken over yet.
+    let by_address = st.rooms.came_by_address(&owner.key_id).await;
     let mut adopted = 0;
     let mut seen = std::collections::BTreeSet::new();
     // When the person ended each contact (CIRISServer#956), read once when a
@@ -990,7 +993,10 @@ pub(crate) async fn adopt_contacts_of_owner(st: &ChatState, owner: &Owner) -> us
     // The names of this person's devices, read when a contact is adopted.
     let mut device_names: Option<std::collections::HashMap<String, String>> = None;
     for c in contacts.iter() {
-        if held.contains(&c.contact) || seen.contains(&c.contact) {
+        if seen.contains(&c.contact) {
+            continue;
+        }
+        if held.contains(&c.contact) && !by_address.contains(&c.contact) {
             continue;
         }
         // A removal here keeps its instant: a binding stated after it is the
@@ -1094,6 +1100,7 @@ pub(crate) async fn adopt_contacts_of_owner(st: &ChatState, owner: &Owner) -> us
             }
             tracing::info!(contact = %c.contact, "contacts: a contact removed here was accepted again on another device of this person; it is listed again");
         }
+        st.rooms.contact_taken_over(&owner.key_id, &c.contact).await;
         // Adopting is this device's acceptance of the contact (#1020, #956).
         if let Err(e) = st.rooms.note_contacts_accepted(&owner.key_id, std::slice::from_ref(&c.contact)).await {
             tracing::warn!(error = %e, "contacts: when an adopted contact was accepted is not kept on this device");

@@ -74,18 +74,27 @@ pub fn apns_body(push: &Push) -> serde_json::Value {
 }
 
 /// The body of a wake through Google: a data message; the app shows its own
-/// notification.
+/// notification. `quiet` is there where the person wants no sound for what it is
+/// about, which the app cannot know: it is not told what that is. Do not disturb is
+/// the app's to add. It is as much as Apple is told by a sound that is not there.
 #[must_use]
 pub fn fcm_body(token: &str, push: &Push) -> serde_json::Value {
     let mut data = serde_json::json!({ "ciris": "wake" });
     if let Some(s) = &push.sealed {
         data["sealed"] = super::b64(s).into();
     }
+    // While the phone is out of reach the newest of one name is kept: a quiet one
+    // is not to take the place of one that rings.
+    let mut collapse = COLLAPSE.to_owned();
+    if !push.loud {
+        data["quiet"] = "1".into();
+        collapse.push_str("-quiet");
+    }
     serde_json::json!({
         "message": {
             "token": token,
             "data": data,
-            "android": { "priority": "HIGH", "collapse_key": COLLAPSE, "ttl": format!("{KEPT_S}s") },
+            "android": { "priority": "HIGH", "collapse_key": collapse, "ttl": format!("{KEPT_S}s") },
         }
     })
 }
@@ -539,6 +548,9 @@ mod tests {
         assert_eq!(g["message"]["data"], serde_json::json!({ "ciris": "wake", "sealed": "AQID" }));
         assert!(g["message"].get("notification").is_none(), "the app draws its own");
         assert_eq!(g["message"]["android"]["priority"], "HIGH");
+        let q = fcm_body("t", &Push { loud: false, sealed: None });
+        assert_eq!(q["message"]["data"], serde_json::json!({ "ciris": "wake", "quiet": "1" }));
+        assert_ne!(q["message"]["android"]["collapse_key"], g["message"]["android"]["collapse_key"]);
     }
 
     #[test]

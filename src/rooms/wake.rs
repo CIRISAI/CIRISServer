@@ -52,6 +52,9 @@ const RENEW_EVERY: Duration = Duration::from_secs(12 * 3_600);
 const SETTLED_FOR: Duration = Duration::from_secs(10 * 60);
 /// One device is asked for a message in one room at most so often.
 const MESSAGE_EVERY: Duration = Duration::from_secs(20);
+/// Where a room stands: the handle one of the person's own devices is given, for
+/// what the person is told on all of them (`device_removal`).
+const OWN_DEVICES: &str = "own-devices";
 /// How far ahead the quiet times of the schedule are told.
 const QUIET_AHEAD_MIN: i64 = 14 * 24 * 60;
 
@@ -266,12 +269,24 @@ impl RoomsHost {
         }
     }
 
+    /// The handle `node` has for `room`, made once.
+    async fn handle_for(&self, room: &str, node: &str) -> Result<Vec<u8>, Refusal> {
+        let voices = self.voices().await?;
+        let k = format!("wake_handle/{room}/{node}");
+        if let Some(h) = voices.name_get(&k).await.map_err(store)?.as_deref().and_then(unb64) {
+            return Ok(h);
+        }
+        let mut h = vec![0u8; 16];
+        ciris_crypto::random::fill(&mut h).map_err(|e| store(anyhow::anyhow!("rng: {e}")))?;
+        voices.name_put(&k, &b64(&h)).await.map_err(store)?;
+        Ok(h)
+    }
+
     /// This device's handles: one for each device of others in each of the
     /// person's rooms, and what each may do.
     pub(crate) async fn my_handles(&self, person: &str, s: &Settings) -> Result<Vec<Mine>, Refusal> {
         let me = self.mesh().map(|m| m.key_id().to_owned()).unwrap_or_default();
         let blocked = crate::peer_block::refused_here(&self.engine).await;
-        let voices = self.voices().await?;
         // What holds always; quiet times are told beside it.
         let calm = Settings { dnd: Dnd { now: None, schedule: Vec::new(), ..s.dnd.clone() }, ..s.clone() };
         let now = super::notify::moment(s);
@@ -289,16 +304,7 @@ impl RoomsHost {
                 if at.node == me || who == person || !others.contains(&at.voice) || blocked.contains(&who) || blocked.contains(&at.node) {
                     continue;
                 }
-                let k = format!("wake_handle/{}/{}", room.group, at.node);
-                let handle = match voices.name_get(&k).await.map_err(store)?.as_deref().and_then(unb64) {
-                    Some(h) => h,
-                    None => {
-                        let mut h = vec![0u8; 16];
-                        ciris_crypto::random::fill(&mut h).map_err(|e| store(anyhow::anyhow!("rng: {e}")))?;
-                        voices.name_put(&k, &b64(&h)).await.map_err(store)?;
-                        h
-                    }
-                };
+                let handle = self.handle_for(&room.group, &at.node).await?;
                 let tell = |what| calm.decide(Event { what, person: Some(&who), room: &shown, group }, now);
                 out.push(Mine {
                     messages: tell(What::Message),
@@ -313,6 +319,15 @@ impl RoomsHost {
                     return Ok(out);
                 }
             }
+        }
+        // The person's own other devices: for a notice without a sound, whatever is
+        // set for messages.
+        let own = crate::auth::ownership::nodes_owned_by(self.engine.federation_directory().as_ref(), person).await;
+        for node in own.unwrap_or_default().into_iter().filter(|n| *n != me) {
+            let handle = self.handle_for(OWN_DEVICES, &node).await?;
+            let tell = s.decide(Event { what: What::Removal, person: None, room: "", group: false }, now);
+            let calls = Tell { show: false, ..tell.clone() };
+            out.push(Mine { messages: tell, calls, always: false, node, room: OWN_DEVICES.to_owned(), person: person.to_owned(), handle });
         }
         // A device can sit in a room with more than one key.
         out.sort_by(|a, b| (&a.room, &a.node).cmp(&(&b.room, &b.node)));
@@ -513,16 +528,29 @@ impl RoomsHost {
         let voices = self.voices().await?;
         let mut kept = if part == 0 { Theirs::default() } else { self.handles_of(sender).await?.unwrap_or_default() };
         kept.gateways = said.gateways.into_iter().take(8).collect();
+        let mut unread = false;
         for (room, handle) in said.rooms.into_iter().take(TELL_AT_ONCE) {
             let good = unb64(&handle).is_some_and(|h| h.len() == 16);
+            if room == OWN_DEVICES {
+                match self.is_an_own_device(sender).await {
+                    Some(true) if good => drop(kept.rooms.insert(room, handle)),
+                    Some(_) => {}
+                    // Whose it is arrives after the link does. "Taken" would be
+                    // the last word: it is not told again.
+                    None => unread = true,
+                }
+                continue;
+            }
             if good && voices.get(&room).await.map_err(store)?.is_some() && self.sits_in(&room, sender).await {
                 kept.rooms.insert(room, handle);
             }
         }
         if kept.rooms.is_empty() {
-            return voices.name_del(&k).await.map_err(store);
+            voices.name_del(&k).await.map_err(store)?;
+        } else {
+            voices.name_put(&k, &json!(kept).to_string()).await.map_err(store)?;
         }
-        voices.name_put(&k, &json!(kept).to_string()).await.map_err(store)
+        if unread { Err(store(anyhow::anyhow!("whose device asks is not read yet"))) } else { Ok(()) }
     }
 
     async fn handles_of(&self, node: &str) -> Result<Option<Theirs>, Refusal> {
@@ -536,6 +564,36 @@ impl RoomsHost {
         let roster: BTreeSet<String> = v.roster.iter().cloned().collect();
         let at = crate::room_binding::nodes_in_room_by(&self.engine, room, &roster).await;
         at.into_iter().filter(|a| roster.contains(&a.voice) && Some(&a.node) != me.as_ref()).map(|a| a.node).collect()
+    }
+
+    /// Whether `node` belongs to the person this one belongs to; `None`: whose
+    /// either is does not read now.
+    async fn is_an_own_device(&self, node: &str) -> Option<bool> {
+        let me = self.mesh()?.key_id().to_owned();
+        let (a, b) = (node_owner(&self.engine, &me).await.ok()??, node_owner(&self.engine, node).await.ok()??);
+        Some(a == b)
+    }
+
+    /// Something the person is to see on every device of theirs: those that sleep
+    /// are woken. Comes back at once.
+    pub(crate) fn wake_own_devices(&self, person: &str) {
+        if self.mesh().is_none() {
+            return;
+        }
+        let (host, person) = (self.clone(), person.to_owned());
+        crate::workload::spawn_carried(async move {
+            let dir = host.engine.federation_directory();
+            let own = crate::auth::ownership::nodes_owned_by(dir.as_ref(), &person).await.unwrap_or_default();
+            let me = host.mesh().map(|m| m.key_id().to_owned());
+            for node in own.into_iter().filter(|n| Some(n) != me.as_ref()) {
+                let Ok(Some(t)) = host.handles_of(&node).await else { continue };
+                let Some(handle) = t.rooms.get(OWN_DEVICES).cloned() else { continue };
+                if host.may_ask_again(&format!("{node} {OWN_DEVICES}")) {
+                    let h = host.clone();
+                    crate::workload::spawn_carried(async move { h.wake_one(&node, &t.gateways, handle, Kind::Message).await });
+                }
+            }
+        });
     }
 
     async fn sits_in(&self, room: &str, node: &str) -> bool {

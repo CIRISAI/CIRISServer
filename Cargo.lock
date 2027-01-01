@@ -909,7 +909,7 @@ dependencies = [
 
 [[package]]
 name = "ciris-server"
-version = "0.7.13"
+version = "0.7.14"
 dependencies = [
  "aes-gcm 0.10.3",
  "anyhow",

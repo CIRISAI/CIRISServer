@@ -51,6 +51,9 @@ pub struct Seated {
     pub carry: Vec<Vec<u8>>,
 }
 
+/// The most rows of the list's past a new device is handed in its join.
+const CARRIED_MOST: usize = 1_000;
+
 fn refuse(reason: &'static str, detail: impl Into<String>) -> Refusal {
     Refusal::new(409, reason, detail)
 }
@@ -75,6 +78,7 @@ fn identity_types(payload: &ciris_verify_core::cde::Value) -> Vec<String> {
 /// # Errors
 /// `add_device.record_*` when the record is not a device key's record issued by
 /// this person; `add_device.occurrence_refused`, persist's producer.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn device_occurrence_draft(
     pen: &super::Pen,
     record: &[u8],
@@ -82,6 +86,7 @@ pub(crate) fn device_occurrence_draft(
     device_class: &str,
     head: &Digest32,
     further: &[Digest32],
+    cites: &[Digest32],
     now_ms: u64,
 ) -> Result<(String, super::Draft), Refusal> {
     use ciris_persist::ask::produce::{Occurrence, OccurrenceKind};
@@ -121,7 +126,7 @@ pub(crate) fn device_occurrence_draft(
             dial_hints: &[],
             head,
             further_heads: further,
-            cites: &[],
+            cites,
             room_binding_xwing_pubkey: Some(binding),
             at: ciris_persist::ask::produce::BindingScope::SelfScope,
             for_key_id: None,
@@ -236,9 +241,19 @@ impl RoomsHost {
     ) -> Result<Seated, Refusal> {
         // Draft the occurrence first: a refusal by the producer writes nothing.
         let dir = self.engine.federation_directory();
-        let (head, further) = self.list_heads(person.iss()).await?;
+        // The first key adds over the list as it began; any other key over the list
+        // as it stands now, naming what put it there and what it stands on.
+        let (head, further, cites) = if identity_ref(&person.pen.kid) == person.iss() {
+            let (head, further) = self.list_heads(person.iss()).await?;
+            (head, further, Vec::new())
+        } else {
+            let c = seats::next_list_change(dir.as_ref(), &person.iss().to_owned(), &identity_ref(&person.pen.kid), &[])
+                .await
+                .map_err(|e| store(format!("next_list_change: {e}")))?;
+            (c.head, c.further_heads, c.cites)
+        };
         let (device, d) =
-            device_occurrence_draft(&person.pen, record, binding, device_class, &head, &further, super::now_ms())?;
+            device_occurrence_draft(&person.pen, record, binding, device_class, &head, &further, &cites, super::now_ms())?;
         self.put_kept(record, "key:record (device key, issued by the person)").await?;
         let statement = person
             .sign(&d)
@@ -252,7 +267,15 @@ impl RoomsHost {
             .edition2_statements_about(ciris_verify_core::edition2::keys::KEY_RECORD_FAMILY, person.iss())
             .await
             .map_err(store)?;
-        for h in std::iter::once(&head).chain(further.iter()) {
+        // A list that was changed reads only with everything the change stands on.
+        // The new device has none of it, and is served the person's rows only once
+        // it reads as theirs.
+        let named: std::collections::BTreeSet<RowId> = std::iter::once(&head).chain(further.iter()).chain(cites.iter()).map(|h| RowId(*h)).collect();
+        let past = if cites.is_empty() { named } else { rows::past(dir.as_ref(), &named).await.map_err(|e| store(format!("the past of the list: {e}")))? };
+        if past.len() > CARRIED_MOST {
+            tracing::warn!(rows = past.len(), "add-device: the list stands on more rows than are carried; the rest comes with the person's rows");
+        }
+        for h in past.iter().take(CARRIED_MOST).map(|r| &r.0) {
             for v in dir.edition2_voices(&RowId(*h)).await.map_err(store)? {
                 if !carry.contains(&v) {
                     carry.push(v);
@@ -297,6 +320,40 @@ impl RoomsHost {
         for st in carry {
             self.put_kept(st, "the person's rows (carried)").await?;
         }
+        self.accept_own_seat(record, statement, voice).await
+    }
+
+    /// **B**: [`Self::accept_seat`] where the person's list was changed before:
+    /// some of what it stands on is for the person's own devices alone, and this
+    /// one is not known to be theirs yet. Answers those that were not taken.
+    ///
+    /// # Errors
+    /// The door's refusal of the seat itself.
+    pub(crate) async fn accept_seat_in_part(
+        &self,
+        carry: &[Vec<u8>],
+        record: &[u8],
+        statement: &[u8],
+        voice: &[u8],
+    ) -> Result<Vec<Vec<u8>>, Refusal> {
+        let later = self.take_what_goes(carry.to_vec()).await;
+        self.accept_own_seat(record, statement, voice).await?;
+        Ok(later)
+    }
+
+    /// Put what this node takes now of `rows`; answers the others.
+    pub(crate) async fn take_what_goes(&self, rows: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
+        let mut later = Vec::new();
+        for st in rows {
+            if let Err(e) = self.put_kept(&st, "the person's rows (carried)").await {
+                tracing::debug!(refusal = %e, "add-device: a row of the person's list is not taken yet");
+                later.push(st);
+            }
+        }
+        later
+    }
+
+    async fn accept_own_seat(&self, record: &[u8], statement: &[u8], voice: &[u8]) -> Result<RowId, Refusal> {
         self.put_kept(record, "key:record (device key, issued by the person)").await?;
         self.put_kept(statement, "identity:occurrence (person's voice)").await?;
         self.put_kept(voice, "identity:occurrence (device's voice)").await?;

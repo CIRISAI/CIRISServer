@@ -231,6 +231,8 @@ pub enum What {
     Message,
     /// Somebody asks to be a contact.
     Request,
+    /// One of the person's devices is to be taken off, or was.
+    Removal,
     Call {
         /// The same person called shortly before ([`Rang::again`]).
         again: bool,
@@ -352,13 +354,18 @@ impl Settings {
     /// group too, where the group makes a sound at all.
     #[must_use]
     pub fn decide(&self, e: Event<'_>, now: Moment) -> Tell {
+        // Shown, without a sound: a day without an objection decides, so no setting
+        // for messages hides it, and it wakes nobody at night.
+        if e.what == What::Removal {
+            return Tell { show: self.on, sound: None, vibrate: false, through_dnd: false };
+        }
         let request = e.what == What::Request;
         let person = e.person.filter(|_| !request).and_then(|p| self.people.get(p));
         let room = self.rooms.get(e.room).filter(|_| e.group);
         let call = matches!(e.what, What::Call { .. });
         let general = match e.what {
             What::Message => &self.messages,
-            What::Request => &self.requests,
+            What::Request | What::Removal => &self.requests,
             What::Call { .. } => &self.calls,
         };
         let of_person = person.map(|p| if call { &p.calls } else { &p.messages });
@@ -637,10 +644,18 @@ mod tests {
     }
 
     #[test]
+    fn a_device_to_be_taken_off_is_told_whatever_is_set_for_messages() {
+        let mut s = Settings { messages: mode(Mode::Off), requests: mode(Mode::Off), ..Settings::default() };
+        s.dnd.now = Some(Until { until_ms: None });
+        let quietly = Tell { show: true, sound: None, vibrate: false, through_dnd: false };
+        assert_eq!(s.decide(Event { what: What::Removal, person: None, room: "", group: false }, NOON), quietly);
+    }
+
+    #[test]
     fn switched_off_nothing_is_shown_whatever_else_is_set() {
         let mut s = Settings { on: false, requests: mode(Mode::Sound), ..Settings::default() };
         *ada(&mut s) = ForPerson { calls: mode(Mode::Sound), always: true, ..ForPerson::default() };
-        for what in [AGAIN, CALL, What::Message, What::Request] {
+        for what in [AGAIN, CALL, What::Message, What::Request, What::Removal] {
             let t = s.decide(two(what), NOON);
             assert_eq!(t, Tell { show: false, sound: None, vibrate: false, through_dnd: false }, "{what:?}");
         }

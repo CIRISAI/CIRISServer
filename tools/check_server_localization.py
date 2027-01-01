@@ -798,7 +798,9 @@ KNOWN_UNLOCALIZED: Tuple[str, ...] = (
     # the server's sentence until then.
     "auth.login.too_many_tries",
     "self.device_not_removed",
-    "self.device_removal_not_yet",
+    # QUEUED 0.7.14 (#1157): with the page for the person's devices.
+    "device.removal_this_device",
+    "add_device.needs_another_device",
     # QUEUED 0.7.11 (#1111, #1126): the client shows them with the screen for a
     # group's moderators, after 0.8.2.
     "community.locked",

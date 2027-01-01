@@ -256,6 +256,9 @@ struct Reader {
     not_before: tokio::time::Instant,
     /// Something came meanwhile.
     owed: bool,
+    /// The requests to take a device of the person's off that were looked at;
+    /// `None` until they were read once.
+    removals: Option<std::collections::BTreeSet<String>>,
 }
 
 fn event(ty: &str, mut v: serde_json::Value, tell: serde_json::Value) -> SseEvent {
@@ -287,7 +290,23 @@ impl Reader {
             }
             out.push(event(ty, v, tell));
         }
+        out.extend(self.look_at_removals().await);
         out
+    }
+
+    /// A device of the person's is to be taken off: said on each of their devices,
+    /// on the one it is about above all.
+    async fn look_at_removals(&mut self) -> Vec<SseEvent> {
+        let Ok(open) = crate::device_removal::open_requests(&self.st, &self.owner.key_id).await else {
+            self.owed = true;
+            return Vec::new();
+        };
+        let seen: std::collections::BTreeSet<String> = open.iter().filter_map(|r| r["request"].as_str().map(str::to_owned)).collect();
+        let Some(before) = self.removals.replace(seen) else { return Vec::new() };
+        let tell = tell(&self.st, &self.owner.key_id, What::Removal, None, "", false).await;
+        // What this device asked itself is no news here.
+        let new = open.into_iter().filter(|r| r["request"].as_str().is_some_and(|id| !before.contains(id)) && r["asked_here"] != json!(true));
+        new.map(|r| event("device_removal", r, tell.clone())).collect()
     }
 
     /// What is to be said next; none when the node hears nothing any more.
@@ -334,7 +353,7 @@ async fn events(State(st): State<ChatState>, headers: HeaderMap) -> Response {
     // Listened for before what waits is read, so nothing falls between.
     let news = st.rooms.news();
     let mut reader =
-        Reader { st, owner, news, told: [None; 2], began: [false; 2], not_before: tokio::time::Instant::now(), owed: false };
+        Reader { st, owner, news, told: [None; 2], began: [false; 2], not_before: tokio::time::Instant::now(), owed: false, removals: None };
     let _ = reader.look().await;
     let live = futures_util::stream::unfold(reader, |mut reader| async move { reader.next().await.map(|said| (futures_util::stream::iter(said), reader)) })
         .flatten()

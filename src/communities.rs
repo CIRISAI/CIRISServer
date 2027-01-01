@@ -2715,7 +2715,8 @@ pub(crate) fn routes() -> Router<ChatState> {
         .route("/v1/drive", get(read_drive))
         // 0.7.2: a device off the person's list, and this device's answer.
         .route("/v1/self/devices/{key}/remove", post(crate::device_removal::remove))
-        .route("/v1/self/devices/{key}/removal", get(crate::device_removal::removal))
+        .route("/v1/self/devices", get(crate::device_removal::devices))
+        .route("/v1/self/devices/{key}/removal", get(crate::device_removal::removal).delete(crate::device_removal::take_back))
         .route("/v1/self/removal-requests", get(crate::device_removal::requests))
         .route(
             "/v1/self/removal-requests/{request}/acknowledge",

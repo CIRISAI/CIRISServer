@@ -314,6 +314,14 @@ mod let_in;
 // 0.7.7: mail that a mail node holds goes again until something comes of it.
 mod held;
 mod pass_steps;
+// 0.7.14: the device a person began with speaks with their first key alone.
+mod one_key;
+// 0.7.14: mail for the person's voice that came to the wrong one of their devices.
+mod pass_on;
+// 0.7.14: what a removed device held in the rooms.
+mod end_room_keys;
+pub use end_room_keys::RoomKeysEnd;
+pub use one_key::SecondKey;
 // 0.7.11: a person's other devices and their contacts' learn where each is.
 mod addresses;
 pub(crate) mod asked;
@@ -886,12 +894,15 @@ impl Voices {
         Ok(None)
     }
 
-    /// The identity references of every device key kept here (one per
-    /// person who has a device on this node): what persist is told
-    /// (`Engine::set_local_device_keys`).
+    /// The identity references of every key a person speaks with from here: a
+    /// device key kept here, and a first key that lives here
+    /// ([`one_key`]). What persist is told (`Engine::set_local_device_keys`).
     async fn device_keys(&self) -> Result<BTreeSet<String>> {
         let rows = self.kv.list(b"device/").await.map_err(|e| anyhow!("{e}"))?;
-        let mut out = BTreeSet::new();
+        let first = one_key::first_here("");
+        let firsts = self.kv.list(format!("flag/{first}").as_bytes()).await.map_err(|e| anyhow!("{e}"))?;
+        let mut out: BTreeSet<String> =
+            firsts.iter().filter_map(|(k, _)| Some(String::from_utf8_lossy(k).split_once(&first)?.1.to_owned())).collect();
         for (_, seeds) in rows {
             out.insert(Writer::of(device_signer_of(&seeds)?).await?.pen.iss);
         }
@@ -1953,6 +1964,8 @@ pub struct RoomsHost {
     /// Whether the person's device occurrence stands as it should, by the
     /// state of the store it was read in ([`Self::ensure_device_occurrence`]).
     device_placed: Arc<crate::shared_read::KeptReadings<bool>>,
+    /// When this device's second key was last looked at ([`one_key`]).
+    second_key_at: Arc<Mutex<Option<std::time::Instant>>>,
     /// The dials by code, by node ([`DialTurn`]).
     dials: Arc<Mutex<BTreeMap<String, Arc<DialTurn>>>>,
     /// The contacts that could not be reached ([`redial`]).
@@ -3500,6 +3513,7 @@ impl RoomsHost {
             reach_owed: Arc::default(),
             installed: Arc::default(),
             device_placed: Arc::default(),
+            second_key_at: Arc::default(),
             dials: Arc::default(),
             redials: Arc::default(),
             addresses_told: Arc::default(),
@@ -4353,12 +4367,9 @@ impl RoomsHost {
         })
     }
 
-    /// **Sign `draft` with this device's own key and keep it** (a device
-    /// removal's request, waiting row or landing: CC 3.3.6.4 has the asking
-    /// DEVICE sign, never the person's key). Answers the row's id.
-    pub(crate) async fn sign_put_as_device(&self, person: &str, draft: &Draft, what: &str) -> Result<RowId, Refusal> {
-        let w = self.device_writer(person).await?;
-        Ok(self.sign_put(&w, draft, what).await?.0)
+    /// Sign `draft` with `w`, one of this device's pens, and keep it.
+    pub(crate) async fn sign_put_with(&self, w: &Writer, draft: &Draft, what: &str) -> Result<RowId, Refusal> {
+        Ok(self.sign_put(w, draft, what).await?.0)
     }
 
     /// This device's own key as a writer: its pen's `iss` is the key's own
@@ -4368,8 +4379,6 @@ impl RoomsHost {
         Writer::of(signer).await.map_err(store)
     }
 
-    /// The device key `person` has on this node when one was minted (a node
-    /// that joined as a later device). Never mints one.
     /// **A removal of this device's key landed** (CC 3.3.6.4: a device
     /// taken off a person's list comes back with a new key). The kept key is
     /// retired, persist is told the device keys again, and the person's next
@@ -4384,11 +4393,15 @@ impl RoomsHost {
         Ok(person)
     }
 
+    /// The key of `person`'s list this device speaks with: its device key where
+    /// one was minted, else the person's first key where that lives here. Never
+    /// mints one.
     pub async fn own_device_key(&self, person: &str) -> Result<Option<String>, Refusal> {
-        if !self.voices().await?.has_device(person).await.map_err(store)? {
-            return Ok(None);
+        let voices = self.voices().await?;
+        if voices.has_device(person).await.map_err(store)? {
+            return self.device_key_of(person).await.map(Some);
         }
-        self.device_key_of(person).await.map(Some)
+        Ok(voices.flag(&one_key::first_here(person)).await.map_err(store)?.then(|| person.to_owned()))
     }
 
     /// Resolves when this node's key in a room is next read as seated.
@@ -5492,11 +5505,8 @@ impl RoomsHost {
     /// live device of the person already carrying this key is left alone.
     /// Answers the device's identity reference.
     pub async fn ensure_device_occurrence(&self, person: &Writer) -> Result<String, Refusal> {
-        use ciris_persist::ask::produce::{Occurrence, OccurrenceKind};
         let voices = self.voices().await?;
-        let dw = Writer::of(self.device_key(person.iss()).await?)
-            .await
-            .map_err(store)?;
+        let dw = self.device_of(person).await?;
         let bkey = voices.binding(person.iss()).await.map_err(store)?;
         let bpub = bkey.public_key().as_bytes().to_vec();
         let dir = self.engine.federation_directory();
@@ -5515,6 +5525,11 @@ impl RoomsHost {
         };
         let held = self.device_placed.get(dir.as_ref(), &of, read).await.unwrap_or(false);
         if held {
+            return Ok(dw.pen.iss.clone());
+        }
+        // A device that is to be taken off, or was, states nothing by itself.
+        if let Some(why) = self.quiet_now(person.iss(), None).await {
+            tracing::info!(why = %why, "rooms: the person's device occurrence is not stated now");
             return Ok(dw.pen.iss.clone());
         }
         let row = self.put_device_occurrence(person, &dw, &bpub, None, false).await?;
@@ -5604,9 +5619,7 @@ impl RoomsHost {
             .map_err(|e| write_failed("addressed owner_binding node voice", e))?;
         self.put(&nd.assemble(sig), "owner_binding node voice (addressed)").await?;
         // The addressed device occurrence.
-        let dw = Writer::of(self.device_key(person.iss()).await?)
-            .await
-            .map_err(store)?;
+        let dw = self.device_of(person).await?;
         let bpub = voices.binding(person.iss()).await.map_err(store)?.public_key().as_bytes().to_vec();
         // The addressed binding just written is held in one voice for a
         // moment, and this node's own owner reading waits while it is: the
@@ -5645,6 +5658,9 @@ impl RoomsHost {
         at_federation: bool,
     ) -> Result<RowId, Refusal> {
         use ciris_persist::ask::produce::{Occurrence, OccurrenceKind};
+        if dw.pen.iss == person.pen.iss {
+            return self.put_own_pair_row(person, bpub, for_key_id, at_federation).await;
+        }
         let dir = self.engine.federation_directory();
         let now = now_ms();
         // The device key's own record (identity_type user).
@@ -6131,6 +6147,11 @@ impl RoomsHost {
         let dir = self.engine.federation_directory();
         let Ok(ds) = seats::devices_of(dir.as_ref(), &person.to_owned(), false, ciris_persist::ask::seats::Reader::of_keys(crate::rooms::own_keys().as_ref())).await else { return Vec::new() };
         let Some(row) = ds.iter().find(|d| d.key == device).and_then(|d| d.occurrence_row) else { return Vec::new() };
+        if device == person {
+            // The newest row of the first key may be one for another contact, which
+            // this reader's door refuses, and which is not theirs to see.
+            return self.own_pair_row_for_all(person).await.into_iter().collect();
+        }
         dir.edition2_voices(&row).await.unwrap_or_default().into_iter().take(2).collect()
     }
 
@@ -6211,9 +6232,7 @@ impl RoomsHost {
     /// The sealed store; the signing door's.
     pub async fn address_own_occurrence(&self, person: &Writer, contact: &str) -> Result<(), Refusal> {
         let voices = self.voices().await?;
-        let dw = Writer::of(self.device_key(person.iss()).await?)
-            .await
-            .map_err(store)?;
+        let dw = self.device_of(person).await?;
         let bpub = voices.binding(person.iss()).await.map_err(store)?.public_key().as_bytes().to_vec();
         self.put_device_occurrence(person, &dw, &bpub, Some(contact), false).await?;
         self.wake().await;
@@ -6313,9 +6332,10 @@ impl RoomsHost {
                 return Ok(false);
             }
         }
-        let dw = Writer::of(self.device_key(person.iss()).await?)
-            .await
-            .map_err(store)?;
+        let dw = self.device_of(person).await?;
+        if self.quiet_now(person.iss(), None).await.is_some() {
+            return Ok(false);
+        }
         let bpub = voices.binding(person.iss()).await.map_err(store)?.public_key().as_bytes().to_vec();
         let row = self.put_device_occurrence(person, &dw, &bpub, None, true).await?;
         voices.set_flag(&format!("occ_fed/{}", person.iss())).await.map_err(store)?;
@@ -6352,7 +6372,13 @@ impl RoomsHost {
             ciris_persist::federation::edition2::occurrence::OCCURRENCE_FAMILY,
         );
         for id in rows::rows_about_in_family(dir.as_ref(), &fam, &device).await.map_err(store)? {
-            out.extend(dir.edition2_voices(&id).await.map_err(store)?);
+            let voices = dir.edition2_voices(&id).await.map_err(store)?;
+            // A row for one contact is for that contact: nobody else's door takes
+            // it, and it would tell them who the person's contacts are.
+            let for_one = voices.first().and_then(|st| rows::decode_statement(st).ok()).is_some_and(|r| r.payload.get_text("for_key_id").is_some());
+            if !for_one {
+                out.extend(voices);
+            }
         }
         Ok(out)
     }
@@ -7350,6 +7376,9 @@ impl RoomsHost {
         if let Err(r) = self.ensure_federation_device_occurrence(person).await {
             tracing::warn!(refusal = %r, "rooms: the person's device occurrence was not placed at federation");
         }
+        if let Err(r) = self.second_key_when_due(person).await {
+            tracing::info!(refusal = %r, "device keys: this device's second key is not given up yet; tried again");
+        }
         pass_steps::mark("own_device");
         self.answer_for(person.iss()).await?;
         pass_steps::mark("answer_for");
@@ -7389,6 +7418,9 @@ impl RoomsHost {
                     if v.writer().await.map_err(store)?.pen.kid == rcpt {
                         sks.push(v.xwing().map_err(store)?);
                     }
+                }
+                if sks.is_empty() && self.pass_to_own_devices(person.iss(), &all, rcpt, &bytes).await {
+                    continue;
                 }
                 if sks.is_empty() {
                     tracing::info!(recipient = %hex::encode(&rcpt[..6]), "rooms: an envelope for a key this node no longer holds");
@@ -8634,7 +8666,7 @@ impl RoomsHost {
         );
         let mut ends: Vec<(RowId, String, String)> = Vec::new();
         let mut came = Vec::new();
-        if items.iter().any(|it| it.family.starts_with("ownership:")) {
+        if items.iter().any(|it| it.family.starts_with("ownership:") || it.family == "identity:occurrence_revocation") {
             self.tell_asked();
         }
         let chat_family = family_of_dimension(CHAT_DIMENSION);

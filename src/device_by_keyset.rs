@@ -361,6 +361,7 @@ pub async fn add(
         class,
         &id(said["head_hex"].as_str().unwrap_or_default())?,
         &further,
+        &[],
         crate::rooms::now_ms(),
     )
     .map_err(|r| anyhow!("{} ({}: {})", crate::add_device::text(r.reason), r.reason, r.detail))?;

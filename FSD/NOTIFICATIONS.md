@@ -62,6 +62,9 @@ document, an unknown field with 400 and its name. Owner's session, this device o
 - `requests` are contact requests and invitations to a room. They can come from
   strangers, so they are shown while CIRIS runs, silently (the owner, 2026-12-30),
   and never wake a closed device.
+- A removal of one of the person's own devices is shown without a sound, also in do
+  not disturb, and no setting for messages or requests hides it: a day without an
+  answer can decide it. Only `on: false` does.
 - `days`: 1 is Monday, 7 is Sunday, the day the span begins. `to` not later than
   `from` ends the next day.
 - `utc_offset_min`: this device's zone in minutes ahead of UTC. The app sends it
@@ -111,6 +114,9 @@ sound. An app that finds no `tell` does what it does today.
   the one of `requests`. `person` is null until it is proven that the invitation is
   from them: a claim could put any name on a locked phone. The same invitation sent
   again is no event.
+- `device_removal { request, key, this_device, asked_by, asked_here, since_ms,
+  not_before_ms, again, tell }`: one of the person's devices is being removed
+  (`FSD/OWN_DEVICES.md`), once for each request.
 - `resync {}`: more came than this reader took; the lists hold everything.
 
 No event for a person's own words from another of their devices, for somebody they
@@ -126,6 +132,9 @@ Rings stay on
   room it is in, and tells it to that device over the link between them
   (`src/rooms/wake.rs`). One for each room, so that a muted group stays quiet though
   the same person may wake for their own chat.
+- The person's own other devices get one too, for the "room" `own-devices`. It wakes
+  for one thing, a removal of one of their devices, and without a sound. Each is told
+  over the link between them, and again until it has read whose the phone is.
 - It registers at the gateways: its push token, and the hashes of the handles, each
   with what it may wake for (message, call), whether with a sound, and whether also
   in quiet times. For a phone whose app cannot decide while it is closed (Apple) also
@@ -168,7 +177,7 @@ visible text is always the app's own "Something new in CIRIS".
 | Token | device token, `sandbox` | device token | endpoint address |
 | Sent as | visible alert, `mutable-content: 1`; the sealed body as `ciris` where the app gave keys | data message, high priority, `ciris` is `wake`; the sealed body as `sealed` where the app gave keys | the sealed body itself, `Urgency`, `TTL`, `Topic` |
 | How the app knows it | it is this app's alert; `ciris` only with keys | by `ciris: wake`, never by `sealed` | it opens |
-| Without a sound | no `sound`, `passive` | the app decides | the app decides; `Urgency: normal` |
+| Without a sound | no `sound`, `passive` | `quiet` is `1` (since 0.7.14): no sound for what this is about. Without it the app decides, and do not disturb is always the app's to add | the app decides; `Urgency: normal` |
 | Who shows it | iOS, or our extension with the person's sound | the app | the app |
 | Gateway's key | from the publisher | from the publisher | made by the gateway itself (VAPID) |
 | Token is dead | 410, or 400 `BadDeviceToken` | 404 | 404 or 410 |

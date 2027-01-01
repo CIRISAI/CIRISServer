@@ -706,6 +706,33 @@ pub async fn build_signed_owner_binding(
     })
 }
 
+/// [`build_signed_owner_binding`] by another key of the person than their first:
+/// `pen` signs as them (`iss` the person, `kid` its own key). The statement alone;
+/// what proves the key is on their list travels apart.
+///
+/// # Errors
+/// As [`build_signed_owner_binding`].
+pub(crate) async fn owner_binding_by(
+    engine: &Engine,
+    pen: &crate::rooms::Writer,
+    node_key_id: &str,
+    infra_scopes: &[String],
+    cohort_scope: &str,
+) -> Result<Vec<u8>, OwnershipError> {
+    if !scopes_are_infra_only(infra_scopes) {
+        return Err(OwnershipError::AgencyScopeRefused);
+    }
+    let at = binding_scope_of(cohort_scope)?;
+    let mut scopes = infra_scopes.to_vec();
+    scopes.sort();
+    scopes.dedup();
+    let draft = engine
+        .owner_binding_draft(node_key_id, &scopes, pen.iss(), &hex::encode(pen.pen.kid), &at, None, now_ms())
+        .await
+        .map_err(|e| OwnershipError::Validation(format!("owner_binding_draft: {e}")))?;
+    pen.sign(&draft).await.map_err(|e| OwnershipError::Sign(e.to_string()))
+}
+
 /// The outcome of [`apply_signed_owner_binding`]: the responsible user and the
 /// persisted owner-binding row id, so the caller can bind ROOT to the user.
 #[derive(Debug, Clone)]
@@ -1162,6 +1189,24 @@ where
     D: crate::gone::persist::federation::FederationDirectory + ?Sized,
 {
     owned_by(dir, person, Some(false)).await
+}
+
+/// Every node a held owner binding in `person`'s name names, whether it stands or
+/// was ended: to tell which node a key of theirs lived on.
+///
+/// # Errors
+/// As [`nodes_owned_by`].
+pub(crate) async fn nodes_ever_owned_by<D>(dir: &D, person: &str) -> Result<Vec<String>, crate::gone::persist::federation::Error>
+where
+    D: crate::gone::persist::federation::FederationDirectory + ?Sized,
+{
+    let mut out = Vec::new();
+    for key in owner_binding_candidates(dir, person).await? {
+        if agent_or_node(dir, &key).await? == Some(false) {
+            out.push(key);
+        }
+    }
+    Ok(out)
 }
 
 /// Every agent key `person` owns (CC 3.3.6), by the same reading: one for each

@@ -138,6 +138,9 @@ const INVITE_PART: usize = 6_000;
 /// The largest invitation text a device takes from another (edge's sealed
 /// envelope bound is 48 KiB).
 const INVITE_MAX: usize = 64 * 1024;
+/// How long a join waits for what the person's list stands on, once this node is
+/// theirs.
+const LIST_COMES_WITHIN: Duration = Duration::from_secs(45);
 /// How long the telling waits for each of the person's other nodes.
 pub const TELL_TIMEOUT: Duration = Duration::from_secs(10);
 /// Device classes a person's device may state (persist refuses `agent`).
@@ -163,6 +166,7 @@ pub const TEXTS: &[(&str, &str)] = &[
     ("add_device.session_collected", "This device's sign-in was already collected, or its time ran out. Sign in with your key."),
     ("add_device.request_unknown", "That request isn't waiting any more. To add that device, send a new request from it."),
     ("add_device.not_waiting", "That join request was already decided."),
+    ("add_device.needs_another_device", "Another of your devices would have to agree before a new one can be added, and CIRIS can't ask it for that yet."),
     ("add_device.owner_pen_unavailable", "This device can't sign for you right now, so it can't add the device. Approve from the device that holds your key."),
     ("add_device.delegated_session", "Only you can add a device to your identity; a delegated session can't."),
     ("add_device.not_confirmed_here", "This device did not confirm that join."),
@@ -1042,6 +1046,11 @@ impl AddDevice {
                 let bound_at = |scope: &'static str| {
                     let (engine, scopes, pen, node) = (&self.rooms.engine, &scopes, &pen, &req.sender_key_id);
                     async move {
+                        // Another key of the person than their first: the device
+                        // that is left where the first one is lost.
+                        if ciris_verify_core::edition2::identity_ref(&pen.pen.kid) != pen.iss() {
+                            return crate::auth::ownership::owner_binding_by(engine, pen, node, scopes, scope).await.map_err(|e| e.to_string());
+                        }
                         crate::auth::ownership::build_signed_owner_binding(engine, pen.signer(), node, scopes, scope)
                             .await
                             .map_err(|e| e.to_string())
@@ -1535,6 +1544,12 @@ impl AddDevice {
             self.rooms.catch_up_room_keys().await;
         }
         let Some((_, person)) = self.own_person().await else { return (0, 0, 0) };
+        // While another device of the person's asks to take this one off, and
+        // after it did, nothing is signed here that nobody pressed for.
+        if let Some(why) = self.rooms.quiet_now(&person, None).await {
+            tracing::debug!(why = %why, "catch-up: nothing is signed by itself now");
+            return (0, 0, 0);
+        }
         // First: a contact the person ended is dropped here (CIRISServer#956),
         // so the contact pass below does not address it again.
         let contacts = self.accepted_contacts(&person).await;
@@ -2421,12 +2436,15 @@ impl AddDevice {
             }
             None => (carry, offer.record.clone()),
         };
-        if let Err(r) = self.rooms.accept_seat(&carry, &record, &occurrence, &voice).await {
-            return self.fail("failed", "add_device.seat_failed", format!("{}: {}", r.reason, r.detail));
-        }
-        let here = self.rooms.device_seated(&target.person, &device).await.unwrap_or(false);
-        // 0.6 rev 20: this node becomes the person's node too.
-        let node_owner = if here {
+        let mut later = match self.rooms.accept_seat_in_part(&carry, &record, &occurrence, &voice).await {
+            Ok(l) => l,
+            Err(r) => return self.fail("failed", "add_device.seat_failed", format!("{}: {}", r.reason, r.detail)),
+        };
+        let mut here = self.rooms.device_seated(&target.person, &device).await.unwrap_or(false);
+        // 0.6 rev 20: this node becomes the person's node too. 0.7.14: also where
+        // the device does not read as seated yet because the list was changed
+        // before, and rows it stands on are for the person's own nodes alone.
+        let node_owner = if here || (seated_at_owner && !later.is_empty()) {
             let g = self.mesh.handle().await;
             match g.as_ref() {
                 Some(h) => {
@@ -2451,6 +2469,20 @@ impl AddDevice {
         } else {
             NodeOwner::refused("add_device.seat_failed", String::from("the device is not seated here"))
         };
+        if !here && matches!(node_owner.state.as_str(), "bound" | "already_owned") {
+            // Theirs now: the rest of what the list stands on is taken, and what
+            // was not carried comes with the person's rows.
+            let until = Instant::now() + LIST_COMES_WITHIN;
+            loop {
+                later = self.rooms.take_what_goes(later).await;
+                here = self.rooms.device_seated(&target.person, &device).await.unwrap_or(false);
+                if here || Instant::now() >= until {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            tracing::info!(here, not_taken = later.len(), "add-device: the person's list, with what it stands on");
+        }
         // The node is the person's: their account stands here, and the app that
         // asked to join may collect their session (once, over loopback).
         let session = if here && matches!(node_owner.state.as_str(), "bound" | "already_owned") {
@@ -3179,14 +3211,32 @@ async fn owner_pen(st: &AddDeviceRoutes, headers: &HeaderMap) -> Result<Writer, 
             "Only you can add a device to your identity; a delegated session can't.",
         ));
     }
-    let capsule = crate::owner_signer_capsule::acquire(
+    let first = crate::owner_signer_capsule::acquire(
         &st.chat.engine,
         crate::contacts_chat::bearer_of(headers),
         &owner.key_id,
         st.chat.user_seed_dir.clone(),
     )
-    .await
-    .map_err(|e| {
+    .await;
+    // The device that held the person's first key is gone, and this is the one
+    // that is left: its own key is more than half of the list, and adds alone
+    // (CC 3.3.6.4). With more than one left another has to agree, which no app
+    // asks for yet.
+    if first.is_err() {
+        if let Ok(Some(w)) = st.chat.rooms.seated_device_pen(&owner.key_id).await {
+            let own = ciris_verify_core::edition2::identity_ref(&w.pen.kid);
+            let live = st.chat.rooms.live_keys(&owner.key_id).await;
+            if live.as_ref().is_ok_and(|live| live.len() == 1 && live.contains(&own)) {
+                return Ok(w);
+            }
+            tracing::info!(own = %own, ?live, "add-device: this device's key alone is not enough to add one");
+            // The first device is gone: "use the other one" would help nobody.
+            if live.is_ok_and(|live| !live.contains(&owner.key_id)) {
+                return Err(by_id(StatusCode::CONFLICT, "add_device.needs_another_device", own));
+            }
+        }
+    }
+    let capsule = first.map_err(|e| {
         refuse_detail(
             StatusCode::FORBIDDEN,
             "add_device.owner_pen_unavailable",

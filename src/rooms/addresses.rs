@@ -267,6 +267,10 @@ impl RoomsHost {
                     continue;
                 }
             }
+            let known = ciris_persist::federation::edition2::contact::list_dial_hints(dir.as_ref()).await;
+            if known.is_ok_and(|l| !l.iter().any(|h| h.identity.as_deref() == Some(a.person.as_str()))) {
+                self.note_came_by_address(&person, &a.person).await;
+            }
             if let Err(e) = dir.put_dial_hints(&a.record).await {
                 tracing::info!(node = %a.node, error = %e, "devices: the address of a contact's device was not kept");
                 continue;
