@@ -32,9 +32,13 @@ const PIN: &str = "424242";
 
 fn temp_home() -> std::path::PathBuf {
     let base = std::path::PathBuf::from("/tmp/claude-1000");
+    // Two tests start in one instant, and the clock of some machines is coarse: the
+    // number keeps them apart.
+    static MADE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     let dir = base.join(format!(
-        "claim-v62-{}-{}",
+        "claim-v62-{}-{}-{}",
         std::process::id(),
+        MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()

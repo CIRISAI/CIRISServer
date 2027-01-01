@@ -33,6 +33,16 @@ async fn the_command_asks_the_node_that_runs_on_the_home() {
         assert_eq!(mode & 0o077, 0, "others can read the key of this run");
     }
 
+    // The marker of one's own process is what an earlier run of the same number left.
+    // The command is another process than the node, so the marker names one that lives.
+    assert!(console_door::running(&cfg).is_none(), "a command found itself");
+    let mut other = std::process::Command::new("sleep").arg("600").spawn().expect("another process");
+    let marker = serve_marker::path(&cfg.data_dir);
+    let mut of: serde_json::Value = serde_json::from_slice(&std::fs::read(&marker).unwrap()).unwrap();
+    of["pid"] = other.id().into();
+    of["proc_start"] = serde_json::Value::Null;
+    std::fs::write(&marker, serde_json::to_vec(&of).unwrap()).unwrap();
+
     let node = console_door::running(&cfg).expect("it runs");
     assert!(node.get("scorer.window").await.expect("read").expect("it answers").is_none());
     let set = node.set("scorer.window", ConfigValue::I64(77), "a test").await.expect("set").expect("it answers");
@@ -53,6 +63,7 @@ async fn the_command_asks_the_node_that_runs_on_the_home() {
         assert_eq!(ask.send().await.unwrap().status().as_u16(), 403);
     }
 
+    let _ = (other.kill(), other.wait());
     // The node is gone without having said so: nobody answers.
     serving.abort();
     let _ = serving.await;

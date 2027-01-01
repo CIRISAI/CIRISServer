@@ -98,10 +98,15 @@ fn failed(e: impl std::fmt::Display) -> Response {
     (StatusCode::UNPROCESSABLE_ENTITY, Json(serde_json::json!({ "error": e.to_string() }))).into_response()
 }
 
-async fn set(State(d): State<Door>, headers: HeaderMap, Json(ask): Json<Set>) -> Response {
+async fn set(State(d): State<Door>, headers: HeaderMap, body: axum::body::Bytes) -> Response {
+    // Who asks comes before what: a stranger is told nothing about the form of it.
     if !may(&headers) {
         return refused();
     }
+    let ask: Set = match serde_json::from_slice(&body) {
+        Ok(a) => a,
+        Err(e) => return failed(e),
+    };
     match graph_config::set_config(&d.engine, &ask.key, ask.value, &ask.reason, ConfigScope::default()).await {
         Ok(entry) => {
             d.reconcile.notify_one();
@@ -112,10 +117,14 @@ async fn set(State(d): State<Door>, headers: HeaderMap, Json(ask): Json<Set>) ->
     }
 }
 
-async fn get(State(d): State<Door>, headers: HeaderMap, Query(of): Query<Of>) -> Response {
+async fn get(State(d): State<Door>, headers: HeaderMap, of: Result<Query<Of>, axum::extract::rejection::QueryRejection>) -> Response {
     if !may(&headers) {
         return refused();
     }
+    let of = match of {
+        Ok(Query(of)) => of,
+        Err(e) => return failed(e),
+    };
     match graph_config::get_config(&d.engine, &of.key).await {
         Ok(entry) => Json(entry).into_response(),
         Err(e) => failed(format!("{e:#}")),
