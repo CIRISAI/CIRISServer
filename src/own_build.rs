@@ -23,10 +23,13 @@ use crate::self_manifest::{hints_for, pull_tree_blob, target, LANDING, PROJECT, 
 
 /// How often the held row is read again: a withdrawal arrives by itself.
 const AGAIN: Duration = Duration::from_secs(600);
-/// How long after the start, which it never holds.
-const FIRST: Duration = Duration::from_secs(20);
-/// While the row does not stand a seat is asked at most every so many readings.
-const ASK_EVERY: u32 = 6;
+/// How long after the start a seat is asked, which the start never waits for. What is
+/// held already is read at once.
+const FIRST_ASK: Duration = Duration::from_secs(20);
+/// While the row does not stand, a seat that could be asked is asked again after this.
+const ASK_EVERY: Duration = Duration::from_secs(3_600);
+/// And while none could be (a phone that started offline), after this.
+const ASK_SOON: Duration = Duration::from_secs(60);
 
 /// The target the build manifest of `target`'s library names, in Verify's words
 /// (`registry::current_target`): the triple, and on Android the name of the ABI.
@@ -77,34 +80,32 @@ fn hand_over(now: Option<HostBuild>) -> bool {
     true
 }
 
-/// One reading. Whether the build stands.
-async fn once(engine: &Engine, upstream: &dyn Upstream, named: &str, ask: bool) -> bool {
-    let mut read = held(engine, PROJECT, VERSION, named).await;
-    if ask && !matches!(&read, Ok(Some(b)) if b.stands) {
-        for hint in hints_for(PROJECT) {
-            if let Err(e) = upstream.rows_about(hint).await {
-                tracing::debug!(error = %e, "own build: no seat could be asked");
-            }
-        }
-        tokio::time::sleep(LANDING).await;
-        read = held(engine, PROJECT, VERSION, named).await;
-        // The blob's pull started with the reading above.
-        if matches!(read, Ok(None)) {
-            read = held(engine, PROJECT, VERSION, named).await;
-        }
-    }
+/// Take a reading. Whether the build stands. A store that could not be read changes
+/// nothing: what was read before holds until it can be read again.
+fn take(read: Result<Option<HostBuild>, String>) -> bool {
     match read {
         Ok(b) => {
             let stands = b.as_ref().is_some_and(|b| b.stands);
             hand_over(b);
             stands
         }
-        // What was read before holds until it can be read again.
         Err(e) => {
             tracing::debug!(error = %e, "own build: its row could not be read");
-            false
+            host_build().is_some_and(|b| b.stands)
         }
     }
+}
+
+/// Ask the seats for the rows of this build. Whether one could be asked.
+async fn ask(upstream: &dyn Upstream) -> bool {
+    let mut asked = false;
+    for hint in hints_for(PROJECT) {
+        match upstream.rows_about(hint).await {
+            Ok(()) => asked = true,
+            Err(e) => tracing::debug!(error = %e, "own build: no seat could be asked"),
+        }
+    }
+    asked
 }
 
 /// Keep Verify told, until `shutdown`.
@@ -112,23 +113,31 @@ pub fn spawn(engine: Arc<Engine>, mut shutdown: tokio::sync::watch::Receiver<boo
     crate::workload::spawn_loop("own_build", async move {
         let Some(named) = build_target(target()) else { return };
         let upstream = SeatsUpstream::new(Arc::clone(&engine));
-        let (mut wait, mut n) = (FIRST, 0u32);
-        loop {
-            tokio::select! {
-                () = tokio::time::sleep(wait) => {}
-                _ = shutdown.changed() => {}
+        let work = async {
+            // At once, so that an attestation right after a start has it.
+            let mut stands = take(held(&engine, PROJECT, VERSION, named).await);
+            tokio::time::sleep(FIRST_ASK).await;
+            let mut next_ask = tokio::time::Instant::now();
+            loop {
+                if !crate::node_lifecycle::in_background() {
+                    if !stands && tokio::time::Instant::now() >= next_ask {
+                        let asked = ask(&upstream).await;
+                        next_ask = tokio::time::Instant::now() + if asked { ASK_EVERY } else { ASK_SOON };
+                        if asked {
+                            tokio::time::sleep(LANDING).await;
+                            // The first reading after the row came starts the pull of its blob.
+                            let _ = held(&engine, PROJECT, VERSION, named).await;
+                        }
+                    }
+                    stands = take(held(&engine, PROJECT, VERSION, named).await);
+                }
+                let wait = if stands { AGAIN } else { AGAIN.min(next_ask.saturating_duration_since(tokio::time::Instant::now())) };
+                tokio::time::sleep(wait.max(Duration::from_secs(1))).await;
             }
-            if *shutdown.borrow() {
-                return;
-            }
-            if !crate::node_lifecycle::in_background() {
-                let stands = tokio::select! {
-                    s = once(&engine, &upstream, named, n % ASK_EVERY == 0) => s,
-                    _ = shutdown.changed() => return,
-                };
-                n = if stands { 1 } else { n.wrapping_add(1) };
-            }
-            wait = AGAIN;
+        };
+        tokio::select! {
+            () = work => {}
+            _ = shutdown.wait_for(|stop| *stop) => {}
         }
     })
 }
@@ -142,6 +151,20 @@ mod tests {
         assert_eq!(build_target("wheel-aarch64-linux-android"), Some("android-arm64-v8a"));
         assert_eq!(build_target("wheel-aarch64-apple-darwin"), Some("aarch64-apple-darwin"));
         assert_eq!(build_target("binary-x86_64-unknown-linux-gnu"), None);
+    }
+
+    /// One test, since what Verify holds is one for the process.
+    #[test]
+    fn a_store_that_cannot_be_read_takes_nothing_back() {
+        let b = HostBuild { manifest: "00".into(), stands: true, standing: Some("stands".into()), row_id: Some("r".into()) };
+        assert!(take(Ok(Some(b.clone()))));
+        assert!(take(Err("busy".into())), "it still stands as far as is known");
+        assert_eq!(host_build(), Some(b.clone()), "Verify keeps it");
+        // A withdrawal is a reading, and counts.
+        assert!(!take(Ok(Some(HostBuild { stands: false, ..b }))));
+        assert!(!host_build().unwrap().stands);
+        assert!(!take(Ok(None)));
+        assert_eq!(host_build(), None);
     }
 
     #[test]

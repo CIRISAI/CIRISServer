@@ -1,21 +1,24 @@
-# Register the file manifest of each released ciris-server wheel on the registry nodes (CIRISServer#1091), so a node
-# can show its own files against its build's record. A release's tag starts it (publish-pypi.yml) and sends. Started by
-# hand from main it sends nothing unless `send` is ticked. tools/release/register_builds.py says what it refuses and why (a node before 0.7.6, a version and target a
-# node already holds with another blob, a draft naming another trust root or acceptance).
+# Register the builds of each released ciris-server wheel on the registry nodes (CIRISServer#1091, #1181), so a node can
+# show its own files against its build's record and Verify can pass Level 1. It runs by itself when a release's tag has
+# published its wheels (publish-pypi.yml), and sends; started by hand from main it sends nothing unless `send` is
+# ticked. tools/release/register_builds.py says what it refuses and why (a node before 0.7.6, a version and target a node
+# already holds with another blob, a draft naming another trust root or acceptance).
+#
+# It is always main's copy of this file that runs: a run that follows another (`workflow_run`) uses the default branch,
+# so a tag brings its version's number and nothing else. The environment with the key admits main alone.
 #
 # Two jobs, so the key never sits beside code from a wheel: `stage` (no key) takes the RELEASED wheels from PyPI,
 # checks each against PyPI's sha256 and makes one manifest blob per wheel; `register` (the key's environment, which
-# admits main and release tags alone) signs and sends those blobs as data. Same design as the Agent's.
+# admits main alone) signs and sends those blobs as data. Same design as the Agent's.
 name: Register builds
 # The list of runs shows neither the inputs nor whether `send` was ticked. The mode comes first, so that
 # nothing typed into `versions` can pass for it.
-run-name: "${{ inputs.send && 'SEND' || 'DRY RUN' }}: register ciris-server ${{ inputs.versions }}"
+run-name: "${{ (github.event_name == 'workflow_run' || inputs.send) && 'SEND' || 'DRY RUN' }}: register ciris-server ${{ github.event.workflow_run.head_branch || inputs.versions }}"
 on:
-  # By itself in the run of a release's tag, when its wheels are on PyPI (publish-pypi.yml; the owner, 2027-01-01).
-  workflow_call:
-    inputs:
-      versions: {type: string, required: true}
-      send: {type: boolean, default: false}
+  # A release's tag has published its wheels (the owner, 2027-01-01: by itself, with every release).
+  workflow_run:
+    workflows: ["publish-pypi"]
+    types: [completed]
   workflow_dispatch:
     inputs:
       versions:
@@ -27,40 +30,54 @@ on:
         default: false
 permissions: {contents: read}
 concurrency: {group: register-builds, cancel-in-progress: false}
+env:
+  # A tag `vX.Y.Z`, or the versions typed in. Checked below before anything uses it.
+  VERSIONS: ${{ github.event.workflow_run.head_branch || inputs.versions }}
+  SEND: ${{ github.event_name == 'workflow_run' || inputs.send }}
 jobs:
   # No key. Downloads the released wheels and reads them as data; prints what the next job registers.
   stage:
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    if: github.repository == 'CIRISAI/CIRISServer' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+    # By itself only after a tag's whole run, and once the key is granted and its environment is there: the repository
+    # variable CIRIS_REGISTER_BUILDS is `on` from then.
+    if: >-
+      github.repository == 'CIRISAI/CIRISServer' && github.ref == 'refs/heads/main'
+      && (github.event_name == 'workflow_dispatch'
+          || (vars.CIRIS_REGISTER_BUILDS == 'on'
+              && github.event.workflow_run.conclusion == 'success'
+              && github.event.workflow_run.event == 'push'
+              && startsWith(github.event.workflow_run.head_branch, 'v')))
     steps:
       - uses: actions/checkout@v5
         with: {persist-credentials: false}
       - uses: actions/setup-python@v6
         with: {python-version: "3.12"}
-      # The tools of the Verify the server links (Cargo.toml's tag): each blob carries its tool's version, and a
-      # second blob for one version and target loses that version on every node. `ciris-manifest-tool` makes the
-      # binary manifest (`generate-blob`) and ships in no Python package, so it is built from the same tag.
       - uses: dtolnay/rust-toolchain@1.97.0
-      - name: Install ciris-build-sign and ciris-manifest-tool
-        run: |
-          set -euo pipefail
-          VV=$(grep -m1 'CIRISVerify.*tag = "v' Cargo.toml | sed -E 's/.*tag = "v([0-9.]+)".*/\1/')
-          test -n "$VV" || { echo "::error::no CIRISVerify tag in Cargo.toml (a rev pin cannot name the tools)"; exit 1; }
-          pip install "ciris-verify==$VV"
-          cargo install --git https://github.com/CIRISAI/CIRISVerify --tag "v$VV" ciris-manifest-tool --locked
-      - name: Take each released wheel from PyPI, check it, make its file manifest and its library's binary manifest
-        env:
-          VERSIONS: ${{ inputs.versions }}
-          MODE: "${{ inputs.send && 'SEND: this run registers what is below' || 'DRY RUN: reads the nodes, signs and sends nothing' }}"
+      # The tools of the Verify THAT VERSION links, read from its own tag: each blob carries its tool's version, and a
+      # second blob for one version and target loses that version on every node. So a run for an older version, after
+      # the pin moved, makes the same blob again. `ciris-manifest-tool` makes the binary manifest (`generate-blob`)
+      # and ships in no Python package, so it is built from the same tag.
+      - name: Take each released wheel from PyPI, check it, make its manifests with its own version's tools
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/staged"
-          echo "## $MODE" | tee -a "$GITHUB_STEP_SUMMARY"
+          if [ "$SEND" = true ]; then echo "## SEND: this run registers what is below"; else echo "## DRY RUN: reads the nodes, signs and sends nothing"; fi | tee -a "$GITHUB_STEP_SUMMARY"
           echo >> "$GITHUB_STEP_SUMMARY"
+          have=""
           for v in $VERSIONS; do
+            v="${v#v}"
             [[ "$v" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::'$v' is not X.Y.Z"; exit 1; }
+            curl -fsSL --retry 3 "https://raw.githubusercontent.com/$GITHUB_REPOSITORY/refs/tags/v$v/Cargo.toml" -o "$RUNNER_TEMP/Cargo.$v.toml"
+            VV=$(grep -m1 'CIRISVerify.*tag = "v' "$RUNNER_TEMP/Cargo.$v.toml" | sed -E 's/.*tag = "v([0-9.]+)".*/\1/')
+            [[ "$VV" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::v$v names no CIRISVerify tag in Cargo.toml (a rev pin cannot name the tools)"; exit 1; }
+            if [ "$VV" != "$have" ]; then
+              pip install "ciris-verify==$VV"
+              cargo install --force --git https://github.com/CIRISAI/CIRISVerify --tag "v$VV" ciris-manifest-tool --locked
+              have="$VV"
+            fi
             python3 -I tools/release/register_builds.py stage --version "$v" --out "$RUNNER_TEMP/staged/$v" | tee -a "$GITHUB_STEP_SUMMARY"
+            echo "$VV" > "$RUNNER_TEMP/staged/$v/verify-version"
           done
           tar -C "$RUNNER_TEMP/staged" -cf "$RUNNER_TEMP/staged.tar" .
       - uses: actions/upload-artifact@v4
@@ -71,19 +88,14 @@ jobs:
     needs: stage
     runs-on: ubuntu-latest
     timeout-minutes: 60
-    # The pipeline key is in this environment only. It admits the main branch and the tags of releases (`v*`), and asks
-    # nobody: a tag is the owner's yes (2027-01-01).
+    # The pipeline key is in this environment only. It admits the main branch alone and asks nobody: the tag of a
+    # release is the owner's yes (2027-01-01).
     environment: build-registry
     steps:
       - uses: actions/checkout@v5
         with: {ref: "${{ github.sha }}", persist-credentials: false}
       - uses: actions/setup-python@v6
         with: {python-version: "3.12"}
-      - name: Install ciris-build-sign
-        run: |
-          set -euo pipefail
-          VV=$(grep -m1 'CIRISVerify.*tag = "v' Cargo.toml | sed -E 's/.*tag = "v([0-9.]+)".*/\1/')
-          pip install "ciris-verify==$VV"
       - uses: actions/download-artifact@v4
         with: {name: staged, path: "${{ runner.temp }}"}
       - name: Unpack the blobs
@@ -96,10 +108,20 @@ jobs:
           with tarfile.open(base / "staged.tar") as t:
               t.extractall(base / "staged", filter="data")
           PY
+      # Before the key is anywhere: each version's tool in a folder of its own.
+      - name: Install ciris-build-sign, each version's own
+        run: |
+          set -euo pipefail
+          for v in $VERSIONS; do
+            v="${v#v}"
+            [[ "$v" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::'$v' is not X.Y.Z"; exit 1; }
+            VV=$(cat "$RUNNER_TEMP/staged/$v/verify-version")
+            [[ "$VV" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::no version of the tools for $v"; exit 1; }
+            python3 -m venv "$RUNNER_TEMP/tools/$v"
+            "$RUNNER_TEMP/tools/$v/bin/pip" install "ciris-verify==$VV"
+          done
       - name: Sign and register, one version at a time
         env:
-          VERSIONS: ${{ inputs.versions }}
-          SEND: ${{ inputs.send }}
           ED: ${{ secrets.CIRIS_PIPELINE_ED25519_SEED }}
           ML: ${{ secrets.CIRIS_PIPELINE_MLDSA_SEED }}
           # Public: the pipeline key the grant names, the trust root and the owner's acceptance it stands on.
@@ -117,5 +139,6 @@ jobs:
           printf '%s' "$ED" | base64 -d > "$keys/ed"; printf '%s' "$ML" | base64 -d > "$keys/ml"
           export CIRIS_PIPELINE_ED25519_SEED_FILE="$keys/ed" CIRIS_PIPELINE_MLDSA_SEED_FILE="$keys/ml"
           for v in $VERSIONS; do
-            python3 -I tools/release/register_builds.py register --version "$v" --staged "$RUNNER_TEMP/staged/$v" $([ "$SEND" = true ] && echo --send)
+            v="${v#v}"
+            PATH="$RUNNER_TEMP/tools/$v/bin:$PATH" python3 -I tools/release/register_builds.py register --version "$v" --staged "$RUNNER_TEMP/staged/$v" $([ "$SEND" = true ] && echo --send)
           done
