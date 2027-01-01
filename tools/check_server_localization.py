@@ -734,9 +734,8 @@ def _server_message_texts_all(root: Path) -> Dict[str, List[str]]:
 # could not honour it.
 KNOWN_UNLOCALIZED: Tuple[str, ...] = (
     # QUEUED 0.7.11 (CIRISAgent#840): an agent that runs on several of its
-    # owner's devices (`/v1/self/agents`), and what a reset says of the agent
-    # that ran on the device. No client has a screen for them yet; they are paid
-    # at the client release that brings one.
+    # owner's devices (`/v1/self/agents`). No client has a screen for them yet;
+    # they are paid at the client release that brings one.
     "agent_places.failed",
     "agent_places.first_place",
     "agent_places.has_places",
@@ -749,8 +748,6 @@ KNOWN_UNLOCALIZED: Tuple[str, ...] = (
     "agent_places.place_of_another",
     "agent_places.sign_elsewhere",
     "agent_places.waiting",
-    "system_data.agent_not_ended",
-    "system_data.agent_runs_elsewhere",
     # 0.7.7 (2026-12-22). Words agreed with the client and filed there
     # (CIRISClient#638, #640); paid at the client release after 0.7.0.
     # 0.7.7: connect requests (feature `contacts:connect-request`). The ids are
@@ -781,33 +778,16 @@ KNOWN_UNLOCALIZED: Tuple[str, ...] = (
     # screen shows them):
     # Read by a command alone (`config set`, `config get`); no screen shows it.
     "system.console_key_required",
-    # QUEUED 0.7.13: read by a command alone (`identity add-device`); no screen
-    # shows them yet.
-    "this_device.no_hardware_store",
-    "this_device.not_asked",
-    "this_device.not_what_was_asked",
-    # QUEUED 0.7.12: for the client's version with the notifications page and the
-    # pages of requests; it shows the server's sentence until then.
-    "connect.in_too_many",
+    # PAID AT CLIENT 0.8.3: fifteen ids of 0.7.11 to 0.7.13.
+    # QUEUED 0.7.12: what its 0.8.3 left.
     "contacts.bad_page",
     "contacts.bad_request_settings",
-    "membership.bad_page",
-    "notifications.changed_meanwhile",
-    "notifications.not_a_push_address",
     "notifications.not_a_wake",
-    "notifications.not_settings",
-    "notifications.store_unavailable",
-    # QUEUED 0.7.11 (#1150, #1157): for the client's next version, which shows
-    # the server's sentence until then.
-    "auth.login.too_many_tries",
-    "self.device_not_removed",
     # QUEUED 0.7.14 (#1157): with the page for the person's devices.
     "device.removal_this_device",
     "add_device.needs_another_device",
     # QUEUED 0.7.11 (#1111, #1126): the client shows them with the screen for a
     # group's moderators, after 0.8.2.
-    "community.locked",
-    "community.locked_no_invitations",
     "community.moderates_already",
     "community.no_moderators_in_a_chat",
     "community.no_such_offer",

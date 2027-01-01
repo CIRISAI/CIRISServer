@@ -66,7 +66,7 @@ async fn change(State(st): State<ChatState>, headers: HeaderMap, body: axum::bod
             return refuse_detail(
                 StatusCode::BAD_REQUEST,
                 "notifications.not_settings",
-                "Those notification settings can't be used.",
+                "This device didn't take that setting.",
                 why,
             )
         }
@@ -86,7 +86,7 @@ async fn change(State(st): State<ChatState>, headers: HeaderMap, body: axum::bod
         Ok(Changed::Outdated(s)) => refuse_with(
             StatusCode::CONFLICT,
             "notifications.changed_meanwhile",
-            "The notification settings were changed in another window.",
+            "These settings were changed somewhere else in the meantime. They are shown here as they are now.",
             shown(&s),
         ),
         Err(r) => unavailable(r),
