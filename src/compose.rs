@@ -368,6 +368,12 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
     // minted instance_id).
     crate::node_identity::stamp(&cfg.key_id, &cfg.home);
 
+    // What this node keeps for itself, before anything asks for it. In the store;
+    // what earlier versions kept in files is taken in now.
+    crate::compose_status::phase("own_facts");
+    let own_facts = crate::own_facts::OwnFacts::of(Arc::clone(&engine), &cfg.data_dir);
+    crate::own_facts::kept::install(Arc::clone(&own_facts), &cfg.home, &cfg.data_dir).await.map_err(anyhow::Error::msg)?;
+
     // ── The node's EDGE signer, for the chat plane (CIRISServer#524) ──────────
     //
     // Edge's chat surface signs with `ciris_edge::identity::LocalSigner`, which
@@ -1187,7 +1193,7 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
     // (under the node's home), shared by its routes and the loop that pulls
     // the build blobs a serve node lacks (spawned below, supervised).
     let registry_arrivals =
-        crate::registry_legacy::Arrivals::open(Some(&cfg.data_dir), crate::registry_legacy::wall_clock());
+        crate::registry_legacy::Arrivals::open(Some(crate::own_facts::kept::here()), crate::registry_legacy::wall_clock());
     // CIRISServer#1091: the node's check of its own files against its
     // registered build, shown on verify-status (spawned below, supervised).
     let self_check = crate::self_manifest::SelfCheck::for_this_build(Arc::clone(&engine));
@@ -1231,7 +1237,7 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
                     // Device integrity (Play Integrity, App Attest) the registry
                     // served to field CIRISVerify: only where its platform
                     // credentials are configured (#1046).
-                    .merge(crate::registry_integrity::router_if_configured(&cfg.data_dir))
+                    .merge(crate::registry_integrity::router_if_configured(&own_facts, &cfg.data_dir))
                     // The pipeline-grant ceremony's drafting (0.7.0): loopback
                     // only (seat-drafts also to the owner's session), on every
                     // node: the ceremony no longer waits on the build
@@ -1556,6 +1562,8 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
                         Arc::clone(&engine),
                         Some(Arc::clone(&config_notify)),
                     ))
+                    // `config set/get` of the command on this device (#1163).
+                    .merge(crate::console_door::router(Arc::clone(&engine), Arc::clone(&config_notify)))
                     // THIS node's public NodeCode (CEG §0.10): GET
                     // /v1/federation/node-code — the QR-able bootstrap handle an
                     // operator reads off the node and hands to a founder's app.
@@ -1605,7 +1613,7 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
                     // proposals by the owner or on the node's own machine; the
                     // pending list, the voice drafts and the voices open, as the
                     // accord row door is. Nothing here sends a successor to a peer.
-                    .merge(crate::accord_canonical::router(Arc::clone(&engine), Some(cfg.home.clone())))
+                    .merge(crate::accord_canonical::router(Arc::clone(&engine), crate::own_facts::kept::here()))
                     // FEDERATION PEERS (agent-compat Network card): GET
                     // /v1/federation/peers + GET /v1/federation/peers/{key_id}
                     // — projects the federation_directory `federation_keys`
@@ -1873,8 +1881,11 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
     // The node's own disk use against the space there is (CIRISServer#1025).
     crate::disk_watch::spawn(cfg.home.clone(), cfg.db_path(), Arc::clone(&engine), config_rx.clone(), config_sd_tx.subscribe());
     // The store's upkeep (persist 63.1 `maintain()`): every 15 minutes, once
-    // when the disk reaches Low and hourly while it stays low.
-    crate::store_maintenance::spawn(Arc::clone(&engine), config_sd_tx.subscribe());
+    // when the disk reaches Low and hourly while it stays low. Not during a call.
+    {
+        let rooms = withdrawal_sweep_rooms.clone();
+        crate::store_maintenance::spawn(Arc::clone(&engine), move || rooms.in_a_call(), config_sd_tx.subscribe());
+    }
     // The daily withdrawal sweep (persist 63.1), on every engine told the
     // device keys; it warns while withdrawals wait for them.
     {
@@ -2118,6 +2129,8 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
     // CIRISServer#1091: the first check of the node's own files waits until
     // the start is done, and never holds it.
     let (self_manifest_sd_tx, self_manifest_sd_rx) = watch::channel(false);
+    // And its own build's manifest, for Verify's Level 1 (CIRISServer#1181).
+    let own_build_join = crate::own_build::spawn(Arc::clone(&engine), self_manifest_sd_rx.clone());
     let self_manifest_join = crate::self_manifest::spawn(Arc::clone(&self_check), self_manifest_sd_rx);
 
     adapter
@@ -2204,6 +2217,7 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
         )
         .await;
     }
+    stop_step("own_facts", stop_by, async { crate::own_facts::kept::here().written().await }).await;
     // The listener is closed and nothing is in flight: this stop went through
     // the door. Clear the marker so the next boot reads a clean home.
     crate::serve_marker::clear(&cfg.data_dir);
@@ -2230,6 +2244,7 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
     stop_step("registry blobs", stop_by, registry_blobs_join).await;
     let _ = self_manifest_sd_tx.send(true);
     stop_step("self manifest", stop_by, self_manifest_join).await;
+    stop_step("own build", stop_by, own_build_join).await;
     // Tear down the retention loop (CIRISServer#348). Before the config
     // reconciler: the loop selects on the config watch, and dropping the sender
     // first would race its shutdown branch against a `changed()` error break.
@@ -3257,13 +3272,7 @@ async fn arm_backend_node_key(engine: &Arc<Engine>) -> Result<()> {
         .local_derived_key_id()
         .await
         .context("resolve the engine's derived key id for the backend's node key")?;
-    if let Some(b) = engine.sqlite_backend() {
-        b.set_node_key_id(key_id.clone());
-    }
-    #[cfg(target_os = "linux")]
-    if let Some(b) = engine.postgres_backend() {
-        b.set_node_key_id(key_id.clone());
-    }
+    engine.set_node_key_id(&key_id);
     match engine.federation_directory().node_key_id() {
         Some(live) if live == key_id => {
             tracing::info!(
@@ -3874,6 +3883,11 @@ pub async fn run_config_set(
     value: crate::graph_config::ConfigValue,
     reason: &str,
 ) -> Result<crate::graph_config::ConfigEntry> {
+    if let Some(node) = crate::console_door::running(&cfg) {
+        if let Some(entry) = node.set(key, value.clone(), reason).await? {
+            return Ok(entry);
+        }
+    }
     let (engine, _cfg) = open_engine_for_cli(&cfg).await?;
     crate::graph_config::set_config(
         &engine,
@@ -3891,6 +3905,11 @@ pub async fn run_config_get(
     cfg: ServerConfig,
     key: &str,
 ) -> Result<Option<crate::graph_config::ConfigEntry>> {
+    if let Some(node) = crate::console_door::running(&cfg) {
+        if let Some(entry) = node.get(key).await? {
+            return Ok(entry);
+        }
+    }
     let (engine, _cfg) = open_engine_for_cli(&cfg).await?;
     crate::graph_config::get_config(&engine, key).await
 }

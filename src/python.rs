@@ -195,6 +195,15 @@ fn enter_background(py: Python<'_>, deadline_secs: f64) -> PyResult<Py<PyDict>> 
     Ok(d.unbind())
 }
 
+/// `stay_awake_secs() -> float` — how long the app should let the node run before it
+/// calls `enter_background`: a phone that was woken for a message written here may
+/// still come for it (CIRISServer#1182). `0.0`: it may sleep now. At most 60, and it
+/// may be over sooner, so ask about once a second. Never waits on the node.
+#[pyfunction]
+fn stay_awake_secs() -> f64 {
+    crate::node_lifecycle::stay_awake_for().as_secs_f64()
+}
+
 /// `enter_foreground()` — the app is in use again: every paused loop runs its
 /// overdue pass at once. Idempotent.
 #[pyfunction]
@@ -1412,6 +1421,7 @@ fn _native(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(sign_object, m)?)?;
     m.add_function(wrap_pyfunction!(verify_object, m)?)?;
     m.add_function(wrap_pyfunction!(enter_background, m)?)?;
+    m.add_function(wrap_pyfunction!(stay_awake_secs, m)?)?;
     m.add_function(wrap_pyfunction!(enter_foreground, m)?)?;
     m.add_function(wrap_pyfunction!(lifecycle_phase, m)?)?;
     m.add_function(wrap_pyfunction!(calls_joined, m)?)?;

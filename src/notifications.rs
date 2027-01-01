@@ -170,6 +170,9 @@ pub struct Settings {
     pub rooms: BTreeMap<String, ForRoom>,
     #[serde(default)]
     pub dnd: Dnd,
+    /// Says what [`Self::on`] says, for apps that have a second switch for it. There
+    /// is one (the owner, 2027-01-01: "the one switch should do both"): whether a
+    /// closed device is woken goes by `on` and by the address its app handed over.
     #[serde(default)]
     pub push: Push,
 }
@@ -186,7 +189,7 @@ impl Default for Settings {
             people: BTreeMap::new(),
             rooms: BTreeMap::new(),
             dnd: Dnd::default(),
-            push: Push::default(),
+            push: Push { on: true },
         }
     }
 }
@@ -275,6 +278,7 @@ impl Settings {
         s.check()?;
         s.people.retain(|_, p| *p != ForPerson::default());
         s.rooms.retain(|_, r| *r != ForRoom::default());
+        s.push.on = s.on;
         Ok(s)
     }
 
@@ -649,6 +653,14 @@ mod tests {
         s.dnd.now = Some(Until { until_ms: None });
         let quietly = Tell { show: true, sound: None, vibrate: false, through_dnd: false };
         assert_eq!(s.decide(Event { what: What::Removal, person: None, room: "", group: false }, NOON), quietly);
+    }
+
+    #[test]
+    fn one_switch_stands_for_both() {
+        let read = |t: &str| Settings::parse(t.as_bytes()).unwrap();
+        assert!(read(r#"{"v":1}"#).push.on && read(r#"{"v":1,"on":true,"push":{"on":false}}"#).push.on);
+        assert!(!read(r#"{"v":1,"on":false,"push":{"on":true}}"#).push.on);
+        assert!(Settings::default().push.on);
     }
 
     #[test]

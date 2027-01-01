@@ -23,6 +23,7 @@
 //! Run: `cargo test --features test-anchor --test registry_builds`.
 #![cfg(feature = "test-anchor")]
 
+use ciris_server::own_facts::{kept::{Kept, ALL, ARRIVALS}, OwnFacts};
 use std::sync::Arc;
 
 use axum::body::Body;
@@ -94,8 +95,10 @@ struct World {
     /// Milliseconds added to the wall clock the registry reads (the record
     /// of build arrivals and the old build paths' hold): a test moves time.
     ahead_ms: Arc<std::sync::atomic::AtomicU64>,
-    /// The node's data directory (the arrivals record is kept there).
+    /// The node's data directory.
     home: Arc<TempDir>,
+    /// Its own facts, the arrivals record among them.
+    kept: Kept,
 }
 
 impl World {
@@ -185,15 +188,16 @@ async fn world_at(reachable: bool, dir: Option<std::path::PathBuf>) -> (World, A
     let upstream = Arc::new(FakeUpstream { asked: Arc::clone(&asked), reachable });
     let ahead_ms = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let home = Arc::new(dir.map_or_else(TempDir::new, TempDir::kept));
+    let kept = Kept::open(OwnFacts::of(Arc::clone(&node), home.path())).await.expect("this node's own facts");
     // Start the arrivals record as a node that has run before: an empty
-    // record on disk, so nothing counts as "arrived at this start". A store
+    // record in the store, so nothing counts as "arrived at this start". A store
     // that is being REOPENED keeps whatever record its last process left
     // (or lost): that is what a restart is.
     if !reopened {
-        std::fs::write(home.path().join(ciris_server::registry_legacy::ARRIVALS_FILE), b"{}").expect("an empty arrivals record");
+        kept.put(ARRIVALS, ALL, &serde_json::json!({}));
     }
-    let app = ciris_server::registry_builds::router_with_parts(Arc::clone(&node), upstream, Some(home.path()), clock_of(&ahead_ms));
-    (World { node, app, pipeline, pipeline_pen, ahead_ms, home }, asked)
+    let app = ciris_server::registry_builds::router_with_parts(Arc::clone(&node), upstream, Some(kept.clone()), clock_of(&ahead_ms));
+    (World { node, app, pipeline, pipeline_pen, ahead_ms, home, kept }, asked)
 }
 
 /// Ask for the draft until the answer is not "waiting" (the node asks a seat
@@ -1398,14 +1402,13 @@ async fn a_restart_does_not_show_what_was_hidden() {
     let a = built(VERSION, TARGET, [0xA1; 32]);
     register_build(&w, &a).await;
     assert_eq!(shown(&w, VERSION).await, None, "inside the hold");
-    let file = w.home.path().join(ciris_server::registry_legacy::ARRIVALS_FILE);
-    let text = std::fs::read_to_string(&file).expect("the arrivals record is on disk");
+    let text = w.kept.get::<serde_json::Value>(ARRIVALS, ALL).expect("the arrivals record is kept").to_string();
     assert!(text.contains(PROJECT) && text.contains(VERSION), "the arrival is recorded: {text}");
 
     // "Restart": a new router over the same store and home, a little later.
     let restart = |w: &World| {
         let upstream = Arc::new(FakeUpstream { asked: Arc::new(std::sync::atomic::AtomicUsize::new(0)), reachable: false });
-        ciris_server::registry_builds::router_with_parts(Arc::clone(&w.node), upstream, Some(w.home.path()), w.clock())
+        ciris_server::registry_builds::router_with_parts(Arc::clone(&w.node), upstream, Some(w.kept.clone()), w.clock())
     };
     let get = || Request::get(format!("/v1/verify/binary-manifest/{VERSION}?project={PROJECT}")).body(Body::empty()).unwrap();
     w.advance(hold_ms() / 2);
@@ -1417,11 +1420,11 @@ async fn a_restart_does_not_show_what_was_hidden() {
     assert_eq!(st, StatusCode::OK, "the hold from the arrival, across the restart: {body}");
 
     // The record lost: every version counts as arrived at that start.
-    std::fs::remove_file(&file).expect("delete the arrivals record");
+    w.kept.delete(ARRIVALS, ALL);
     let lost = restart(&w);
     let (st, body) = call(&lost, get()).await;
     assert_eq!(st, StatusCode::NOT_FOUND, "no record: nothing this node holds is shown at the start: {body}");
-    assert!(file.exists(), "the start is written down, so a second restart does not forget it");
+    assert!(w.kept.get::<serde_json::Value>(ARRIVALS, ALL).is_some(), "the start is written down, so a second restart does not forget it");
     w.advance(hold_ms() / 2);
     let lost_again = restart(&w);
     let (st, _) = call(&lost_again, get()).await;

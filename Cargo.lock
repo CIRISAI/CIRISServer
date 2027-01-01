@@ -754,7 +754,7 @@ dependencies = [
 [[package]]
 name = "ciris-crypto"
 version = "27.4.1"
-source = "git+https://github.com/CIRISAI/CIRISVerify?tag=v27.4.1#6f30946882a14d326061d44d8bdebf8428284b21"
+source = "git+https://github.com/emooreatx/CIRISEdge?rev=4881e0e51b673a5c18f5e76e0700b091996db107#4881e0e51b673a5c18f5e76e0700b091996db107"
 dependencies = [
  "aes-gcm 0.10.3",
  "chacha20poly1305 0.10.1",
@@ -783,7 +783,7 @@ dependencies = [
 [[package]]
 name = "ciris-edge"
 version = "47.11.2"
-source = "git+https://github.com/CIRISAI/CIRISEdge?rev=e450d3de365725684d8b442a515c5ee3fe737d54#e450d3de365725684d8b442a515c5ee3fe737d54"
+source = "git+https://github.com/CIRISAI/CIRISEdge?rev=ac33a59a60b88ab888ed0771acbc435598269e09#ac33a59a60b88ab888ed0771acbc435598269e09"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -862,7 +862,7 @@ dependencies = [
 [[package]]
 name = "ciris-persist"
 version = "63.11.0"
-source = "git+https://github.com/CIRISAI/CIRISPersist?tag=v63.11.0#ade8f32ecdeb970a468f4e40ef85b45e04e66392"
+source = "git+https://www.github.com/CIRISAI/CIRISPersist?rev=36ac2e0d3f9dff7ac95df91f55192f86e7764b88#36ac2e0d3f9dff7ac95df91f55192f86e7764b88"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2712,6 +2712,9 @@ name = "hex"
 version = "0.4.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
+dependencies = [
+ "serde",
+]
 
 [[package]]
 name = "hf-hub"

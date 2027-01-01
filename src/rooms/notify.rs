@@ -28,6 +28,8 @@ pub(crate) enum News {
     /// Somebody may have asked for something: a row about who has whose device
     /// (a contact request is one) or an invitation was taken in.
     Asked,
+    /// What a push spoke of is waited for, or is here now.
+    Waiting,
 }
 
 /// A message as its row states it, before it is asked whose it is.
@@ -36,8 +38,8 @@ pub(super) struct Came {
     /// The row itself, to see whether it is a reaction.
     said: Option<Arc<AdmittedRow>>,
     row: RowId,
-    room: String,
-    author: String,
+    pub(super) room: String,
+    pub(super) author: String,
     at_ms: u64,
 }
 
@@ -160,6 +162,10 @@ impl RoomsHost {
     /// What comes in from here on.
     pub(crate) fn news(&self) -> tokio::sync::broadcast::Receiver<News> {
         self.teller.bus.subscribe()
+    }
+
+    pub(super) fn tell(&self, news: News) {
+        let _ = self.teller.bus.send(news);
     }
 
     /// A row about whose device is whose, or an invitation, was taken in.

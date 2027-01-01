@@ -107,13 +107,15 @@ async fn push_shown(st: &ChatState, owner: &Owner) -> Result<serde_json::Value, 
     let reach = st.rooms.reach(&owner.key_id).await?;
     let (state, gateways) = st.rooms.waking_now(&owner.key_id).await?;
     let mut handles = Vec::new();
-    if s.push.on {
+    let mut devices = std::collections::BTreeSet::new();
+    if s.on && reach.is_some() {
         for m in st.rooms.my_handles(&owner.key_id, &s).await? {
             let room = st.rooms.shown_as(&m.room).await;
+            devices.insert(m.node.clone());
             handles.push(json!({ "handle": m.hash(), "room": room, "person": m.person, "message": m.messages, "call": m.calls }));
         }
     }
-    Ok(json!({ "on": s.on && s.push.on, "state": state, "platform": reach.map(|r| r.platform), "gateways": gateways, "devices_told": st.rooms.told_now(), "handles": handles }))
+    Ok(json!({ "on": s.on, "state": state, "platform": reach.map(|r| r.platform), "gateways": gateways, "devices": devices.len(), "devices_told": st.rooms.told_now(), "handles": handles }))
 }
 
 /// `GET /v1/self/notifications/push`.
@@ -325,6 +327,7 @@ impl Reader {
                     return Some(vec![event("message", json!({ "room": shown, "person": person, "at_ms": at_ms }), tell)]);
                 }
                 Ok(News::Message { .. }) => {}
+                Ok(News::Waiting) => return Some(vec![event("waiting", json!({ "waiting": self.st.rooms.waiting().await }), serde_json::Value::Null)]),
                 Ok(News::Asked) if tokio::time::Instant::now() < self.not_before => self.owed = true,
                 Ok(News::Asked) => {
                     self.owed = false;
@@ -363,10 +366,64 @@ async fn events(State(st): State<ChatState>, headers: HeaderMap) -> Response {
         .into_response()
 }
 
+/// What a push was about, as the app read it off it.
+#[derive(serde::Deserialize)]
+struct Woken {
+    kind: crate::wake::Kind,
+    /// The handle the push named, where it was sealed to the app.
+    #[serde(default)]
+    handle: Option<String>,
+    /// When the push came; now, where the app does not know.
+    #[serde(default)]
+    at_ms: Option<u64>,
+}
+
+async fn waiting_shown(st: &ChatState) -> Response {
+    Json(json!({ "waiting": st.rooms.waiting().await })).into_response()
+}
+
+/// `POST /v1/self/notifications/woken {kind, handle?, at_ms?}`: a push came. The node
+/// fetches at once, and answers what is waiting. For a call nothing is noted: it rings
+/// or is over.
+async fn woken(State(st): State<ChatState>, headers: HeaderMap, body: axum::body::Bytes) -> Response {
+    let owner = match require_owner(&st, &headers).await {
+        Ok(o) => o,
+        Err(r) => return r,
+    };
+    let w: Woken = match serde_json::from_slice(&body) {
+        Ok(w) => w,
+        Err(e) => return refuse_detail(StatusCode::BAD_REQUEST, "notifications.not_a_wake", "That doesn't say what the notification was about.", e),
+    };
+    if w.kind == crate::wake::Kind::Message {
+        let at = w.at_ms.unwrap_or_else(|| u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or(0));
+        st.rooms.woken(&owner.key_id, w.handle.as_deref(), at).await;
+    }
+    waiting_shown(&st).await
+}
+
+/// `GET /v1/self/notifications/waiting`: messages a push spoke of that are not here.
+async fn read_waiting(State(st): State<ChatState>, headers: HeaderMap) -> Response {
+    match require_owner(&st, &headers).await {
+        Ok(_) => waiting_shown(&st).await,
+        Err(r) => r,
+    }
+}
+
+/// `DELETE /v1/self/notifications/waiting`: the person wants to hear no more of them.
+async fn drop_waiting(State(st): State<ChatState>, headers: HeaderMap) -> Response {
+    if let Err(r) = require_owner(&st, &headers).await {
+        return r;
+    }
+    st.rooms.forget_waiting();
+    waiting_shown(&st).await
+}
+
 pub(crate) fn routes() -> Router<ChatState> {
     Router::new()
         .route("/v1/self/notifications", axum::routing::get(read).put(change))
         .route("/v1/self/notifications/events", axum::routing::get(events))
         .route("/v1/self/notifications/push", axum::routing::get(read_push).put(set_push).delete(drop_push))
+        .route("/v1/self/notifications/woken", axum::routing::post(woken))
+        .route("/v1/self/notifications/waiting", axum::routing::get(read_waiting).delete(drop_waiting))
         .route("/v1/self/notifications/push/gateways", axum::routing::get(push_gateways))
 }

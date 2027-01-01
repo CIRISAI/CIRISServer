@@ -30,8 +30,8 @@
 //!
 //! ## Where this differs from the registry
 //!
-//! - **Attested keys are kept** in `<data_dir>/app_attest_keys.sqlite`,
-//!   node-local and never replicated. The registry kept the public key only
+//! - **Attested keys are kept** in the store, as this node's own
+//!   (`crate::own_facts`), and never replicated. The registry kept the public key only
 //!   in memory (its Postgres row stored an empty key, used for the 409), so
 //!   every assertion after a registry restart answered "Key ID not found".
 //! - **`expected_counter` is optional on assert.** No CIRISVerify release
@@ -62,7 +62,7 @@
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -93,8 +93,9 @@ const NONCE_RATE_LIMIT_PER_HOUR: u32 = 100;
 const VERIFY_RATE_LIMIT_PER_MINUTE: u32 = 5;
 const VERIFY_RATE_LIMIT_PER_HOUR: u32 = 50;
 
-/// The key store's file under the node's data dir.
-pub const KEY_STORE_FILE: &str = "app_attest_keys.sqlite";
+/// The attested keys.
+pub mod key_store;
+pub use key_store::{KeyStore, StoredAttestationKey};
 
 fn now_secs() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
@@ -398,103 +399,6 @@ fn nonce_digest() -> [u8; 32] {
     h.update(random_32());
     h.update(now_secs().to_be_bytes());
     h.finalize().into()
-}
-
-// ============================================================================
-// Attested keys (node-local sqlite, never replicated)
-// ============================================================================
-
-/// An attested App Attest public key.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StoredAttestationKey {
-    pub key_id: String,
-    /// SEC1 uncompressed P-256 point (65 bytes).
-    pub public_key: Vec<u8>,
-    pub counter: u32,
-    pub app_id_hash: Vec<u8>,
-    pub environment: String,
-    pub created_at: u64,
-}
-
-/// The node's attested-key store: one small sqlite file under the data dir.
-pub struct KeyStore {
-    conn: Mutex<rusqlite::Connection>,
-}
-
-impl KeyStore {
-    /// Open (or create) the store at `path`.
-    pub fn open(path: &Path) -> Result<Self, rusqlite::Error> {
-        Self::init(rusqlite::Connection::open(path)?)
-    }
-
-    /// A store that lives only as long as the process.
-    pub fn in_memory() -> Result<Self, rusqlite::Error> {
-        Self::init(rusqlite::Connection::open_in_memory()?)
-    }
-
-    fn init(conn: rusqlite::Connection) -> Result<Self, rusqlite::Error> {
-        conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS app_attest_keys (
-                key_id      TEXT PRIMARY KEY,
-                public_key  BLOB NOT NULL,
-                counter     INTEGER NOT NULL,
-                app_id_hash BLOB NOT NULL,
-                environment TEXT NOT NULL,
-                created_at  INTEGER NOT NULL,
-                updated_at  INTEGER NOT NULL
-            );",
-        )?;
-        Ok(Self { conn: Mutex::new(conn) })
-    }
-
-    fn conn(&self) -> std::sync::MutexGuard<'_, rusqlite::Connection> {
-        self.conn.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    /// Insert or replace a key.
-    pub fn put(&self, k: &StoredAttestationKey) -> Result<(), rusqlite::Error> {
-        self.conn().execute(
-            "INSERT INTO app_attest_keys (key_id, public_key, counter, app_id_hash, environment, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)
-             ON CONFLICT (key_id) DO UPDATE SET public_key = excluded.public_key, counter = excluded.counter,
-                 app_id_hash = excluded.app_id_hash, environment = excluded.environment, updated_at = excluded.updated_at",
-            rusqlite::params![k.key_id, k.public_key, i64::from(k.counter), k.app_id_hash, k.environment, k.created_at as i64],
-        )?;
-        Ok(())
-    }
-
-    pub fn get(&self, key_id: &str) -> Result<Option<StoredAttestationKey>, rusqlite::Error> {
-        use rusqlite::OptionalExtension;
-        self.conn()
-            .query_row(
-                "SELECT key_id, public_key, counter, app_id_hash, environment, created_at FROM app_attest_keys WHERE key_id = ?1",
-                [key_id],
-                |r| {
-                    Ok(StoredAttestationKey {
-                        key_id: r.get(0)?,
-                        public_key: r.get(1)?,
-                        counter: u32::try_from(r.get::<_, i64>(2)?).unwrap_or(u32::MAX),
-                        app_id_hash: r.get(3)?,
-                        environment: r.get(4)?,
-                        created_at: u64::try_from(r.get::<_, i64>(5)?).unwrap_or(0),
-                    })
-                },
-            )
-            .optional()
-    }
-
-    pub fn contains(&self, key_id: &str) -> Result<bool, rusqlite::Error> {
-        Ok(self.get(key_id)?.is_some())
-    }
-
-    /// Raise the counter; never lowers it.
-    pub fn update_counter(&self, key_id: &str, counter: u32) -> Result<(), rusqlite::Error> {
-        self.conn().execute(
-            "UPDATE app_attest_keys SET counter = ?2, updated_at = ?3 WHERE key_id = ?1 AND counter < ?2",
-            rusqlite::params![key_id, i64::from(counter), now_secs() as i64],
-        )?;
-        Ok(())
-    }
 }
 
 // ============================================================================
@@ -859,7 +763,7 @@ fn verify_p256(public_key: &[u8], data: &[u8], signature: &[u8]) -> Result<(), S
         .map_err(|_| "Signature verification failed: signature does not verify".to_string())
 }
 
-fn verify_attestation(st: &IntegrityState, attestation_b64: &str, key_id: &str, nonce: &str) -> AppAttestVerifyResponse {
+async fn verify_attestation(st: &IntegrityState, attestation_b64: &str, key_id: &str, nonce: &str) -> AppAttestVerifyResponse {
     if let Err(error) = st.ios_nonces.validate(nonce, now_secs()) {
         tracing::warn!(error = %error, "app_attest_nonce_invalid");
         return AppAttestVerifyResponse::error(&format!("Nonce validation failed: {error}"));
@@ -901,7 +805,7 @@ fn verify_attestation(st: &IntegrityState, attestation_b64: &str, key_id: &str, 
         environment: environment.to_string(),
         created_at: now_secs(),
     };
-    if let Err(e) = st.keys.put(&stored) {
+    if let Err(e) = st.keys.put(&stored).await {
         tracing::warn!(error = %e, "app_attest: failed to persist attested key");
     }
     tracing::info!(key_id, counter = auth.counter, environment, "app_attest_verification_success");
@@ -915,8 +819,8 @@ fn verify_attestation(st: &IntegrityState, attestation_b64: &str, key_id: &str, 
     }
 }
 
-fn verify_assertion(st: &IntegrityState, req: &AppAttestAssertRequest) -> AppAttestAssertResponse {
-    let stored = match st.keys.get(&req.key_id) {
+async fn verify_assertion(st: &IntegrityState, req: &AppAttestAssertRequest) -> AppAttestAssertResponse {
+    let stored = match st.keys.get(&req.key_id).await {
         Ok(Some(k)) => k,
         Ok(None) => return AppAttestAssertResponse::error("Key ID not found - device not attested"),
         Err(e) => {
@@ -955,7 +859,7 @@ fn verify_assertion(st: &IntegrityState, req: &AppAttestAssertRequest) -> AppAtt
     if let Err(e) = verify_p256(&stored.public_key, &signed, &assertion.signature) {
         return AppAttestAssertResponse::error(&format!("Signature verification failed: {e}"));
     }
-    if let Err(e) = st.keys.update_counter(&req.key_id, auth.counter) {
+    if let Err(e) = st.keys.update_counter(&req.key_id, auth.counter).await {
         tracing::warn!(error = %e, "app_attest: failed to persist counter");
     }
     tracing::info!(key_id = %req.key_id, counter = auth.counter, "app_attest_assertion_success");
@@ -1193,18 +1097,18 @@ async fn ios_verify(
     if !st.cfg.ios_configured() {
         return api_error(StatusCode::SERVICE_UNAVAILABLE, IOS_NOT_CONFIGURED);
     }
-    match st.keys.contains(&req.key_id) {
-        Ok(true) => {
+    match st.keys.get(&req.key_id).await {
+        Ok(Some(_)) => {
             return api_error(
                 StatusCode::CONFLICT,
                 "This key_id has already been attested. Use /assert for subsequent requests.",
             )
         }
-        Ok(false) => {}
+        Ok(None) => {}
         // The registry's rule: a store error does not block.
         Err(e) => tracing::warn!(error = %e, "app_attest: key store read failed"),
     }
-    Json(verify_attestation(&st, &req.attestation, &req.key_id, &req.nonce)).into_response()
+    Json(verify_attestation(&st, &req.attestation, &req.key_id, &req.nonce).await).into_response()
 }
 
 async fn ios_assert(
@@ -1235,7 +1139,7 @@ async fn ios_assert(
                 .into_response();
         }
     }
-    let result = verify_assertion(&st, &req);
+    let result = verify_assertion(&st, &req).await;
     if let Some(counter) = result.counter {
         let mut c = st.assertion_cache.lock().unwrap_or_else(PoisonError::into_inner);
         if c.len() > MAX_ASSERTION_CACHE_ENTRIES {
@@ -1246,25 +1150,18 @@ async fn ios_assert(
     Json(result).into_response()
 }
 
-/// The integrity routes, configured from the environment, with the attested
-/// keys under `data_dir`.
-pub fn router(data_dir: &Path) -> Router {
-    let cfg = IntegrityConfig::from_env();
-    tracing::info!(
-        play_integrity = cfg.service_account_json.is_some(),
-        app_attest = cfg.ios_configured(),
-        "registry integrity routes mounted"
-    );
-    router_with(cfg, Some(data_dir.join(KEY_STORE_FILE)))
-}
-
 /// The routes where the environment configures either platform; none where
 /// it configures neither, and a line that names the settings (CIRISServer#1046:
 /// the build registry is on every node, device integrity only where its
 /// credentials are).
-pub fn router_if_configured(data_dir: &Path) -> Router {
-    if IntegrityConfig::from_env().any_configured() {
-        return router(data_dir);
+pub fn router_if_configured(facts: &Arc<crate::own_facts::OwnFacts>, data_dir: &Path) -> Router {
+    let cfg = IntegrityConfig::from_env();
+    if cfg.any_configured() {
+        if data_dir.join(key_store::KEY_STORE_FILE_BEFORE).exists() {
+            tracing::info!(file = key_store::KEY_STORE_FILE_BEFORE, "app_attest: the keys an earlier version kept are not read any more; a device whose key is not known here has to attest anew");
+        }
+        tracing::info!(play_integrity = cfg.service_account_json.is_some(), app_attest = cfg.ios_configured(), "registry integrity routes mounted");
+        return router_with(cfg, KeyStore::of(Arc::clone(facts)));
     }
     tracing::info!(
         "registry integrity routes not mounted: neither PLAY_INTEGRITY_SERVICE_ACCOUNT nor IOS_APP_ID is set on this node"
@@ -1272,24 +1169,9 @@ pub fn router_if_configured(data_dir: &Path) -> Router {
     Router::new()
 }
 
-/// The routes with an explicit configuration; `key_store` `None` keeps the
-/// attested keys in memory.
-pub fn router_with(cfg: IntegrityConfig, key_store: Option<PathBuf>) -> Router {
-    let keys = key_store
-        .and_then(|p| match KeyStore::open(&p) {
-            Ok(s) => Some(s),
-            Err(e) => {
-                tracing::warn!(path = %p.display(), error = %e, "app_attest: key store did not open; keeping keys in memory");
-                None
-            }
-        })
-        .or_else(|| KeyStore::in_memory().ok())
-        .expect("an in-memory sqlite store opens");
-    router_with_store(cfg, Arc::new(keys))
-}
-
-/// The routes over a given key store.
-pub fn router_with_store(cfg: IntegrityConfig, keys: Arc<KeyStore>) -> Router {
+/// The routes with an explicit configuration, over a given key store.
+pub fn router_with(cfg: IntegrityConfig, keys: KeyStore) -> Router {
+    let keys = Arc::new(keys);
     let st = IntegrityState {
         cfg: Arc::new(cfg),
         http: reqwest::Client::new(),

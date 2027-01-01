@@ -606,7 +606,7 @@ impl RoomsHost {
     }
 
     /// Lengthen an outbox envelope's life to [`OWN_DEVICE_CARRY_MS`].
-    async fn keep_long(&self, id: &str) {
+    pub(super) async fn keep_long(&self, id: &str) {
         let Ok(voices) = self.voices().await else { return };
         let Ok(all) = voices.outbox().await else { return };
         if let Some(mut e) = all.into_iter().find(|e| e.id == id) {
@@ -764,6 +764,9 @@ impl RoomsHost {
         use ciris_persist::ask::key_grants as kg;
         let Ok(w) = voice.writer().await else { return };
         let rid = ciris_edge::rooms::keys::RoomId(room.group.clone());
+        // Under a key of its own the voice's older one is not asked about: that one
+        // is closed, and would close this one at each write (#1178).
+        let name = self.writes_as(&room.group, &w).await;
         let held: Vec<(String, u64)> = {
             let Ok(g) = self.keys().await else { return };
             if g.k().ensure_loaded(&rid).await.is_err() {
@@ -772,7 +775,7 @@ impl RoomsHost {
             // Every mint of this voice, one without a grant too: the answer
             // speaks of the newest it is asked about.
             let own = identity_ref(&w.pen.kid);
-            g.k().keys_of(&rid).into_iter().map(|(n, _)| (n.minter, n.epoch)).filter(|(m, _)| m == w.iss() || *m == own).collect()
+            g.k().keys_of(&rid).into_iter().map(|(n, _)| (n.minter, n.epoch)).filter(|(m, _)| if name == own { *m == own } else { m == w.iss() || *m == own }).collect()
         };
         if held.is_empty() {
             return;
@@ -793,11 +796,14 @@ impl RoomsHost {
         }
     }
 
-    /// The highest epoch any held grant row of this voice names in the room,
-    /// concluded or not.
-    pub(super) async fn newest_epoch_by_rows(&self, room: &RoomView, w: &Writer) -> Option<u64> {
+    /// The highest epoch any held grant row names in the room under `minter`, the
+    /// voice's name or this device's own, concluded or not.
+    pub(super) async fn newest_epoch_by_rows(&self, room: &RoomView, w: &Writer, minter: &str) -> Option<u64> {
         use ciris_persist::ask::key_grants as kg;
-        let (iss, key) = (w.iss().to_owned(), identity_ref(&w.pen.kid));
+        let key = identity_ref(&w.pen.kid);
+        // Persist answers for the name the asking key mints under: asked as the key
+        // itself, that is its own.
+        let iss = if minter == key { key.clone() } else { w.iss().to_owned() };
         let dir = self.engine.federation_directory();
         kg::grantable_all(dir.as_ref(), &room.group, &[], kg::GrantSigner { voice: &iss, key: &key }).await.ok()?.newest_by_rows
     }

@@ -161,7 +161,7 @@ async fn a_later_trust_root_is_proposed_voiced_and_imported_through_the_node() {
     genesis::add_test_attestation_root(ciris_persist::federation::edition2::fixture_genesis::mock_attestation_root_der());
     let node = Arc::new(Engine::with_signer_test_genesis(signer(0xC1, "canonical"), "sqlite::memory:").await.expect("node"));
     let seat = Arc::new(Engine::with_signer_test_genesis(signer(0xC2, "new-seat"), "sqlite::memory:").await.expect("seat"));
-    let app = ciris_server::accord_canonical::router(Arc::clone(&node), None);
+    let app = ciris_server::accord_canonical::router(Arc::clone(&node), ciris_server::own_facts::kept::Kept::default());
     let dir = node.federation_directory();
     let head = genesis::genesis_in_force(dir.as_ref()).await.unwrap().head.expect("a head");
 

@@ -12,7 +12,6 @@
 
 use std::sync::Arc;
 
-use ciris_persist::federation::{BlobBody, BlobStorage as _};
 use ciris_persist::Engine;
 use serde_json::{json, Value};
 
@@ -175,23 +174,13 @@ pub async fn list_shared(engine: &Engine, agent: &str) -> Result<Vec<TraceRow>, 
     Ok(rows)
 }
 
-/// The blob bytes stored under `sha256`, exactly as held.
+/// The blob bytes stored under `sha256`, exactly as held. `None` also for one that
+/// is not held whole.
 ///
 /// # Errors
-/// A blob-plane read failure; an external (not inline) body.
+/// A blob-plane read failure.
 pub async fn blob_bytes(engine: &Engine, sha256: &[u8; 32]) -> Result<Option<Vec<u8>>, ReadError> {
-    use ciris_persist::engine::BackendDispatch;
-    let body = match engine.backend() {
-        #[cfg(target_os = "linux")]
-        BackendDispatch::Postgres(b) => b.get_blob(sha256).await,
-        BackendDispatch::Sqlite(b) => b.get_blob(sha256).await,
-    }
-    .map_err(|e| ReadError(format!("trace blob read: {e}")))?;
-    match body {
-        None => Ok(None),
-        Some(BlobBody::Inline(bytes)) => Ok(Some(bytes)),
-        Some(_) => Err(ReadError("trace blob is held by reference, not inline".into())),
-    }
+    engine.blob(sha256).await.map_err(|e| ReadError(format!("trace blob read: {e}")))
 }
 
 /// One trace `agent` signed, by `trace_id`: its row and its blob's bytes as
@@ -293,18 +282,11 @@ impl LocalTrace {
 /// Every `trace_events` row this node keeps (optionally of one
 /// `agent_id_hash`), in store order.
 async fn event_rows(engine: &Engine, agent_id_hash: Option<&str>) -> Result<Vec<Value>, ReadError> {
-    use ciris_persist::engine::BackendDispatch;
-    use ciris_persist::store::Backend as _;
     const PAGE: i64 = 500;
     let mut after = 0i64;
     let mut out = Vec::new();
     loop {
-        let page = match engine.backend() {
-            #[cfg(target_os = "linux")]
-            BackendDispatch::Postgres(b) => b.fetch_trace_events_page(after, PAGE, agent_id_hash).await,
-            BackendDispatch::Sqlite(b) => b.fetch_trace_events_page(after, PAGE, agent_id_hash).await,
-        }
-        .map_err(|e| ReadError(format!("trace events read: {e}")))?;
+        let page = engine.trace_events_page(after, PAGE, agent_id_hash).await.map_err(|e| ReadError(format!("trace events read: {e}")))?;
         let n = page.len();
         for (id, row) in page {
             after = after.max(id);

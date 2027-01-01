@@ -78,9 +78,13 @@ pub(crate) struct Reach {
 
 /// What another device told: who wakes it, and its handles by room.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-struct Theirs {
-    gateways: Vec<String>,
-    rooms: BTreeMap<String, String>,
+pub(super) struct Theirs {
+    pub(super) gateways: Vec<String>,
+    pub(super) rooms: BTreeMap<String, String>,
+    /// When, by that device's clock: a letter that comes late takes back nothing
+    /// that was told since. 0: a device that does not say (0.7.13 and before).
+    #[serde(default)]
+    pub(super) at_ms: u64,
 }
 
 /// What is said between two devices.
@@ -89,6 +93,8 @@ struct Theirs {
 enum Word {
     /// Are you awake?
     Awake { v: u64 },
+    /// I have what you had me woken for.
+    Took { v: u64 },
     /// These are my handles for you. The first part replaces what was told.
     Handles { v: u64, part: u32, #[serde(flatten)] theirs: Theirs },
 }
@@ -103,11 +109,22 @@ pub(crate) struct Mine {
     pub(crate) messages: Tell,
     pub(crate) calls: Tell,
     always: bool,
+    /// The room key of that device, to seal a letter to.
+    pub(super) key: Option<String>,
 }
 
 impl Mine {
+    pub(super) fn handle(&self) -> String {
+        b64(&self.handle)
+    }
+
     pub(crate) fn hash(&self) -> String {
         b64(&hash_of(&self.handle))
+    }
+
+    /// Whether it is one for the person's own other devices: for no message.
+    pub(super) fn is_of_an_own_device(&self) -> bool {
+        self.room == OWN_DEVICES
     }
 
     fn flags(&self) -> u8 {
@@ -154,11 +171,22 @@ pub(crate) struct Waking {
     /// One runs at a time; up to which asking the last one served.
     served: tokio::sync::Mutex<u64>,
     standing: Mutex<Standing>,
+    /// The one that is in the log.
+    said_standing: Mutex<Option<Standing>>,
     /// What each gateway took, and when.
     taken: Mutex<HashMap<String, (String, Instant)>>,
     said: Mutex<BTreeMap<String, AtGateway>>,
-    /// What each device was told.
+    /// What each device was told over a link.
     told: Mutex<HashMap<String, String>>,
+    /// The nodes that were linked when a link was last looked for.
+    linked: Mutex<BTreeSet<String>>,
+    /// The devices a letter with the present handles was written to, and its
+    /// envelopes; none left: it was delivered (`wake_mail.rs`).
+    written: Mutex<BTreeMap<String, Vec<String>>>,
+    /// For tests: nobody is told over a link.
+    letters_only: std::sync::atomic::AtomicBool,
+    /// Devices that told no handle, and were named in the log.
+    silent: Mutex<BTreeSet<String>>,
     /// When a device was last asked for a message in a room.
     asked: Mutex<HashMap<String, Instant>>,
     /// What the last whole upkeep went by.
@@ -226,7 +254,7 @@ impl RoomsHost {
     async fn wanted(&self, person: &str) -> Result<(Option<Reach>, Standing), Refusal> {
         let Some(mesh) = self.mesh() else { return Ok((None, Standing::Off)) };
         let s = self.notify_settings(person).await?;
-        if !s.on || !s.push.on {
+        if !s.on {
             return Ok((None, Standing::Off));
         }
         let Some(reach) = self.reach(person).await? else { return Ok((None, Standing::NoToken)) };
@@ -236,9 +264,33 @@ impl RoomsHost {
         Ok(if here { (Some(reach), Standing::Waiting) } else { (None, Standing::NotAnnounced) })
     }
 
-    /// How many devices know how to have this one woken.
+    /// How many devices know how to have this one woken: told over a link, or a
+    /// letter with it was delivered.
     pub(crate) fn told_now(&self) -> usize {
-        lock(&self.waking.told).len()
+        let mut told: BTreeSet<String> = lock(&self.waking.told).keys().cloned().collect();
+        told.extend(lock(&self.waking.written).iter().filter(|(_, ids)| ids.iter().all(|id| self.was_delivered(id))).map(|(n, _)| n.clone()));
+        told.len()
+    }
+
+    /// Whether `node` was told `said` over a link since this node started.
+    pub(super) fn told_over_a_link(&self, node: &str, said: &str) -> bool {
+        lock(&self.waking.told).get(node).is_some_and(|d| d == said)
+    }
+
+    /// The envelopes of the letter with the present handles to `node` that are on
+    /// their way; `None`: none was written.
+    pub(super) fn letter_to(&self, node: &str, on_their_way: Option<Vec<String>>) {
+        let mut w = lock(&self.waking.written);
+        match on_their_way {
+            Some(ids) => drop(w.insert(node.to_owned(), ids)),
+            None => drop(w.remove(node)),
+        }
+    }
+
+    /// Nobody is told over a link, as where there is none.
+    #[doc(hidden)]
+    pub fn letters_only_for_tests(&self) {
+        self.waking.letters_only.store(true, Ordering::SeqCst);
     }
 
     /// Ask these instead of the canonicals.
@@ -314,6 +366,7 @@ impl RoomsHost {
                     room: room.group.clone(),
                     person: who,
                     handle,
+                    key: Some(at.key),
                 });
                 if out.len() >= MOST_HANDLES {
                     return Ok(out);
@@ -327,7 +380,7 @@ impl RoomsHost {
             let handle = self.handle_for(OWN_DEVICES, &node).await?;
             let tell = s.decide(Event { what: What::Removal, person: None, room: "", group: false }, now);
             let calls = Tell { show: false, ..tell.clone() };
-            out.push(Mine { messages: tell, calls, always: false, node, room: OWN_DEVICES.to_owned(), person: person.to_owned(), handle });
+            out.push(Mine { messages: tell, calls, always: false, node, room: OWN_DEVICES.to_owned(), person: person.to_owned(), handle, key: None });
         }
         // A device can sit in a room with more than one key.
         out.sort_by(|a, b| (&a.room, &a.node).cmp(&(&b.room, &b.node)));
@@ -346,8 +399,19 @@ impl RoomsHost {
         }
         let upto = self.waking.asked_for.load(Ordering::SeqCst);
         match self.waking_once().await {
-            Ok(s) => *lock(&self.waking.standing) = s,
-            Err(e) => tracing::debug!(refusal = %e, "wake: what this device wants is not read now"),
+            Ok(s) => {
+                *lock(&self.waking.standing) = s;
+                // Said when it changes, and once a start: a phone that is not
+                // registered said so nowhere but on its own page (2027-01-01).
+                let before = lock(&self.waking.said_standing).replace(s);
+                if before != Some(s) {
+                    let said = lock(&self.waking.said);
+                    let (asked, have_it) = (said.len(), said.values().filter(|g| g.registered).count());
+                    tracing::info!(standing = ?s, ?before, gateways_asked = asked, gateways_registered = have_it, devices_told = self.told_now(),
+                        "wake: how it stands with waking this device when it is closed");
+                }
+            }
+            Err(e) => tracing::info!(refusal = %e, "wake: what this device wants is not read now; looked at again"),
         }
         *served = upto;
     }
@@ -386,6 +450,9 @@ impl RoomsHost {
         let mine = self.my_handles(&person, &s).await?;
         let at = self.register(&reach, &s, &mine, &gateways).await?;
         let told = at.is_empty() || self.tell_handles(&at, &mine).await;
+        if !at.is_empty() {
+            self.mail_handles(&at, &mine).await;
+        }
         *lock(&self.waking.settled) = (told && !at.is_empty() && at.len() == gateways.len()).then(|| (by, Instant::now()));
         Ok(if at.is_empty() { Standing::Waiting } else { Standing::Registered })
     }
@@ -482,7 +549,7 @@ impl RoomsHost {
         for m in mine {
             by.entry(&m.node).or_default().insert(m.room.clone(), b64(&m.handle));
         }
-        let linked = self.linked_nodes();
+        let linked = if self.waking.letters_only.load(Ordering::SeqCst) { BTreeSet::new() } else { self.linked_nodes() };
         for (node, rooms) in by {
             let digest = json!([gateways, rooms]).to_string();
             if !linked.contains(node) || lock(&self.waking.told).get(node) == Some(&digest) {
@@ -491,7 +558,7 @@ impl RoomsHost {
             let all: Vec<(String, String)> = rooms.into_iter().collect();
             let mut took = true;
             for (part, some) in (0u32..).zip(all.chunks(TELL_AT_ONCE)) {
-                let theirs = Theirs { gateways: gateways.to_vec(), rooms: some.iter().cloned().collect() };
+                let theirs = Theirs { gateways: gateways.to_vec(), rooms: some.iter().cloned().collect(), at_ms: now_ms() };
                 took = matches!(mesh.request_of_node(node, HANDLES_KIND, body(&Word::Handles { v: V, part, theirs }), ANSWER_WAIT).await, Ok(Status::Ok));
                 if !took {
                     break;
@@ -511,6 +578,10 @@ impl RoomsHost {
             Ok(Word::Awake { v: V }) => {
                 if crate::node_lifecycle::in_background() { Status::Refused(ASLEEP.to_owned()) } else { Status::Ok }
             }
+            Ok(Word::Took { v: V }) => {
+                crate::node_lifecycle::has_it(sender);
+                Status::Ok
+            }
             Ok(Word::Handles { v: V, part, theirs }) => {
                 // Kept for the rooms it sits in; the answer is the same for all, so
                 // nobody learns which rooms this person is in.
@@ -523,10 +594,37 @@ impl RoomsHost {
         }
     }
 
-    async fn take_handles(&self, sender: &str, part: u32, said: Theirs) -> Result<(), Refusal> {
+    /// A link came up since this was last asked, and this device wants to be woken:
+    /// whoever it is to can be told now, not at the next minute. A phone is open for
+    /// less than that, often.
+    pub(crate) async fn upkeep_on_a_new_link(&self) {
+        if crate::node_lifecycle::in_background() {
+            return;
+        }
+        let now = self.linked_nodes();
+        let new = {
+            let mut was = lock(&self.waking.linked);
+            let new = !now.is_subset(&was);
+            *was = now;
+            new
+        };
+        if new && *lock(&self.waking.standing) != Standing::Off {
+            self.waking_upkeep().await;
+        }
+    }
+
+    pub(super) async fn take_handles(&self, sender: &str, part: u32, said: Theirs) -> Result<(), Refusal> {
         let k = format!("wake_of/{sender}");
         let voices = self.voices().await?;
-        let mut kept = if part == 0 { Theirs::default() } else { self.handles_of(sender).await?.unwrap_or_default() };
+        let held = self.handles_of(sender).await?.unwrap_or_default();
+        if said.at_ms != 0 && said.at_ms < held.at_ms {
+            return Ok(());
+        }
+        // The parts of one telling come over one link, one after the other; of
+        // letters any can be the first.
+        let first = part == 0 && (said.at_ms == 0 || said.at_ms != held.at_ms);
+        let mut kept = if first { Theirs::default() } else { held };
+        kept.at_ms = said.at_ms;
         kept.gateways = said.gateways.into_iter().take(8).collect();
         let mut unread = false;
         for (room, handle) in said.rooms.into_iter().take(TELL_AT_ONCE) {
@@ -609,13 +707,20 @@ impl RoomsHost {
         let (host, room) = (self.clone(), room.to_owned());
         crate::workload::spawn_carried(async move {
             for node in host.others_in(&room).await {
-                let Ok(Some(t)) = host.handles_of(&node).await else { continue };
-                let Some(handle) = t.rooms.get(&room).cloned() else { continue };
+                let told = host.handles_of(&node).await.ok().flatten().and_then(|t| Some((t.rooms.get(&room).cloned()?, t.gateways)));
+                let Some((handle, gateways)) = told else {
+                    // A computer never tells one. A phone that did not is why
+                    // somebody saw no notice (2027-01-01).
+                    if lock(&host.waking.silent).insert(node.clone()) {
+                        tracing::info!(node = %node, "wake: a device in a chat has told no way to wake it: if it sleeps, what is written there shows at its next opening");
+                    }
+                    continue;
+                };
                 if kind == Kind::Message && !host.may_ask_again(&format!("{node} {room}")) {
                     continue;
                 }
                 let h = host.clone();
-                crate::workload::spawn_carried(async move { h.wake_one(&node, &t.gateways, handle, kind).await });
+                crate::workload::spawn_carried(async move { h.wake_one(&node, &gateways, handle, kind).await });
             }
         });
     }
@@ -632,7 +737,13 @@ impl RoomsHost {
 
     async fn wake_one(&self, node: &str, gateways: &[String], handle: String, kind: Kind) {
         let Some(mesh) = self.mesh() else { return };
+        // From here on, not from when a gateway took it: the app may be closed the
+        // moment after a message was sent.
+        if kind == Kind::Message {
+            crate::node_lifecycle::owes(node, super::waiting::STAY_AWAKE);
+        }
         if matches!(mesh.request_of_node(node, HANDLES_KIND, body(&Word::Awake { v: V }), AWAKE_WAIT).await, Ok(Status::Ok)) {
+            crate::node_lifecycle::has_it(node);
             return;
         }
         let say = Say::Wake { v: V, target: node.to_owned(), handle, kind };
@@ -645,6 +756,16 @@ impl RoomsHost {
                 Err(why) => tracing::info!(?kind, why = %why, "wake: a gateway did not take a wake; the next is asked"),
             }
         }
+        // Nobody wakes it, so nobody comes for it.
+        crate::node_lifecycle::has_it(node);
+    }
+
+    /// Tell `node` that what it had this device woken for is here.
+    pub(super) async fn say_took(&self, node: &str) {
+        let Some(mesh) = self.mesh() else { return };
+        // A device before this version answers that it does not read: it sleeps
+        // when its minute is over.
+        let _ = mesh.request_of_node(node, HANDLES_KIND, body(&Word::Took { v: V }), ANSWER_WAIT).await;
     }
 }
 
@@ -672,7 +793,7 @@ mod tests {
         let id = |n: usize| format!("group-{n:0>43}");
         let rooms = (0..TELL_AT_ONCE).map(|n| (id(n), b64(&[0xFF; 16]))).collect();
         let gateways = vec!["urn:ietf:params:oauth:ckt:sha-256:VdcBs49hDyipEnVWVs2PlxllzsIaTGXhfNIgEMVX6g0".to_owned(); 8];
-        assert!(body(&Word::Handles { v: V, part: 1, theirs: Theirs { gateways, rooms } }).len() < 8 * 1024);
+        assert!(body(&Word::Handles { v: V, part: 1, theirs: Theirs { gateways, rooms, at_ms: now_ms() } }).len() < 8 * 1024);
     }
 
     #[test]

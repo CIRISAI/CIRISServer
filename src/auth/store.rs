@@ -8,68 +8,23 @@
 //! the single auth authority by owning those same `wa_cert` rows DIRECTLY.
 //!
 //! This module is the one place that reaches the substrate sub-services off the
-//! shared [`Engine`], and it dispatches on the backend the Engine actually has:
-//!
-//! ```text
-//! sqlite:   engine.sqlite_backend()?.conn_handle() -> SqliteWaCertBackend
-//! postgres: engine.postgres_backend()?            -> PostgresBackend
-//! ```
-//!
-//! # PostgreSQL agents could not start a node (CIRISServer#397)
-//!
-//! Both accessors used to reach for `sqlite_backend()` UNCONDITIONALLY, so the
-//! auth substrate — WA certs and service-token revocation — was SQLite-only while
-//! the rest of the Engine is backend-agnostic. On a postgres node every auth call
-//! returned `NoSqliteBackend` and the process could not compose: no federation, no
-//! `/v1/self`, no accord, no auth. PostgreSQL is a supported deployment, so that
-//! is a total outage for it, not a degraded mode.
-//!
-//! Nothing upstream was missing. persist has shipped `impl WaCertService for
-//! PostgresBackend` and `impl ServiceTokenRevocationService for PostgresBackend`
-//! all along, and `Engine::postgres_backend()` to reach them — this module simply
-//! never asked. The absorption note below describes the SQLite path because that
-//! is the backend the absorption was done against; it was never a statement that
-//! auth is SQLite-only.
-//!
-//! # Why an enum and not `dyn`
-//!
-//! `WaCertService` uses `-> impl Future`, so it is not dyn-compatible.
-//! [`AuthCertBackend`] is a two-arm enum that implements the trait by delegating,
-//! which keeps every call site unchanged and makes a THIRD backend a compile
-//! error here rather than a runtime `NoSqliteBackend` in production.
-//!
-//! # The cutover did not cause this
-//!
-//! The constraint predates the agent's auth cutover. What changed is that auth now
-//! genuinely depends on the node — before, postgres agents ran their own auth
-//! implementation that never consulted it, which is exactly the duplication
-//! CIRISAgent#1028 set out to remove. Deleting that Python exposed a real gap
-//! rather than creating one.
+//! shared [`Engine`]. It asks by what it wants, never by which store is behind it:
+//! `Engine::certificates()` and `Engine::service_token_revocations()` (persist 64)
+//! answer on every one. Until 0.7.13 it asked for SQLite and then for Postgres by
+//! name, and a node on a store it did not name had no sign-in at all
+//! (CIRISServer#397).
 //!
 //! When the agent adopts the wheel it DROPS its own `auth_service` storage and
 //! delegates to the fabric routes — no schema fork, because both sides were
 //! always the same table.
 
+use crate::gone::persist::engine::host_doors::{EngineCertificates, EngineServiceTokenRevocations};
 use crate::gone::persist::prelude::Engine;
-use crate::gone::persist::service_token_revocation::sqlite::SqliteServiceTokenRevocationBackend;
-use crate::gone::persist::wa_cert::sqlite::SqliteWaCertBackend;
-use crate::gone::persist::wa_cert::{Error as WaCertBackendError, WaCert, WaCertService, WaRole};
-// Only the postgres arms hold an `Arc<PostgresBackend>`, and those exist on
-// Linux alone — so the import is unused elsewhere and `-D warnings` fails.
-#[cfg(target_os = "linux")]
-use std::sync::Arc;
+use crate::gone::persist::wa_cert::{WaCert, WaCertService, WaRole};
 
 /// Why an auth-store access failed.
 #[derive(Debug)]
 pub enum StoreError {
-    /// The Engine has NO backend this auth store can use — neither SQLite nor
-    /// PostgreSQL (CIRISServer#397).
-    ///
-    /// Named for the limitation rather than the storage detail. The old
-    /// `NoSqliteBackend` / "engine is not SQLite-backed" told an operator on a
-    /// perfectly healthy postgres node that the wrong database was missing, which
-    /// points debugging at the storage layer instead of at auth support.
-    NoAuthBackend,
     /// A substrate `wa_cert` call failed.
     WaCert(crate::gone::persist::wa_cert::Error),
     /// A substrate `revoked_service_tokens` call failed.
@@ -102,12 +57,6 @@ pub enum StoreError {
 impl std::fmt::Display for StoreError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            StoreError::NoAuthBackend => write!(
-                f,
-                "this node's engine has no auth-capable backend (expected SQLite or PostgreSQL) \
-                 — WA certs and service-token revocation cannot be read or written, so login, \
-                 /v1/self, accord and federation are all unavailable on this node"
-            ),
             StoreError::WaCert(e) => write!(f, "wa_cert: {e}"),
             StoreError::Revocation(e) => write!(f, "service-token revocation: {e}"),
             StoreError::AmbiguousOauthIdentity { provider, holders } => write!(
@@ -140,167 +89,16 @@ impl From<crate::gone::persist::service_token_revocation::Error> for StoreError 
     }
 }
 
-/// The `wa_cert` backend for whichever store this Engine actually has.
-///
-/// Implements [`WaCertService`] by delegating, so every call site is unchanged.
-/// Adding a third backend is a COMPILE error here — which is the point: the
-/// SQLite-only version failed at runtime, in production, on a supported
-/// deployment (CIRISServer#397).
-pub enum AuthCertBackend {
-    Sqlite(SqliteWaCertBackend),
-    // persist's `postgres` feature is enabled ONLY on Linux (see Cargo.toml
-    // `[target.'cfg(target_os = "linux")'.dependencies]`), so `PostgresBackend`
-    // and `Engine::postgres_backend()` do not exist elsewhere. Gating the
-    // VARIANT rather than just its construction keeps the exhaustive match a
-    // compile-time proof on every platform.
-    #[cfg(target_os = "linux")]
-    Postgres(Arc<crate::gone::persist::store::PostgresBackend>),
+/// The `wa_cert` rows of this Engine.
+#[must_use]
+pub fn wa_certs(engine: &Engine) -> EngineCertificates {
+    engine.certificates()
 }
 
-impl WaCertService for AuthCertBackend {
-    async fn upsert_wa_cert(&self, cert: WaCert) -> Result<(), WaCertBackendError> {
-        match self {
-            Self::Sqlite(b) => b.upsert_wa_cert(cert).await,
-            #[cfg(target_os = "linux")]
-            Self::Postgres(b) => b.upsert_wa_cert(cert).await,
-        }
-    }
-    async fn get_wa_cert(&self, wa_id: &str) -> Result<Option<WaCert>, WaCertBackendError> {
-        match self {
-            Self::Sqlite(b) => b.get_wa_cert(wa_id).await,
-            #[cfg(target_os = "linux")]
-            Self::Postgres(b) => b.get_wa_cert(wa_id).await,
-        }
-    }
-    async fn get_by_kid(&self, jwt_kid: &str) -> Result<Option<WaCert>, WaCertBackendError> {
-        match self {
-            Self::Sqlite(b) => b.get_by_kid(jwt_kid).await,
-            #[cfg(target_os = "linux")]
-            Self::Postgres(b) => b.get_by_kid(jwt_kid).await,
-        }
-    }
-    async fn get_by_oauth(
-        &self,
-        provider: &str,
-        external_id: &str,
-    ) -> Result<Option<WaCert>, WaCertBackendError> {
-        match self {
-            Self::Sqlite(b) => b.get_by_oauth(provider, external_id).await,
-            #[cfg(target_os = "linux")]
-            Self::Postgres(b) => b.get_by_oauth(provider, external_id).await,
-        }
-    }
-    async fn list_by_role(
-        &self,
-        role: WaRole,
-        limit: i64,
-    ) -> Result<Vec<WaCert>, WaCertBackendError> {
-        match self {
-            Self::Sqlite(b) => b.list_by_role(role, limit).await,
-            #[cfg(target_os = "linux")]
-            Self::Postgres(b) => b.list_by_role(role, limit).await,
-        }
-    }
-    async fn set_active(&self, wa_id: &str, active: bool) -> Result<bool, WaCertBackendError> {
-        match self {
-            Self::Sqlite(b) => b.set_active(wa_id, active).await,
-            #[cfg(target_os = "linux")]
-            Self::Postgres(b) => b.set_active(wa_id, active).await,
-        }
-    }
-    async fn update_last_login(
-        &self,
-        wa_id: &str,
-        at: chrono::DateTime<chrono::Utc>,
-    ) -> Result<bool, WaCertBackendError> {
-        match self {
-            Self::Sqlite(b) => b.update_last_login(wa_id, at).await,
-            #[cfg(target_os = "linux")]
-            Self::Postgres(b) => b.update_last_login(wa_id, at).await,
-        }
-    }
-}
-
-/// Open the `wa_cert` backend for this Engine — SQLite or PostgreSQL.
-///
-/// SQLite is tried first only because it is the co-located default; neither is
-/// privileged. An Engine with neither is [`StoreError::NoAuthBackend`].
-pub fn wa_cert_backend(engine: &Engine) -> Result<AuthCertBackend, StoreError> {
-    if let Some(sqlite) = engine.sqlite_backend() {
-        return Ok(AuthCertBackend::Sqlite(SqliteWaCertBackend::new(
-            sqlite.conn_handle(),
-        )));
-    }
-    #[cfg(target_os = "linux")]
-    if let Some(pg) = engine.postgres_backend() {
-        return Ok(AuthCertBackend::Postgres(Arc::clone(pg)));
-    }
-    Err(StoreError::NoAuthBackend)
-}
-
-/// The `revoked_service_tokens` backend for this Engine — SQLite or PostgreSQL.
-pub enum AuthRevocationBackend {
-    Sqlite(SqliteServiceTokenRevocationBackend),
-    // persist's `postgres` feature is enabled ONLY on Linux (see Cargo.toml
-    // `[target.'cfg(target_os = "linux")'.dependencies]`), so `PostgresBackend`
-    // and `Engine::postgres_backend()` do not exist elsewhere. Gating the
-    // VARIANT rather than just its construction keeps the exhaustive match a
-    // compile-time proof on every platform.
-    #[cfg(target_os = "linux")]
-    Postgres(Arc<crate::gone::persist::store::PostgresBackend>),
-}
-
-impl crate::gone::persist::service_token_revocation::ServiceTokenRevocationService
-    for AuthRevocationBackend
-{
-    async fn record_revocation(
-        &self,
-        revocation: crate::gone::persist::service_token_revocation::RevokedServiceToken,
-    ) -> Result<(), crate::gone::persist::service_token_revocation::Error> {
-        match self {
-            Self::Sqlite(b) => b.record_revocation(revocation).await,
-            #[cfg(target_os = "linux")]
-            Self::Postgres(b) => b.record_revocation(revocation).await,
-        }
-    }
-    async fn list_revocations(
-        &self,
-    ) -> Result<
-        Vec<crate::gone::persist::service_token_revocation::RevokedServiceToken>,
-        crate::gone::persist::service_token_revocation::Error,
-    > {
-        match self {
-            Self::Sqlite(b) => b.list_revocations().await,
-            #[cfg(target_os = "linux")]
-            Self::Postgres(b) => b.list_revocations().await,
-        }
-    }
-    async fn check_revocation(
-        &self,
-        token_hash: &str,
-    ) -> Result<
-        Option<crate::gone::persist::service_token_revocation::RevokedServiceToken>,
-        crate::gone::persist::service_token_revocation::Error,
-    > {
-        match self {
-            Self::Sqlite(b) => b.check_revocation(token_hash).await,
-            #[cfg(target_os = "linux")]
-            Self::Postgres(b) => b.check_revocation(token_hash).await,
-        }
-    }
-}
-
-pub fn revocation_backend(engine: &Engine) -> Result<AuthRevocationBackend, StoreError> {
-    if let Some(sqlite) = engine.sqlite_backend() {
-        return Ok(AuthRevocationBackend::Sqlite(
-            SqliteServiceTokenRevocationBackend::new(sqlite.conn_handle()),
-        ));
-    }
-    #[cfg(target_os = "linux")]
-    if let Some(pg) = engine.postgres_backend() {
-        return Ok(AuthRevocationBackend::Postgres(Arc::clone(pg)));
-    }
-    Err(StoreError::NoAuthBackend)
+/// The `revoked_service_tokens` rows of this Engine.
+#[must_use]
+pub fn revocations(engine: &Engine) -> EngineServiceTokenRevocations {
+    engine.service_token_revocations()
 }
 
 /// Look up a WA cert by its OAuth `(provider, external_id)` — the OAuth login
@@ -470,7 +268,7 @@ pub async fn get_by_oauth(
             // Nothing live in the scanned roles — let the index answer, still
             // requiring `active`, so a role we do not enumerate is not silently
             // invisible.
-            Ok(wa_cert_backend(engine)?
+            Ok(wa_certs(engine)
                 .get_by_oauth(provider, external_id)
                 .await?
                 .filter(|c| c.active))
@@ -639,18 +437,18 @@ pub async fn resolve_login(engine: &Engine, ident: &str) -> Result<Option<WaCert
 
 /// Point lookup by `wa_id`.
 pub async fn get(engine: &Engine, wa_id: &str) -> Result<Option<WaCert>, StoreError> {
-    Ok(wa_cert_backend(engine)?.get_wa_cert(wa_id).await?)
+    Ok(wa_certs(engine).get_wa_cert(wa_id).await?)
 }
 
 /// Idempotent upsert of a WA cert (create or update).
 pub async fn upsert(engine: &Engine, cert: WaCert) -> Result<(), StoreError> {
-    Ok(wa_cert_backend(engine)?.upsert_wa_cert(cert).await?)
+    Ok(wa_certs(engine).upsert_wa_cert(cert).await?)
 }
 
 /// Activity toggle. `false` = revoke (the agent's `revoke_api_key` / logout
 /// semantics: mark inactive, do not delete — preserve the audit trail).
 pub async fn set_active(engine: &Engine, wa_id: &str, active: bool) -> Result<bool, StoreError> {
-    Ok(wa_cert_backend(engine)?.set_active(wa_id, active).await?)
+    Ok(wa_certs(engine).set_active(wa_id, active).await?)
 }
 
 /// Stamp `last_login` (login bookkeeping).
@@ -843,7 +641,7 @@ pub async fn release_oauth_identity(engine: &Engine, wa_id: &str) -> Result<bool
 }
 
 pub async fn touch_login(engine: &Engine, wa_id: &str) -> Result<bool, StoreError> {
-    Ok(wa_cert_backend(engine)?
+    Ok(wa_certs(engine)
         .update_last_login(wa_id, chrono::Utc::now())
         .await?)
 }
@@ -854,7 +652,7 @@ pub async fn list_by_role(
     role: WaRole,
     limit: i64,
 ) -> Result<Vec<WaCert>, StoreError> {
-    Ok(wa_cert_backend(engine)?.list_by_role(role, limit).await?)
+    Ok(wa_certs(engine).list_by_role(role, limit).await?)
 }
 
 #[cfg(test)]

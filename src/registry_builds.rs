@@ -1066,10 +1066,10 @@ pub fn router_with(engine: Arc<Engine>, upstream: Arc<dyn Upstream>) -> Router {
 pub fn router_with_parts(
     engine: Arc<Engine>,
     upstream: Arc<dyn Upstream>,
-    data_dir: Option<&std::path::Path>,
+    kept: Option<crate::own_facts::kept::Kept>,
     clock: crate::registry_legacy::Clock,
 ) -> Router {
-    router_on(engine, upstream, crate::registry_legacy::Arrivals::open(data_dir, clock))
+    router_on(engine, upstream, crate::registry_legacy::Arrivals::open(kept, clock))
 }
 
 /// The routes over a given record of build arrivals.

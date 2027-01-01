@@ -156,6 +156,7 @@ impl Footprint {
         let mut f = Self::default();
         let wal = with_suffix(db, "-wal");
         let index = with_suffix(db, "-shm");
+        let folder = crate::config::store_folder(db);
         let mut todo = vec![home.to_path_buf()];
         if let Some(d) = db.parent().filter(|d| !d.starts_with(home)) {
             todo.push(d.to_path_buf());
@@ -174,7 +175,7 @@ impl Footprint {
                 if m.is_dir() {
                     todo.push(p);
                 } else if m.is_file() {
-                    let slot = if p == db {
+                    let slot = if p == db || p.starts_with(&folder) {
                         &mut f.database
                     } else if p == wal || p == index {
                         &mut f.wal
@@ -619,6 +620,12 @@ mod tests {
         let f = Footprint::measure(&home, &db);
         assert_eq!(f, Footprint { database: 100, wal: 2_030, logs: 400, other: 5 });
         assert_eq!(f.total(), 2_535);
+        // The folder of the new store, beside what is left of the old file.
+        let folder = crate::config::store_folder(&db);
+        std::fs::create_dir_all(folder.join("log")).unwrap();
+        std::fs::write(folder.join("log/0001"), vec![0u8; 50]).unwrap();
+        assert_eq!(Footprint::measure(&home, &db), Footprint { database: 150, ..f });
+        std::fs::remove_dir_all(&folder).unwrap();
         // A store outside the home is counted too, and once.
         let f = Footprint::measure(&home.join("logs"), &db);
         assert_eq!((f.database, f.wal, f.logs), (100, 2_030, 400));

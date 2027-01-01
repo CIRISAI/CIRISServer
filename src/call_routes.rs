@@ -3274,74 +3274,52 @@ pub fn left_call_is_over(why: &str, others_present: bool) -> bool {
 /// empty, the rings it declined, and the rings whose caller gave up (ids are
 /// random, so one set). A call in here is never the room's "live call" that
 /// pressing call joins.
-static LEFT_CALLS: StdMutex<Option<std::collections::VecDeque<[u8; 32]>>> = StdMutex::new(None);
-
 /// How many ended calls are remembered (far more than ten minutes of calls).
 const OVER_KEPT: usize = 256;
-/// Where they are kept across a restart, under the node home: a member whose
-/// node restarts between a call ending and their next press of call must not
-/// walk into the ended call (Client 12-06).
-const OVER_FILE: &str = "calls_over.json";
-
-fn over_path() -> Option<std::path::PathBuf> {
-    crate::halt_gate::home().map(|h| h.join(OVER_FILE))
-}
-
-fn with_over<R>(f: impl FnOnce(&mut std::collections::VecDeque<[u8; 32]>) -> R) -> R {
-    let mut g = lock(&LEFT_CALLS);
-    let q = g.get_or_insert_with(|| {
-        over_path()
-            .and_then(|p| std::fs::read(p).ok())
-            .and_then(|b| serde_json::from_slice::<Vec<String>>(&b).ok())
-            .map(|v| {
-                v.iter()
-                    .filter_map(|h| hex::decode(h).ok().and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok()))
-                    .collect()
-            })
-            .unwrap_or_default()
-    });
-    f(q)
+/// The calls that are over, and what `f` makes of them, kept where it answers `true`:
+/// a member whose node restarts between a call ending and their next press of call
+/// must not walk into the ended call (Client 12-06).
+fn with_over(f: impl FnOnce(&mut Vec<String>) -> bool) {
+    use crate::own_facts::kept::{here, ALL, CALLS_OVER};
+    static ONE_AT_A_TIME: StdMutex<()> = StdMutex::new(());
+    let _one = lock(&ONE_AT_A_TIME);
+    let kept = here();
+    let mut ids: Vec<String> = kept.get(CALLS_OVER, ALL).unwrap_or_default();
+    if f(&mut ids) {
+        kept.put(CALLS_OVER, ALL, &ids);
+    }
 }
 
 /// Is call `id` over as far as this node knows?
 pub(crate) fn call_is_over(id: &[u8; 32]) -> bool {
-    with_over(|q| q.contains(id))
+    use crate::own_facts::kept::{here, ALL, CALLS_OVER};
+    let id = hex::encode(id);
+    here().get::<Vec<String>>(CALLS_OVER, ALL).is_some_and(|q| q.contains(&id))
 }
 
 /// This node learned that call `id` is over for it: it left it, declined its
 /// ring, or its caller stopped ringing with nobody in it.
 pub(crate) fn mark_call_over(id: [u8; 32]) {
-    keep_over(with_over(|q| {
+    let id = hex::encode(id);
+    with_over(|q| {
         if q.contains(&id) {
-            return None;
+            return false;
         }
-        q.push_back(id);
-        while q.len() > OVER_KEPT {
-            q.pop_front();
-        }
-        Some(q.iter().map(hex::encode).collect::<Vec<String>>())
-    }));
+        q.push(id);
+        let too_many = q.len().saturating_sub(OVER_KEPT);
+        q.drain(..too_many);
+        true
+    });
 }
 
 /// Call `id` is not over after all.
 fn mark_call_on(id: [u8; 32]) {
-    keep_over(with_over(|q| {
+    let id = hex::encode(id);
+    with_over(|q| {
         let had = q.len();
         q.retain(|o| *o != id);
-        (q.len() != had).then(|| q.iter().map(hex::encode).collect::<Vec<String>>())
-    }));
-}
-
-/// Write the calls that are over beside the store, where they changed.
-fn keep_over(snapshot: Option<Vec<String>>) {
-    if let (Some(v), Some(p)) = (snapshot, over_path()) {
-        if let Ok(bytes) = serde_json::to_vec(&v) {
-            let tmp = p.with_extension("json.tmp");
-            if std::fs::write(&tmp, bytes).and_then(|()| std::fs::rename(&tmp, &p)).is_err() {
-                tracing::debug!(path = %p.display(), "ended calls not written");
-            }
-        }
-    }
+        q.len() != had
+    });
 }
 
 /// Edge's causes for an end that this node asked for.

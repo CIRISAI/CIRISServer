@@ -341,6 +341,11 @@ mod strangers;
 mod names_owed;
 pub(crate) mod notify;
 pub(crate) mod wake;
+// 0.7.14: how to wake a device, by sealed mail.
+mod wake_mail;
+mod waiting;
+// 0.7.14: a room key of a further device's own (#1178).
+mod own_name;
 mod sent_invitations;
 mod texts_owed;
 // 0.7.8: how a contact first came to this device (`source` on a contact).
@@ -1895,6 +1900,10 @@ pub struct RoomsHost {
     teller: Arc<notify::Teller>,
     /// Being woken: what the gateways and the others were told.
     waking: Arc<wake::Waking>,
+    /// What came in, for what a push spoke of (`waiting`).
+    arrived: Arc<waiting::Arrived>,
+    /// Since when the person's first device is waited for, by room (`own_name`).
+    first_waited_for: Arc<std::sync::Mutex<BTreeMap<String, std::time::Instant>>>,
     /// Who addressed a binding to the person of this device.
     asked: Arc<tokio::sync::Mutex<BTreeMap<String, asked::Index>>>,
     /// Whether a public room may be founded, invited into or joined here:
@@ -2155,6 +2164,11 @@ impl RoomsHost {
                 Vec::new()
             }
         }
+    }
+
+    /// This device is in a call, or about to be.
+    pub(crate) fn in_a_call(&self) -> bool {
+        self.calls.get().is_some_and(|c| c.in_a_call())
     }
 
     /// The person's device key on this node, minted on first use. A key
@@ -2774,7 +2788,6 @@ impl RoomsHost {
     /// A store that could not be read, in words.
     pub async fn sign_owed_receipts(&self) -> Result<OwedReceipts, String> {
         use ciris_persist::ask::blobs::{self, FileAddress};
-        use ciris_persist::federation::BlobStorage;
         let words = |r: Refusal| r.to_string();
         let mut pens: BTreeMap<String, Digest32> = BTreeMap::new();
         for v in self.voices().await.map_err(words)?.all().await.map_err(|e| e.to_string())? {
@@ -2813,18 +2826,8 @@ impl RoomsHost {
                 g.entry(*k).or_insert(Said { here: *here, file: None }).here = *here;
             }
         }
-        let backend = self.engine.sqlite_backend().ok_or_else(|| String::from("the blob plane reads a sqlite store"))?;
-        // `blobs::has` and `get` mark a blob as used, which this is not: what
-        // was used least is dropped first. This read marks nothing.
-        let held = |sha: [u8; 32]| {
-            let backend = backend.clone();
-            async move {
-                BlobStorage::blob_cohort_scope(backend.as_ref(), &sha)
-                    .await
-                    .map(|s| s.is_some())
-                    .map_err(|e| format!("blob: {e}"))
-            }
-        };
+        // A look, which marks nothing as used: what was used least is dropped first.
+        let held = |sha: [u8; 32]| async move { self.engine.has_blobs(&[sha]).await.map(|held| held == [true]).map_err(|e| format!("blob: {e}")) };
         let mut out = OwedReceipts::default();
         // The file row a receipt for an object is built from: the row naming
         // it, else any chunked file of the room (a receipt carries the row's
@@ -3393,8 +3396,8 @@ impl RoomsHost {
         let Some(voice) = voice else {
             return Err(Refusal::new(409, "call_room_has_no_key", "a public room has no room key"));
         };
-        let _ = self.ensure_mint(room, &w, &voice).await?;
-        let minter = self.mints_as(&room.group, &w).await;
+        let _ = self.ensure_mint_to_write(room, &w, &voice).await?;
+        let minter = self.writes_as(&room.group, &w).await;
         let rid = RoomId(room.group.clone());
         let g = self.keys().await?;
         g.k().current_key(&rid, &minter)
@@ -3522,6 +3525,8 @@ impl RoomsHost {
             notify: Arc::default(),
             teller: Arc::default(),
             waking: Arc::default(),
+            arrived: Arc::default(),
+            first_waited_for: Arc::default(),
             asked: Arc::default(),
             public_rooms: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             rooms_changed: Arc::new(tokio::sync::Notify::new()),
@@ -4687,7 +4692,7 @@ impl RoomsHost {
         // grants concluded.
         self.close_a_key_that_reaches_nobody_new(room, voice).await;
         let rid = RoomId(room.group.clone());
-        let minter = self.mints_as(&room.group, w).await;
+        let mut minter = self.writes_as(&room.group, w).await;
         let current = {
             let g = self.keys().await?;
             g.k().ensure_loaded(&rid).await.map_err(keys_err)?;
@@ -4719,11 +4724,15 @@ impl RoomsHost {
         // the person). So a further key of a voice (a later device's own
         // room key) waits for the voice's key from the voice's first key,
         // which reaches it by `grant_held`. With the first key off, every key of
-        // the voice mints under its own name and waits for nobody.
+        // the voice mints under its own name and waits for nobody. And so does
+        // this one where the first device gives none in time (#1178).
         if voice.of_voice.is_some() && minter == w.iss() {
             let own = identity_ref(&w.pen.kid);
             let first_live = self.wrap_set(&room.group).await?.iter().any(|t| t.key != own && t.key == minter);
-            if first_live {
+            let given_up = first_live && self.wrap_set(&room.group).await?.iter().any(|t| t.key == own) && self.first_device_given_up(room, &minter).await;
+            if given_up {
+                minter = own;
+            } else if first_live {
                 return Err(said(
                     409,
                     "community.seating",
@@ -4740,14 +4749,28 @@ impl RoomsHost {
         // and than any its voice's grant rows name. The rows count for a home
         // that was put back from an older copy: two keys under one number read
         // as one, and somebody could not open what is sealed.
-        let by_rows = self.newest_epoch_by_rows(room, w).await;
+        let by_rows = self.newest_epoch_by_rows(room, w, &minter).await;
         let (name, handle) = {
             let g = self.keys().await?;
             let e = g.k().next_epoch(&rid, &minter).max(by_rows.map_or(1, |n| n.saturating_add(1)));
             g.k().mint(&rid, &minter, e, at).await.map_err(keys_err)?
         };
-        tracing::info!(room = %room.group, epoch = name.epoch, "rooms: minted an epoch key");
+        tracing::info!(room = %room.group, epoch = name.epoch, own_name = minter != w.iss(), "rooms: minted an epoch key");
         self.grant_held(room, w, voice, &[(name, handle)]).await
+    }
+
+    /// [`Self::ensure_mint`] for somebody who writes: waits a little for the key of
+    /// the person's first device, and for this one's own after that.
+    async fn ensure_mint_to_write(&self, room: &RoomView, w: &Writer, voice: &Voice) -> Result<Vec<String>, Refusal> {
+        let began = std::time::Instant::now();
+        loop {
+            match self.ensure_mint(room, w, voice).await {
+                Err(r) if r.reason == "community.seating" && began.elapsed() < own_name::A_MESSAGE_WAITS => {
+                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                }
+                done => return done,
+            }
+        }
     }
 
     /// Grant each mint of `held` to every key of the room that may have it now
@@ -5021,12 +5044,12 @@ impl RoomsHost {
             return Ok((inner.clone(), None, Vec::new()));
         };
         let vhead = voice.head().map_err(store)?;
-        let excluded = self.ensure_mint(room, w, voice).await?;
+        let excluded = self.ensure_mint_to_write(room, w, voice).await?;
         let family = family_of_dimension(dimension)
             .ok_or_else(|| write_failed("family", dimension.to_owned()))?;
         let rid = RoomId(room.group.clone());
         let author = w.iss().to_owned();
-        let minter = self.mints_as(&room.group, w).await;
+        let minter = self.writes_as(&room.group, w).await;
         let kid = w.pen.kid;
         let pt = cde::encode(inner);
         let sealed = {
@@ -5102,8 +5125,8 @@ impl RoomsHost {
         // `ask::blobs::cut_if_withdrawn`; a non-file row is left alone). 62.0.3:
         // the cut is read at THIS holder's copy (`node`), and the signer's own
         // copy is kept (CC 2.4.1.1).
-        if let (Some(b), Some(node)) = (self.engine.sqlite_backend(), self.holder_key().await) {
-            match ciris_persist::ask::blobs::cut_if_withdrawn(b.as_ref(), target, &node).await {
+        if let Some(node) = self.holder_key().await {
+            match self.engine.cut_withdrawn_file_blob(target, &node).await {
                 Ok(true) => tracing::info!(row = %row_hex(target), "rooms: a retracted file's bytes are cut"),
                 Ok(false) => {}
                 Err(e) => tracing::warn!(row = %row_hex(target), error = %e, "rooms: cut_if_withdrawn failed"),
@@ -7523,6 +7546,11 @@ impl RoomsHost {
                     }
                     Err(e) => self.note(format!("answer not acted on: {e}")),
                 },
+                Some(wake_mail::LETTER) => {
+                    if let Err(e) = self.on_handles_letter(&v).await {
+                        tracing::info!(why = %e, "wake: a letter with handles was not taken");
+                    }
+                }
                 _ => {}
             }
             pass_steps::mark("acted_on");
@@ -7544,7 +7572,7 @@ impl RoomsHost {
         // Not during a call: six rooms took 15 s of the pass on a phone, and every
         // word of the call that was being joined waited behind them (2026-12-28).
         let owed = self.names_dirty.swap(false, std::sync::atomic::Ordering::Relaxed) || read > 0;
-        if owed && self.calls.get().is_some_and(|c| c.in_a_call()) {
+        if owed && self.in_a_call() {
             self.names_dirty.store(true, std::sync::atomic::Ordering::Relaxed);
         } else if owed {
             self.publish_name(person).await;
@@ -8447,7 +8475,7 @@ impl RoomsHost {
     /// mint first if this voice has none.
     async fn grant_current_to(&self, room: &RoomView, w: &Writer, voice: &Voice, joiner: &str) -> Result<(), Refusal> {
         let rid = RoomId(room.group.clone());
-        let minter = self.mints_as(&room.group, w).await;
+        let minter = self.writes_as(&room.group, w).await;
         let cur = {
             let g = self.keys().await?;
             g.k().ensure_loaded(&rid).await.map_err(keys_err)?;
@@ -8765,6 +8793,7 @@ impl RoomsHost {
                 }
             }
         }
+        self.no_longer_waiting(&came).await;
         self.tell_messages(came).await;
         if grant_rooms.is_empty() && ends.is_empty() {
             return Ok(());
@@ -9840,7 +9869,7 @@ impl RoomsHost {
         if v.person != person {
             return Ok(None);
         }
-        let minter = self.mints_as(&room.group, &v.writer().await.map_err(store)?).await;
+        let minter = self.writes_as(&room.group, &v.writer().await.map_err(store)?).await;
         let rid = RoomId(room.group.clone());
         let g = self.keys().await?;
         g.k().ensure_loaded(&rid).await.map_err(keys_err)?;
@@ -10308,30 +10337,20 @@ impl RoomsHost {
         // from the blob store only, such a file opened on the node that wrote
         // it and on no other: Client 12-06, a 10,000-byte file.)
         let in_row = f.bytes.clone();
-        let held_here = in_row.is_some() || {
-            let backend = self.engine.sqlite_backend();
-            match backend {
-                Some(b) => blobs::get(b.as_ref(), &sha).await.ok().flatten().is_some(),
-                None => false,
-            }
-        };
+        let held_here = in_row.is_some() || self.engine.blob(&sha).await.ok().flatten().is_some();
         if !held_here {
             shaped_link_allows(self.mesh.as_deref(), f.size)?;
             disk_allows(f.size)?;
         }
-        let backend = self
-            .engine
-            .sqlite_backend()
-            .ok_or_else(|| said(503, "files.blob_plane_failed", "File storage isn't available on this device.", "the blob plane reads a sqlite store"))?;
         let mut held = match in_row {
             Some(b) => Some(b),
-            None => blobs::get(backend.as_ref(), &sha)
+            None => self.engine.blob(&sha)
                 .await
                 .map_err(|e| said(503, "files.blob_plane_failed", "File storage isn't available on this device.", e))?,
         };
         let mut waits_on: Option<&'static str> = None;
         if held.is_none()
-            && (blobs::cut_if_withdrawn(backend.as_ref(), row, &self.holder_key().await.unwrap_or_default())
+            && (self.engine.cut_withdrawn_file_blob(row, &self.holder_key().await.unwrap_or_default())
                 .await
                 .map_err(|e| said(503, "files.blob_plane_failed", "File storage isn't available on this device.", e))?
                 || author_withdrew(dir.as_ref(), row).await?)
@@ -10367,7 +10386,7 @@ impl RoomsHost {
             } else {
                 self.note(format!("file {}: the pull ended {end:?}", row_hex(row)));
             }
-            held = blobs::get(backend.as_ref(), &sha)
+            held = self.engine.blob(&sha)
                 .await
                 .map_err(|e| said(503, "files.blob_plane_failed", "File storage isn't available on this device.", e))?;
         }

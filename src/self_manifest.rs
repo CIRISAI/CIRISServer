@@ -742,7 +742,7 @@ async fn pipelines_of(engine: &Engine, project: &str) -> Vec<String> {
 /// Pull the blob of the tree row `row` through edge's blob plane, as the
 /// serve nodes do (`crate::registry_blobs`); Persist's door judges what
 /// arrives. Waits at most 20 s; no mesh, nothing.
-async fn pull_tree_blob(row: &RowId) {
+pub(crate) async fn pull_tree_blob(row: &RowId) {
     let blobs = match crate::mesh_runtime::current() {
         Some(m) => m.handle().await.as_ref().and_then(|h| h.blobs()),
         None => None,
@@ -981,13 +981,6 @@ impl SelfCheck {
         *self.last_started.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Instant::now());
         let ask = Asking { upstream: self.upstream.as_ref(), hints: &self.hints, landing: self.landing };
         let report = check(&self.engine, ask, &self.subject, self.tree.as_ref()).await;
-        // NOT WIRED (CIRISServer#1091, round 5): Verify 26.3.0 passes Level 1
-        // from this build's BINARY manifest row (`provenance:build_manifest:
-        // {triple}`, registered by `register-builds.yml` beside the file
-        // manifest) through a host call, `set_host_build`. When it exists, this
-        // is where the node knows its own build: read that row's standing here
-        // (`Engine::builds_of(PROJECT, VERSION, Some(triple))`, the triple
-        // being `target()` without its `wheel-`), and hand it to Verify.
         tracing::info!(
             project = %report.subject.project,
             version = %report.subject.version,

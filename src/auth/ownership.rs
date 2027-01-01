@@ -1665,7 +1665,7 @@ pub async fn is_steward_bound(engine: &Engine, node_key_id: &str) -> Option<Stri
 }
 
 /// The owner each node key was last CONFIRMED to have by persist's owner
-/// reading, kept in memory and in `<home>/owner_last_confirmed.json` so it
+/// reading, kept with this node's own facts so it
 /// holds across a restart. Written only when the answer changes. Used only
 /// when the reading answers "waiting" ([`is_steward_bound`]).
 mod last_confirmed_owner {
@@ -1673,46 +1673,30 @@ mod last_confirmed_owner {
     use std::sync::Mutex;
     use std::time::Instant;
 
-    const FILE: &str = "owner_last_confirmed.json";
-    static MAP: Mutex<Option<BTreeMap<String, String>>> = Mutex::new(None);
+    use crate::own_facts::kept::{here, ALL, LAST_OWNERS};
+
     static WARNED: Mutex<Option<Instant>> = Mutex::new(None);
 
-    fn path() -> Option<std::path::PathBuf> {
-        crate::halt_gate::home().map(|h| h.join(FILE))
-    }
-
-    fn with<R>(f: impl FnOnce(&mut BTreeMap<String, String>) -> R) -> R {
-        let mut g = MAP.lock().unwrap_or_else(|p| p.into_inner());
-        let m = g.get_or_insert_with(|| {
-            path()
-                .and_then(|p| std::fs::read(p).ok())
-                .and_then(|b| serde_json::from_slice(&b).ok())
-                .unwrap_or_default()
-        });
-        f(m)
+    fn all() -> BTreeMap<String, String> {
+        here().get(LAST_OWNERS, ALL).unwrap_or_default()
     }
 
     pub(super) fn get(node: &str) -> Option<String> {
-        with(|m| m.get(node).cloned())
+        all().remove(node)
     }
 
     pub(super) fn remember(node: &str, owner: Option<&str>) {
-        let changed = with(|m| match owner {
-            Some(o) if m.get(node).map(String::as_str) == Some(o) => None,
-            Some(o) => {
-                m.insert(node.to_owned(), o.to_owned());
-                Some(m.clone())
-            }
-            None => m.remove(node).map(|_| m.clone()),
-        });
-        if let (Some(m), Some(p)) = (changed, path()) {
-            if let Ok(bytes) = serde_json::to_vec(&m) {
-                let tmp = p.with_extension("json.tmp");
-                if std::fs::write(&tmp, bytes).and_then(|()| std::fs::rename(&tmp, &p)).is_err() {
-                    tracing::debug!(path = %p.display(), "last confirmed owner not written");
-                }
-            }
+        static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|p| p.into_inner());
+        let mut m = all();
+        if m.get(node).map(String::as_str) == owner {
+            return;
         }
+        match owner {
+            Some(o) => drop(m.insert(node.to_owned(), o.to_owned())),
+            None => drop(m.remove(node)),
+        }
+        here().put(LAST_OWNERS, ALL, &m);
     }
 
     pub(super) fn warn_now() -> bool {

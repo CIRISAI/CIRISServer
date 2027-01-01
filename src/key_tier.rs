@@ -365,7 +365,8 @@ pub fn name_sealed_root_dir(data_dir: &Path) {
 fn root_goes_under(data_dir: &Path) -> bool {
     let sealed_here = std::fs::read_dir(data_dir.join("keyring"))
         .is_ok_and(|d| d.flatten().any(|e| e.file_name().to_string_lossy().ends_with(".tpmplugin_seal")));
-    sealed_here || !data_dir.join("ciris_engine.db").exists()
+    let db = data_dir.join("ciris_engine.db");
+    sealed_here || !(db.exists() || crate::config::store_folder(&db).exists())
 }
 
 /// What [`pin_process_tier_at_import`] changed: the home it scanned and the
@@ -516,6 +517,10 @@ mod tests {
         assert!(root_goes_under(&data), "nothing there yet");
         std::fs::create_dir_all(data.join("keyring")).unwrap();
         assert!(root_goes_under(&data), "no store yet");
+        // A home that began with the new store has its folder and no file.
+        std::fs::create_dir_all(data.join("ciris_engine.db.ceg")).unwrap();
+        assert!(!root_goes_under(&data), "a home with a software root, at its second start");
+        std::fs::remove_dir(data.join("ciris_engine.db.ceg")).unwrap();
         std::fs::write(data.join("ciris_engine.db"), b"a store").unwrap();
         assert!(!root_goes_under(&data), "a home from before, with a software root");
         std::fs::write(data.join("keyring/ciris-persist-secrets.master.key"), b"software").unwrap();

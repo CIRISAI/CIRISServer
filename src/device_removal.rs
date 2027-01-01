@@ -56,52 +56,11 @@ const EVERY: std::time::Duration = std::time::Duration::from_secs(60);
 /// where no removal is under way: another device of the person may have done it.
 const LEFT_BEHIND_EVERY: std::time::Duration = std::time::Duration::from_secs(600);
 
-/// The removals this device asked for and has not seen land: (person,
-/// target). Kept on disk so a restart goes on with them.
-fn open() -> &'static Mutex<BTreeSet<(String, String)>> {
-    static O: std::sync::OnceLock<Mutex<BTreeSet<(String, String)>>> = std::sync::OnceLock::new();
-    O.get_or_init(|| Mutex::new(load()))
-}
-
-const FILE: &str = "device_removals.json";
-
-/// The home the node runs in. Until 0.7.10 only `CIRIS_HOME` was asked, which a
-/// node started with `--home` does not have: its open removals were forgotten at
-/// the next start, and none landed unless the person pressed again after the day
-/// (CIRISServer#1157).
-fn home() -> Option<std::path::PathBuf> {
-    crate::halt_gate::home().cloned()
-}
-
-fn load() -> BTreeSet<(String, String)> {
-    let earlier = std::env::var_os("CIRIS_HOME").map(std::path::PathBuf::from);
-    kept_in(home().into_iter().chain(earlier))
-}
-
-/// The removals kept in any of `homes`: 0.7.10 and earlier wrote to `CIRIS_HOME`,
-/// which need not be the node's home.
-fn kept_in(homes: impl IntoIterator<Item = std::path::PathBuf>) -> BTreeSet<(String, String)> {
-    homes
-        .into_iter()
-        .filter_map(|h| std::fs::read(h.join(FILE)).ok())
-        .filter_map(|b| serde_json::from_slice::<BTreeSet<(String, String)>>(&b).ok())
-        .flatten()
-        .collect()
-}
-
-fn save(set: &BTreeSet<(String, String)>) {
-    // A home of the earlier kind is written too, or a removal that is over would
-    // be read from it again.
-    let earlier = std::env::var_os("CIRIS_HOME").map(std::path::PathBuf::from).filter(|h| h.join(FILE).exists());
-    let homes: BTreeSet<std::path::PathBuf> = home().into_iter().chain(earlier).collect();
-    if homes.is_empty() {
-        tracing::warn!("device removal: this node has no home, so the open requests are forgotten when it stops");
-    }
-    for h in homes {
-        if let Err(e) = std::fs::write(h.join(FILE), serde_json::to_vec(set).unwrap_or_default()) {
-            tracing::warn!(error = %e, "device removal: the open requests were not kept on disk");
-        }
-    }
+/// The removals this device asked for and has not seen land: (person, target). Kept,
+/// so a restart goes on with them.
+fn open() -> BTreeSet<(String, String)> {
+    use crate::own_facts::kept::{here, ALL, DEVICE_REMOVALS};
+    here().get(DEVICE_REMOVALS, ALL).unwrap_or_default()
 }
 
 /// How long a pass of the loop leaves a request it asked anew before it asks
@@ -254,7 +213,7 @@ impl Removals {
                 }
             }
             let others = answer.filter(|r| !mine.contains(&r.asked_by));
-            let begun = open().lock().unwrap_or_else(std::sync::PoisonError::into_inner).contains(&of);
+            let begun = open().contains(&of);
             let last = asked_at().lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&of).map(std::time::Instant::elapsed);
             let (draft, what) = match &step {
                 // Another device's request has this one's yes, and the others' are to come.
@@ -358,9 +317,12 @@ impl Removals {
 /// Note a removal a press began, or that it is over.
 fn keep_open(person: &str, key: &str, is_open: bool) {
     let of = (person.to_owned(), key.to_owned());
-    let mut o = open().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut o = open();
     if if is_open { o.insert(of) } else { o.remove(&of) } {
-        save(&o);
+        use crate::own_facts::kept::{here, ALL, DEVICE_REMOVALS};
+        here().put(DEVICE_REMOVALS, ALL, &o);
     }
 }
 
@@ -890,7 +852,7 @@ pub(crate) fn spawn_removals(st: ChatState) -> tokio::task::JoinHandle<()> {
         loop {
             let r = Removals::of(&st);
             let mut under_way = false;
-            let pressed = by_person(&open().lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+            let pressed = by_person(&open());
             for (person, targets) in pressed {
                 match go_on(&r, &person, &targets).await {
                     Ok(some) => under_way |= some,
@@ -1047,21 +1009,5 @@ mod tests {
     fn a_day_that_began_again_says_why() {
         let d = |begun, landed| Days { not_before: Some(1), begun, landed }.again();
         assert_eq!((d(1, false), d(2, false), d(2, true), d(1, true)), (None, Some("used"), Some("came_back"), Some("came_back")));
-    }
-
-    #[test]
-    fn open_removals_are_read_from_the_nodes_home_and_from_the_earlier_place() {
-        let base = std::env::temp_dir().join(format!("ciris-removals-{}-{}", std::process::id(), chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()));
-        let (now, before) = (base.join("home"), base.join("env"));
-        for (dir, target) in [(&now, "phone"), (&before, "tablet")] {
-            std::fs::create_dir_all(dir).unwrap();
-            let one = BTreeSet::from([("alice".to_owned(), target.to_owned())]);
-            std::fs::write(dir.join(FILE), serde_json::to_vec(&one).unwrap()).unwrap();
-        }
-        let all = kept_in([now.clone(), before.clone()]);
-        assert_eq!(all.iter().map(|(_, t)| t.as_str()).collect::<Vec<_>>(), ["phone", "tablet"]);
-        assert!(kept_in([base.join("none")]).is_empty());
-        assert!(include_str!("device_removal.rs").contains("crate::halt_gate::home().cloned()"), "the node's own home is not asked");
-        let _ = std::fs::remove_dir_all(&base);
     }
 }

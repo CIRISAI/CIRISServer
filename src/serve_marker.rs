@@ -50,6 +50,10 @@ pub struct Marker {
     /// tell "still running" from "replaced"; this can (Codex on #569).
     #[serde(default)]
     pub proc_start: Option<u64>,
+    /// What the command on this device shows the running node
+    /// ([`crate::console_door`]).
+    #[serde(default)]
+    pub console_key: crate::console_door::ConsoleKey,
 }
 
 /// What the previous serve on this home left behind.
@@ -251,12 +255,12 @@ pub fn write(data_dir: &Path, listen_addr: SocketAddr, key_id: &str) -> std::io:
         listen_addr: listen_addr.to_string(),
         key_id: key_id.to_owned(),
         proc_start: proc_start_of(std::process::id()),
+        console_key: crate::console_door::ConsoleKey::of_this_run(),
     };
     let p = path(data_dir);
-    let tmp = p.with_extension("json.tmp");
     let bytes = serde_json::to_vec_pretty(&marker).map_err(std::io::Error::other)?;
-    std::fs::write(&tmp, bytes)?;
-    std::fs::rename(&tmp, &p)?;
+    // Readable by this user alone: it holds the key of this run.
+    crate::wake::write_private(&p, &bytes)?;
     tracing::info!(
         path = %p.display(),
         pid = marker.pid,
@@ -357,6 +361,7 @@ mod tests {
             listen_addr: "127.0.0.1:4243".into(),
             key_id: "ciris-server".into(),
             proc_start: None,
+            console_key: crate::console_door::ConsoleKey::default(),
         };
         std::fs::write(path(&d), serde_json::to_vec(&stale).unwrap()).unwrap();
         match inspect_at_boot(&d) {
@@ -385,6 +390,7 @@ mod tests {
             listen_addr: "0.0.0.0:4243".into(),
             key_id: "ciris-server".into(),
             proc_start: Some(1),
+            console_key: crate::console_door::ConsoleKey::default(),
         };
         std::fs::write(path(&d), serde_json::to_vec(&reused).unwrap()).unwrap();
         match inspect_at_boot(&d) {
@@ -413,6 +419,7 @@ mod tests {
             listen_addr: "0.0.0.0:4243".into(),
             key_id: "ciris-server".into(),
             proc_start: proc_start_of(1),
+            console_key: crate::console_door::ConsoleKey::default(),
         };
         std::fs::write(path(&d), serde_json::to_vec(&live).unwrap()).unwrap();
         let prev = inspect_at_boot(&d);
@@ -437,6 +444,7 @@ mod tests {
             listen_addr: "0.0.0.0:4243".into(),
             key_id: "ciris-server".into(),
             proc_start: Some(u64::MAX),
+            console_key: crate::console_door::ConsoleKey::default(),
         };
         std::fs::write(path(&d), serde_json::to_vec(&stale).unwrap()).unwrap();
         match inspect(&d) {
@@ -457,6 +465,7 @@ mod tests {
             listen_addr: "0.0.0.0:4243".into(),
             key_id: "ciris-server".into(),
             proc_start: None,
+            console_key: crate::console_door::ConsoleKey::default(),
         };
         std::fs::write(path(&d), serde_json::to_vec(&theirs).unwrap()).unwrap();
         clear(&d);

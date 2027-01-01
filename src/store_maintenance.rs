@@ -29,6 +29,8 @@ use crate::gone::persist::prelude::Engine;
 pub const EVERY: Duration = Duration::from_secs(15 * 60);
 /// Between two runs while the disk stays low.
 pub const EVERY_WHILE_LOW: Duration = Duration::from_secs(3600);
+/// So long at most a run that is due waits for a call to end.
+pub const WAITS_FOR_A_CALL: Duration = Duration::from_secs(2 * 3600);
 /// Between two looks at the disk's level (as often as the disk watch).
 const LOOK_EVERY: Duration = Duration::from_secs(15);
 
@@ -45,15 +47,19 @@ pub fn due(last: Option<Instant>, now: Instant, was: Level, level: Level) -> boo
     last.is_none_or(|at| now.saturating_duration_since(at) >= every)
 }
 
-/// One run: `maintain()` on the engine's backend, its report logged.
+/// Whether a run that is due waits: this device is in a call. The store has one
+/// writer, and a new key of the call is kept before it is sent, so it would stand
+/// behind the run's steps (Edge, 2027-01-01). Never while the disk is low, and not
+/// for ever.
+#[must_use]
+pub fn waits(due_since: Instant, now: Instant, level: Level, in_a_call: bool) -> bool {
+    in_a_call && level < Level::Low && now.saturating_duration_since(due_since) < WAITS_FOR_A_CALL
+}
+
+/// One run: `maintain()` on the engine's store, its report logged.
 pub async fn run_once(engine: &Engine) {
-    use ciris_persist::engine::EngineMaintenance;
-    use ciris_persist::maintenance::MaintenanceService;
-    let report = match engine.maintenance() {
-        EngineMaintenance::Sqlite(m) => m.maintain().await,
-        #[cfg(target_os = "linux")]
-        EngineMaintenance::Postgres(m) => m.maintain().await,
-    };
+    use ciris_persist::maintenance::MaintenanceService as _;
+    let report = engine.maintenance().maintain().await;
     match report {
         Ok(r) => log_report(&r),
         Err(e) => tracing::warn!(error = %e, "store maintenance failed; tried again at the next run"),
@@ -101,16 +107,21 @@ fn log_report(r: &ciris_persist::maintenance::MaintenanceReport) {
     }
 }
 
-/// Run the store's upkeep until `stop` turns true (or its sender drops).
-pub fn spawn(engine: Arc<Engine>, mut stop: watch::Receiver<bool>) -> tokio::task::JoinHandle<()> {
+/// Run the store's upkeep until `stop` turns true (or its sender drops), and not
+/// while `in_a_call` says so ([`waits`]).
+pub fn spawn(engine: Arc<Engine>, in_a_call: impl Fn() -> bool + Send + 'static, mut stop: watch::Receiver<bool>) -> tokio::task::JoinHandle<()> {
     crate::workload::spawn_loop("store_maintenance", async move {
         let mut last: Option<Instant> = None;
         let mut was = Level::Normal;
+        let mut since: Option<Instant> = None;
         loop {
             let level = crate::disk_watch::level();
             let now = Instant::now();
-            if due(last, now, was, level) {
-                last = Some(now);
+            if since.is_none() && due(last, now, was, level) {
+                since = Some(now);
+            }
+            if since.is_some_and(|s| !waits(s, now, level, in_a_call())) {
+                (last, since) = (Some(now), None);
                 run_once(&engine).await;
             }
             was = level;
@@ -142,6 +153,15 @@ mod tests {
         assert!(!due(Some(soon), soon + EVERY, Level::Low, Level::Low), "not every fifteen minutes while low");
         assert!(due(Some(soon), soon + EVERY_WHILE_LOW, Level::Low, Level::VeryLow), "hourly while low");
         assert!(!due(Some(soon), soon + Duration::from_secs(60), Level::Low, Level::Full), "a deeper level is not a new arrival");
+    }
+
+    #[test]
+    fn a_call_is_waited_for_but_not_on_a_full_disk_nor_for_ever() {
+        let t0 = Instant::now();
+        let soon = t0 + Duration::from_secs(60);
+        assert!(waits(t0, soon, Level::Normal, true) && !waits(t0, soon, Level::Normal, false));
+        assert!(!waits(t0, soon, Level::Low, true), "the disk is filling up");
+        assert!(!waits(t0, t0 + WAITS_FOR_A_CALL, Level::Normal, true));
     }
 
     #[test]

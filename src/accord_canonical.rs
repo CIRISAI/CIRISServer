@@ -40,14 +40,12 @@
 //! wakes the store's carriage or posts to a peer.
 //!
 //! The kept proposals are ceremony metadata, not rows: public data (the
-//! unsigned payload and the seat rows, each signed by its seat), kept as one
-//! JSON file per proposal under `<home>/ceremony/proposals/` (in memory on a
-//! node with no home) so a restart between the proposal and its first voice
+//! unsigned payload and the seat rows, each signed by its seat), kept with
+//! this node's own facts so a restart between the proposal and its first voice
 //! loses nothing.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use axum::extract::State;
 use axum::http::StatusCode;
@@ -62,6 +60,7 @@ use ciris_verify_core::edition2::genesis::GenesisPlacement;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+use crate::own_facts::kept::{Kept, PROPOSAL};
 use crate::ceremony_seat::{successor_terms, NewSeat};
 
 /// The conformance feature word: `/v1/accord/canonical/{propose, pending,
@@ -112,62 +111,30 @@ pub struct Proposal {
     pub seats_withdrawn: Vec<String>,
 }
 
-/// Where proposals are kept.
-#[derive(Default)]
-pub struct Proposals {
-    dir: Option<PathBuf>,
-    mem: Mutex<BTreeMap<String, Proposal>>,
-}
+/// The proposals, kept with this node's own facts.
+pub struct Proposals(Kept);
 
 impl Proposals {
-    /// Kept under `home/ceremony/proposals`, or in memory with no home.
     #[must_use]
-    pub fn new(home: Option<PathBuf>) -> Self {
-        let dir = home.map(|h| h.join("ceremony").join("proposals"));
-        let mut mem = BTreeMap::new();
-        if let Some(d) = &dir {
-            if let Ok(rd) = std::fs::read_dir(d) {
-                for e in rd.flatten() {
-                    let read = std::fs::read(e.path()).ok().and_then(|b| serde_json::from_slice::<Proposal>(&b).ok());
-                    match read {
-                        Some(p) => {
-                            mem.insert(p.object_id.clone(), p);
-                        },
-                        None => tracing::warn!(path = %e.path().display(), "accord: a kept trust root proposal does not read; left as it is"),
-                    }
-                }
-            }
-        }
-        Self { dir, mem: Mutex::new(mem) }
+    pub fn new(kept: Kept) -> Self {
+        Self(kept)
     }
 
-    fn put(&self, p: &Proposal) -> Result<(), String> {
-        if let Some(d) = &self.dir {
-            std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
-            let path = d.join(format!("{}.json", p.object_id));
-            let tmp = d.join(format!("{}.json.tmp", p.object_id));
-            let body = serde_json::to_vec_pretty(p).map_err(|e| e.to_string())?;
-            std::fs::write(&tmp, body).map_err(|e| format!("{}: {e}", tmp.display()))?;
-            std::fs::rename(&tmp, &path).map_err(|e| format!("{}: {e}", path.display()))?;
-        }
-        self.mem.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(p.object_id.clone(), p.clone());
-        Ok(())
+    fn put(&self, p: &Proposal) {
+        self.0.put(PROPOSAL, &p.object_id, p);
     }
 
     fn get(&self, object_id: &str) -> Option<Proposal> {
-        self.mem.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(object_id).cloned()
+        self.0.get(PROPOSAL, object_id)
     }
 
     fn all(&self) -> Vec<Proposal> {
-        self.mem.lock().unwrap_or_else(std::sync::PoisonError::into_inner).values().cloned().collect()
+        self.0.all(PROPOSAL).into_iter().map(|(_, p)| p).collect()
     }
 
     /// Forget a proposal once it is in force (its rows are then held).
     fn done(&self, object_id: &str) {
-        if let Some(d) = &self.dir {
-            let _ = std::fs::remove_file(d.join(format!("{object_id}.json")));
-        }
-        self.mem.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(object_id);
+        self.0.delete(PROPOSAL, object_id);
     }
 }
 
@@ -266,9 +233,7 @@ async fn make_proposal(st: &St, req: ProposeBody) -> Response {
         seats_added: seats.iter().map(|s| s.identity_ref.clone()).collect(),
         seats_withdrawn: withdraw,
     };
-    if let Err(m) = st.proposals.put(&p) {
-        return unavailable(format!("keep the proposal: {m}"));
-    }
+    st.proposals.put(&p);
     tracing::info!(object_id = %object_id, version = p.version, added = p.seats_added.len(), withdrawn = p.seats_withdrawn.len(), "accord: a later trust root is proposed here; it waits for the holders' voices");
     let holders: Vec<&str> = head.holders.iter().map(|h| h.identity_ref.as_str()).collect();
     let needed = genesis::root_count_needed(holders.iter().copied(), holders.len());
@@ -615,10 +580,10 @@ async fn add(State(st): State<St>, b: axum::body::Bytes) -> Response {
     }
 }
 
-/// The later-trust-root routes. `home`: where proposals are kept.
-pub fn router(engine: Arc<Engine>, home: Option<PathBuf>) -> Router {
+/// The later-trust-root routes. `kept`: where proposals are kept.
+pub fn router(engine: Arc<Engine>, kept: Kept) -> Router {
     use axum::routing::{get, post};
-    let st = St { engine: Arc::clone(&engine), proposals: Arc::new(Proposals::new(home)) };
+    let st = St { engine: Arc::clone(&engine), proposals: Arc::new(Proposals::new(kept)) };
     let gated = Router::new()
         .route("/v1/accord/canonical/propose", post(propose))
         .route("/v1/accord/canonical/withdraw", post(withdraw))

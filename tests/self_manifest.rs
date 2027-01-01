@@ -525,6 +525,35 @@ async fn a_row_by_an_ungranted_key_is_not_taken() {
     }
 }
 
+/// What Verify's Level 1 rests on: the very blob the row names, with the standing the
+/// store reads.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn this_builds_manifest_is_handed_over_as_the_store_reads_it() {
+    use ciris_verify_core::edition2::build_manifest::{encode, BinaryManifest, FunctionLeaf};
+    let w = world().await;
+    grant_pipeline(&w).await;
+    let triple = ciris_server::own_build::build_target(TARGET).unwrap();
+    assert_eq!(ciris_server::own_build::held(&w.node, PROJECT, VERSION, triple).await, Ok(None));
+    let leaves = vec![FunctionLeaf { name: "f".into(), offset: 64, size: 16, hash: [7; 32] }];
+    let m = BinaryManifest::new(PROJECT, VERSION, triple, [9; 32], leaves, true, "test/1").expect("a manifest");
+    let blob = encode(&m).unwrap();
+    let hash: [u8; 32] = Sha256::digest(&blob).into();
+    let (row, _) = register_row(
+        &w,
+        &serde_json::json!({
+            "kind": "build_manifest", "project": PROJECT, "version": VERSION, "target": triple,
+            "manifest_hash": hex::encode(hash), "manifest_size": blob.len(),
+            "pipeline_key_id": w.pipeline_pen.iss, "cites": [],
+        }),
+    )
+    .await;
+    assert_eq!(put_blob(&w, &row, blob.clone()).await, StatusCode::OK);
+    let b = ciris_server::own_build::held(&w.node, PROJECT, VERSION, triple).await.unwrap().expect("held");
+    assert_eq!((b.manifest.as_str(), b.stands, b.row_id.as_deref()), (hex::encode(&blob).as_str(), true, Some(row.hex().as_str())), "{b:?}");
+    let read = b.read();
+    assert!(read.stands && read.refused.is_none() && read.running.is_some(), "Verify reads it: {read:?}");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_tree_without_its_approval_waits_and_compares_nothing() {
     let w = world().await;

@@ -1,16 +1,21 @@
 # Register the file manifest of each released ciris-server wheel on the registry nodes (CIRISServer#1091), so a node
-# can show its own files against its build's record. Started by hand from main; it sends nothing unless `send` is
-# ticked. tools/release/register_builds.py says what it refuses and why (a node before 0.7.6, a version and target a
+# can show its own files against its build's record. A release's tag starts it (publish-pypi.yml) and sends. Started by
+# hand from main it sends nothing unless `send` is ticked. tools/release/register_builds.py says what it refuses and why (a node before 0.7.6, a version and target a
 # node already holds with another blob, a draft naming another trust root or acceptance).
 #
 # Two jobs, so the key never sits beside code from a wheel: `stage` (no key) takes the RELEASED wheels from PyPI,
 # checks each against PyPI's sha256 and makes one manifest blob per wheel; `register` (the key's environment, which
-# the owner approves on every run, dry runs included) signs and sends those blobs as data. Same design as the Agent's.
+# admits main and release tags alone) signs and sends those blobs as data. Same design as the Agent's.
 name: Register builds
-# The page the owner approves on shows neither the inputs nor whether `send` was ticked. The mode comes first, so that
+# The list of runs shows neither the inputs nor whether `send` was ticked. The mode comes first, so that
 # nothing typed into `versions` can pass for it.
 run-name: "${{ inputs.send && 'SEND' || 'DRY RUN' }}: register ciris-server ${{ inputs.versions }}"
 on:
+  # By itself in the run of a release's tag, when its wheels are on PyPI (publish-pypi.yml; the owner, 2027-01-01).
+  workflow_call:
+    inputs:
+      versions: {type: string, required: true}
+      send: {type: boolean, default: false}
   workflow_dispatch:
     inputs:
       versions:
@@ -23,11 +28,11 @@ on:
 permissions: {contents: read}
 concurrency: {group: register-builds, cancel-in-progress: false}
 jobs:
-  # No key. Downloads the released wheels and reads them as data; prints what the owner approves the next job on.
+  # No key. Downloads the released wheels and reads them as data; prints what the next job registers.
   stage:
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    if: github.repository == 'CIRISAI/CIRISServer' && github.ref == 'refs/heads/main'
+    if: github.repository == 'CIRISAI/CIRISServer' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
     steps:
       - uses: actions/checkout@v5
         with: {persist-credentials: false}
@@ -66,7 +71,8 @@ jobs:
     needs: stage
     runs-on: ubuntu-latest
     timeout-minutes: 60
-    # The pipeline key is in this environment only. It admits the main branch, and every run waits for the owner.
+    # The pipeline key is in this environment only. It admits the main branch and the tags of releases (`v*`), and asks
+    # nobody: a tag is the owner's yes (2027-01-01).
     environment: build-registry
     steps:
       - uses: actions/checkout@v5

@@ -275,6 +275,35 @@ pub fn enter_background(deadline: Duration) -> BackgroundReport {
     report
 }
 
+/// The devices that were woken for a message of this one and did not say yet that
+/// they have it, and until when each is waited for (CIRISServer#1182).
+static OWED: std::sync::Mutex<std::collections::BTreeMap<String, Instant>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+fn owed() -> std::sync::MutexGuard<'static, std::collections::BTreeMap<String, Instant>> {
+    OWED.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// `node` is being woken and will come for a message: wait for it, at most `so_long`.
+pub(crate) fn owes(node: &str, so_long: Duration) {
+    owed().insert(node.to_owned(), Instant::now() + so_long);
+}
+
+/// `node` has it, or will not come.
+pub(crate) fn has_it(node: &str) {
+    owed().remove(node);
+}
+
+/// How long the app should let this node run before [`enter_background`]: a device
+/// that was woken for a message may still come for it. Zero: it may sleep now.
+/// Shrinks to zero by itself; ask again every second or so, as it may be over sooner.
+#[must_use]
+pub fn stay_awake_for() -> Duration {
+    let now = Instant::now();
+    let mut o = owed();
+    o.retain(|_, until| *until > now);
+    o.values().max().map_or(Duration::ZERO, |until| until.saturating_duration_since(now))
+}
+
 /// When this node last came back from the background (ms); 0: never.
 static BACK_SINCE_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 

@@ -140,6 +140,8 @@ impl PenSource {
 
 /// How often a node re-dials the contacts it holds no link to.
 pub const CONTACT_REDIAL_EVERY: Duration = Duration::from_secs(60);
+/// How often a phone that wants to be woken looks for a new link.
+const LINKS_LOOKED_AT_EVERY: Duration = Duration::from_secs(2);
 /// How long one re-dial may wait on edge's named waits.
 pub const CONTACT_REDIAL_WAIT: Duration = Duration::from_secs(15);
 
@@ -297,6 +299,18 @@ async fn run(host: RoomsHost, pens: PenSource, mut stop: watch::Receiver<bool>) 
     tokio::spawn(host.clone().texts_loop(stop.clone()));
     // Names, between two passes (0.7.9).
     tokio::spawn(host.clone().names_loop(stop.clone()));
+    // Whoever this device gets a link to is told how to wake it.
+    {
+        let (host, mut stop) = (host.clone(), stop.clone());
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    () = tokio::time::sleep(LINKS_LOOKED_AT_EVERY) => host.upkeep_on_a_new_link().await,
+                    s = stop.changed() => if s.is_err() || *stop.borrow() { break },
+                }
+            }
+        });
+    }
     let mut delay = MIN_POLL;
     // When the last pass ENDED (a read's wake never brings one sooner than
     // MIN_POLL after it; counted from its start, a pass longer than MIN_POLL

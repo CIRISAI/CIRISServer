@@ -30,10 +30,8 @@
 //!
 //! The reads are the 0.5 calls, unchanged in v62: `GraphService::{count_nodes,
 //! count_nodes_by_type, query_nodes, get_node, get_edges_for_node}` on
-//! `ciris_persist::graph::sqlite::SqliteGraphBackend` (over the Engine's SQLite
-//! connection) or on the Engine's `PostgresBackend` (which implements
-//! `GraphService` itself; 0.5 answered 503 on postgres). Every v62 read takes a
-//! scope (AV-47), so an unscoped read fans out over the four scopes.
+//! `Engine::graph`, whatever store is behind it. Every read takes a scope
+//! (AV-47), so an unscoped read fans out over the four scopes.
 //!
 //! `GraphNode.consent_stream` and `expires_at` are `null` (no per-row consent
 //! object or TTL in the graph schema), as in 0.5.
@@ -72,50 +70,23 @@ pub const PATH_NODE: &str = "/v1/memory/{node_id}";
 /// See [`PATH_STATS`].
 pub const PATH_NODE_REST: &str = "/v1/memory/{node_id}/{*rest}";
 
-/// The graph reads of whichever backend this Engine has.
+/// The graph reads of this Engine (`Engine::graph`, persist 64).
 #[derive(Clone)]
-enum Graph {
-    Sqlite(Arc<ciris_persist::graph::sqlite::SqliteGraphBackend>),
-    // persist's `postgres` feature is on only for Linux (Cargo.toml).
-    #[cfg(target_os = "linux")]
-    Postgres(Arc<ciris_persist::store::PostgresBackend>),
-}
+struct Graph(ciris_persist::engine::host_doors::EngineGraph);
 
 type GResult<T> = Result<T, ciris_persist::graph::Error>;
 
 impl Graph {
-    fn of(engine: &Engine) -> Option<Self> {
-        #[cfg(target_os = "linux")]
-        if let Some(pg) = engine.postgres_backend() {
-            return Some(Self::Postgres(Arc::clone(pg)));
-        }
-        engine
-            .sqlite_backend()
-            .map(|sq| Self::Sqlite(Arc::new(ciris_persist::graph::sqlite::SqliteGraphBackend::new(sq.conn_handle()))))
-    }
-
     async fn count_nodes(&self, f: NodeFilter) -> GResult<u64> {
-        match self {
-            Self::Sqlite(g) => g.count_nodes(f).await,
-            #[cfg(target_os = "linux")]
-            Self::Postgres(g) => g.count_nodes(f).await,
-        }
+        self.0.count_nodes(f).await
     }
 
     async fn count_nodes_by_type(&self, s: GraphScope) -> GResult<HashMap<String, u64>> {
-        match self {
-            Self::Sqlite(g) => g.count_nodes_by_type(s).await,
-            #[cfg(target_os = "linux")]
-            Self::Postgres(g) => g.count_nodes_by_type(s).await,
-        }
+        self.0.count_nodes_by_type(s).await
     }
 
     async fn query_nodes(&self, f: NodeFilter, limit: i64) -> GResult<NodeListPage> {
-        match self {
-            Self::Sqlite(g) => g.query_nodes(f, None, limit).await,
-            #[cfg(target_os = "linux")]
-            Self::Postgres(g) => g.query_nodes(f, None, limit).await,
-        }
+        self.0.query_nodes(f, None, limit).await
     }
 
     /// [`Self::query_nodes`] from a cursor: the next page of a read.
@@ -125,33 +96,21 @@ impl Graph {
         cursor: Option<ciris_persist::graph::types::ListCursor>,
         limit: i64,
     ) -> GResult<NodeListPage> {
-        match self {
-            Self::Sqlite(g) => g.query_nodes(f, cursor, limit).await,
-            #[cfg(target_os = "linux")]
-            Self::Postgres(g) => g.query_nodes(f, cursor, limit).await,
-        }
+        self.0.query_nodes(f, cursor, limit).await
     }
 
     async fn get_node(&self, id: &str, s: GraphScope) -> GResult<Option<GraphNode>> {
-        match self {
-            Self::Sqlite(g) => g.get_node(id, s).await,
-            #[cfg(target_os = "linux")]
-            Self::Postgres(g) => g.get_node(id, s).await,
-        }
+        self.0.get_node(id, s).await
     }
 
     async fn edges(&self, id: &str, s: GraphScope) -> GResult<Vec<GraphEdge>> {
-        match self {
-            Self::Sqlite(g) => g.get_edges_for_node(id, s, EdgeDirection::Both, None).await,
-            #[cfg(target_os = "linux")]
-            Self::Postgres(g) => g.get_edges_for_node(id, s, EdgeDirection::Both, None).await,
-        }
+        self.0.get_edges_for_node(id, s, EdgeDirection::Both, None).await
     }
 }
 
 #[derive(Clone)]
 struct MemState {
-    graph: Option<Graph>,
+    graph: Graph,
     /// The folded brain's upstream (writes, the agent's renderer), if any.
     brain: Option<String>,
 }
@@ -279,12 +238,6 @@ fn ok(v: impl Serialize) -> Response {
     (StatusCode::OK, Json(serde_json::json!({ "data": v }))).into_response()
 }
 
-fn graph(st: &MemState) -> Result<&Graph, Response> {
-    st.graph
-        .as_ref()
-        .ok_or_else(|| refuse(StatusCode::NOT_IMPLEMENTED, "memory.no_graph_backend", "This device's store has no memory graph to read.", ""))
-}
-
 fn unreadable(e: impl std::fmt::Display) -> Response {
     refuse(StatusCode::SERVICE_UNAVAILABLE, "memory.graph_unreadable", "The memory graph could not be read.", &e.to_string())
 }
@@ -321,10 +274,7 @@ struct QueryBody {
 // ── Handlers ─────────────────────────────────────────────────────────────────
 
 async fn get_stats(State(st): State<MemState>) -> Response {
-    let g = match graph(&st) {
-        Ok(g) => g,
-        Err(r) => return r,
-    };
+    let g = &st.graph;
     let cutoff = Utc::now() - chrono::Duration::hours(24);
     let mut total = 0u64;
     let mut by_type: HashMap<String, u64> = HashMap::new();
@@ -372,10 +322,7 @@ async fn get_stats(State(st): State<MemState>) -> Response {
 }
 
 async fn get_timeline(State(st): State<MemState>, Query(p): Query<TimelineParams>) -> Response {
-    let g = match graph(&st) {
-        Ok(g) => g,
-        Err(r) => return r,
-    };
+    let g = &st.graph;
     let hours = p.hours.unwrap_or(24).max(1);
     let include_edges = p.include_edges.unwrap_or(false);
     // Left out unless asked for, as in the assistant's own route: the app's
@@ -484,10 +431,7 @@ async fn get_timeline(State(st): State<MemState>, Query(p): Query<TimelineParams
 
 /// The node `id` in the first scope that holds it.
 async fn node_by_id(st: &MemState, id: &str) -> Response {
-    let g = match graph(st) {
-        Ok(g) => g,
-        Err(r) => return r,
-    };
+    let g = &st.graph;
     for scope in ALL_SCOPES {
         match g.get_node(id, scope).await {
             Ok(Some(n)) => return ok(wire_node(n)),
@@ -500,10 +444,7 @@ async fn node_by_id(st: &MemState, id: &str) -> Response {
 
 /// Every edge of `id`, both directions, every scope.
 async fn edges_of(st: &MemState, id: &str) -> Response {
-    let g = match graph(st) {
-        Ok(g) => g,
-        Err(r) => return r,
-    };
+    let g = &st.graph;
     let mut out = Vec::new();
     let mut seen = HashSet::new();
     for scope in ALL_SCOPES {
@@ -557,10 +498,7 @@ async fn get_node_rest(
 
 /// `POST /v1/memory/query` on a node with no brain: the 0.5 read, natively.
 async fn query_memory(st: &MemState, body: QueryBody) -> Response {
-    let g = match graph(st) {
-        Ok(g) => g,
-        Err(r) => return r,
-    };
+    let g = &st.graph;
     if let Some(id) = body.node_id.as_deref() {
         for scope in ALL_SCOPES {
             match g.get_node(id, scope).await {
@@ -658,10 +596,7 @@ async fn write_without_brain(
 /// brain does its own auth), and are refused otherwise; `POST
 /// /v1/memory/query` is then served natively (operator-gated).
 pub fn router(engine: Arc<Engine>, brain: Option<String>) -> Router {
-    let graph = Graph::of(&engine);
-    if graph.is_none() {
-        tracing::warn!("memory reads: this Engine has neither a SQLite nor a PostgreSQL backend");
-    }
+    let graph = Graph(engine.graph());
     let st = MemState { graph, brain: brain.clone() };
     let gate = axum::middleware::from_fn_with_state(Arc::clone(&engine), crate::auth::operator_gate::require_operator);
     let reads = Router::new()

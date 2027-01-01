@@ -148,7 +148,6 @@ async fn a_phone_that_sleeps_hears_that_a_device_is_taken_off() {
     let reach = json!({ "platform": "fcm", "token": "token-of-the-phone", "p256dh": p256dh, "auth": auth });
     let (_, now) = p.get(SETTINGS).await;
     let mut s = now["settings"].clone();
-    s["push"]["on"] = json!(true);
     s["messages"]["mode"] = json!("off");
     put(&p, SETTINGS, s).await;
     let ready = until(120, || async {

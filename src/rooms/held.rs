@@ -55,7 +55,7 @@ pub(super) fn next_repeat(e: &Outgoing, left_s: u64) -> Option<Duration> {
         ("answer", 2) if e.yes => LATER_REPEAT,
         // This person's rows for a contact they added; no room is named.
         ("rows", 0) if e.room.is_empty() => FIRST_REPEAT,
-        // Kept for days on purpose.
+        // Kept for days on purpose (a leave; how to wake a device).
         (_, 0) if left_s > MAIL_NODE_KEEPS.as_secs() => FIRST_REPEAT,
         (_, _) if left_s > MAIL_NODE_KEEPS.as_secs() => MAIL_NODE_KEEPS,
         _ => return None,

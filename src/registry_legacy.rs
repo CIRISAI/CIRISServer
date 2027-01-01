@@ -112,8 +112,8 @@
 //! `CIRIS_LEGACY_SET_HOLD_SECS` overrides the hold, in seconds, read once:
 //! for tests, and for an operator who must show a complete set sooner (`0`
 //! turns the clock off; completeness still applies). Default 3600.
+use crate::own_facts::kept::{Kept, ALL, ARRIVALS};
 use std::collections::BTreeMap;
-use std::path::{Path as FsPath, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -193,9 +193,6 @@ pub const LEGACY_SET_HOLD_DEFAULT: Duration = Duration::from_secs(3600);
 /// The environment override of [`LEGACY_SET_HOLD_DEFAULT`], in seconds.
 pub const LEGACY_SET_HOLD_ENV: &str = "CIRIS_LEGACY_SET_HOLD_SECS";
 
-/// The arrivals file, under the node's data directory.
-pub const ARRIVALS_FILE: &str = "registry_arrivals.json";
-
 /// An arrival older than this is forgotten: the hold passed long ago.
 const ARRIVALS_KEPT_FOR: Duration = Duration::from_secs(30 * 86_400);
 
@@ -231,7 +228,7 @@ pub fn wall_clock() -> Clock {
 
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 struct ArrivalRecord {
-    /// The file's format.
+    /// The record's format.
     #[serde(default)]
     format: u32,
     /// A start at which no record could be read: every version without an
@@ -257,45 +254,40 @@ struct ArrivalState {
 }
 
 /// **When a build row or a build blob of each version last arrived here**
-/// (module header, "the clock"). Owned by the registry's router; kept in
-/// [`ARRIVALS_FILE`] so a restart does not forget what it was hiding.
+/// (module header, "the clock"). Owned by the registry's router; kept with
+/// this node's own facts so a restart does not forget what it was hiding.
 pub struct Arrivals {
-    path: Option<PathBuf>,
+    kept: Option<Kept>,
     clock: Clock,
     hold: Duration,
     state: Mutex<ArrivalState>,
 }
 
 impl Arrivals {
-    /// Open the record under `data_dir` (`None`: kept in memory only, for a
-    /// router with no home, as in tests), stamped with `clock`.
+    /// Open the record in `kept` (`None`: in memory only, for a router with no
+    /// store, as in tests), stamped with `clock`.
     ///
     /// A record that is missing or does not read fails closed: every version
     /// counts as arrived now.
     #[must_use]
-    pub fn open(data_dir: Option<&FsPath>, clock: Clock) -> Arc<Self> {
-        Self::open_with_hold(data_dir, clock, legacy_set_hold())
+    pub fn open(kept: Option<Kept>, clock: Clock) -> Arc<Self> {
+        Self::open_with_hold(kept, clock, legacy_set_hold())
     }
 
-    fn open_with_hold(data_dir: Option<&FsPath>, clock: Clock, hold: Duration) -> Arc<Self> {
-        let path = data_dir.map(|d| d.join(ARRIVALS_FILE));
+    fn open_with_hold(kept: Option<Kept>, clock: Clock, hold: Duration) -> Arc<Self> {
         let now = clock();
-        let read = path.as_deref().map(|p| std::fs::read(p).map_err(|e| e.to_string()).and_then(|b| {
-            serde_json::from_slice::<ArrivalRecord>(&b).map_err(|e| e.to_string())
-        }));
+        let read = kept.as_ref().map(|k| k.get::<ArrivalRecord>(ARRIVALS, ALL));
         let mut state = ArrivalState::default();
         let mut write_now = false;
         match read {
-            Some(Ok(rec)) => {
+            Some(Some(rec)) => {
                 state.floor_ms = rec.floor_ms;
                 for e in rec.arrivals {
                     state.last.insert((e.project, e.version), e.last_arrival_ms);
                 }
             }
-            Some(Err(why)) => {
+            Some(None) => {
                 tracing::warn!(
-                    file = %path.as_deref().map(|p| p.display().to_string()).unwrap_or_default(),
-                    why = %why,
                     hold_secs = hold.as_secs(),
                     "builds: no record of when build rows arrived could be read; every version held here counts as arrived at this start, and the old build paths show none of them until the hold has passed"
                 );
@@ -305,7 +297,7 @@ impl Arrivals {
             // No home: nothing was hidden by an earlier run of this router.
             None => {}
         }
-        let me = Arc::new(Self { path, clock, hold, state: Mutex::new(state) });
+        let me = Arc::new(Self { kept, clock, hold, state: Mutex::new(state) });
         {
             let mut st = me.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             Self::forget_old(&mut st, now);
@@ -359,27 +351,14 @@ impl Arrivals {
         visible_to_old_clients(self.last_arrival(project, version), self.now(), self.hold)
     }
 
-    /// Write the record: a temp file beside it, then a rename over it.
     fn write(&self, st: &ArrivalState) {
-        let Some(path) = self.path.as_deref() else { return };
-        let rec = ArrivalRecord {
-            format: 1,
-            floor_ms: st.floor_ms,
-            arrivals: st
-                .last
-                .iter()
-                .map(|((project, version), at)| ArrivalEntry { project: project.clone(), version: version.clone(), last_arrival_ms: *at })
-                .collect(),
-        };
-        let tmp = path.with_extension("json.tmp");
-        let done = serde_json::to_vec_pretty(&rec)
-            .map_err(|e| e.to_string())
-            .and_then(|bytes| std::fs::write(&tmp, bytes).map_err(|e| e.to_string()))
-            .and_then(|()| std::fs::rename(&tmp, path).map_err(|e| e.to_string()));
-        if let Err(why) = done {
-            // Kept in memory; a restart then reads no record and fails closed.
-            tracing::warn!(file = %path.display(), why = %why, "builds: the record of build arrivals was not written");
-        }
+        let Some(kept) = &self.kept else { return };
+        let arrivals = st
+            .last
+            .iter()
+            .map(|((project, version), at)| ArrivalEntry { project: project.clone(), version: version.clone(), last_arrival_ms: *at })
+            .collect();
+        kept.put(ARRIVALS, ALL, &ArrivalRecord { format: 1, floor_ms: st.floor_ms, arrivals });
     }
 }
 
@@ -892,27 +871,25 @@ mod tests {
         assert_eq!(LEGACY_SET_HOLD_DEFAULT, Duration::from_secs(3600));
     }
 
-    /// The arrivals record: kept across a reopen; fails closed when the file
+    /// The arrivals record: kept across a reopen; fails closed when it
     /// is missing or does not read; forgets what is older than it keeps.
     #[test]
-    fn the_arrivals_record_survives_a_reopen_and_fails_closed_without_its_file() {
+    fn the_arrivals_record_survives_a_reopen_and_fails_closed_without_one() {
         use std::sync::atomic::{AtomicU64, Ordering};
-        let dir = std::env::temp_dir().join(format!("ciris-arrivals-{}-{}", std::process::id(), line!()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let kept = Kept::default();
         let t = Arc::new(AtomicU64::new(1_800_000_000_000));
         let clock = |t: &Arc<AtomicU64>| -> Clock {
             let t = Arc::clone(t);
             Arc::new(move || t.load(Ordering::SeqCst))
         };
         let hold = Duration::from_secs(3600);
-        let file = dir.join(ARRIVALS_FILE);
 
-        // A first start with no file: it fails closed (a floor at the start),
-        // and writes the file so the floor is kept.
-        let a = Arrivals::open_with_hold(Some(&dir), clock(&t), hold);
-        assert_eq!(a.last_arrival("p", "1"), Some(1_800_000_000_000), "no file: every version counts as arrived at the start");
+        // A first start with no record: it fails closed (a floor at the start),
+        // and writes one so the floor is kept.
+        let a = Arrivals::open_with_hold(Some(kept.clone()), clock(&t), hold);
+        assert_eq!(a.last_arrival("p", "1"), Some(1_800_000_000_000), "no record: every version counts as arrived at the start");
         assert!(!a.past_the_hold("p", "1"));
-        assert!(file.exists(), "the floor is written");
+        assert!(kept.get::<ArrivalRecord>(ARRIVALS, ALL).is_some(), "the floor is written");
         t.fetch_add(3_600_000, Ordering::SeqCst);
         assert!(a.past_the_hold("p", "1"), "the hold after that start");
 
@@ -920,26 +897,26 @@ mod tests {
         a.record("p", "2");
         let at = t.load(Ordering::SeqCst);
         t.fetch_add(60_000, Ordering::SeqCst);
-        let b = Arrivals::open_with_hold(Some(&dir), clock(&t), hold);
+        let b = Arrivals::open_with_hold(Some(kept.clone()), clock(&t), hold);
         assert_eq!(b.last_arrival("p", "2"), Some(at), "the arrival is read back");
         assert!(!b.past_the_hold("p", "2"));
         assert!(b.past_the_hold("p", "1"), "the version with no arrival of its own keeps the first start's floor");
 
-        // The file lost: every version counts as arrived at THIS start.
-        std::fs::remove_file(&file).unwrap();
-        let c = Arrivals::open_with_hold(Some(&dir), clock(&t), hold);
+        // The record lost: every version counts as arrived at THIS start.
+        kept.delete(ARRIVALS, ALL);
+        let c = Arrivals::open_with_hold(Some(kept.clone()), clock(&t), hold);
         assert_eq!(c.last_arrival("p", "1"), Some(t.load(Ordering::SeqCst)));
         assert!(!c.past_the_hold("p", "1") && !c.past_the_hold("p", "2"));
-        // A file that does not read: the same.
-        std::fs::write(&file, b"not json").unwrap();
-        let d = Arrivals::open_with_hold(Some(&dir), clock(&t), hold);
+        // A record that does not read: the same.
+        kept.put(ARRIVALS, ALL, &"no record");
+        let d = Arrivals::open_with_hold(Some(kept.clone()), clock(&t), hold);
         assert!(!d.past_the_hold("p", "1"));
-        assert!(serde_json::from_slice::<ArrivalRecord>(&std::fs::read(&file).unwrap()).is_ok(), "rewritten whole");
+        assert!(kept.get::<ArrivalRecord>(ARRIVALS, ALL).is_some(), "rewritten whole");
 
         // Thirty days on, the entries and the floor are forgotten: long ago.
         d.record("p", "3");
         t.fetch_add(31 * 86_400_000, Ordering::SeqCst);
-        let e = Arrivals::open_with_hold(Some(&dir), clock(&t), hold);
+        let e = Arrivals::open_with_hold(Some(kept.clone()), clock(&t), hold);
         assert_eq!(e.last_arrival("p", "3"), None);
         assert_eq!(e.last_arrival("p", "never-seen"), None);
         assert!(e.past_the_hold("p", "3"));
@@ -949,7 +926,6 @@ mod tests {
         assert_eq!(m.last_arrival("p", "1"), None);
         m.record("p", "1");
         assert!(!m.past_the_hold("p", "1"));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

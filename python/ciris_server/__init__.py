@@ -159,6 +159,7 @@ __all__ = [
     "sign_object",
     "verify_object",
     "enter_background",
+    "stay_awake_secs",
     "enter_foreground",
     "lifecycle_phase",
     "calls_joined",

@@ -19,6 +19,8 @@ use serde_json::{json, Value};
 
 const SETTINGS: &str = "/v1/self/notifications";
 const PUSH: &str = "/v1/self/notifications/push";
+const WOKEN: &str = "/v1/self/notifications/woken";
+const WAITING: &str = "/v1/self/notifications/waiting";
 
 fn addresses<const N: usize>() -> [SocketAddr; N] {
     // Held together, so no two are the same.
@@ -92,8 +94,63 @@ async fn known_to_each_other(a: &rooms_support::Node, b: &rooms_support::Node) {
     assert!(linked.is_some(), "{} and {} did not link", a.name, b.name);
 }
 
+static ONE_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Whoever had no link to the phone while it was open can wake it all the same: it
+/// was written to (2027-01-01, a phone that was open for 70 seconds).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_phone_is_woken_by_somebody_it_wrote_to() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let [gl, al, bl] = addresses::<3>();
+    let g = rooms_support::node("gatel", 0x35, Some((gl, Vec::new()))).await;
+    let a = rooms_support::node("adal", 0x36, Some((al, vec![gl]))).await;
+    let b = rooms_support::node("phonel", 0x37, Some((bl, vec![gl, al]))).await;
+    let sent = Arc::new(Recorder::default());
+    let gateway = Gateway::new(None, Limits { messages_gap_ms: 0, ..Limits::default() }, Arc::clone(&sent) as Arc<dyn Sender>);
+    wake::install(g.mesh.as_ref().unwrap(), Arc::clone(&gateway)).await;
+    ears(&a).await;
+    ears(&b).await;
+    for (x, y) in [(&a, &g), (&b, &g), (&a, &b)] {
+        known_to_each_other(x, y).await;
+    }
+    for n in [&g, &a, &b] {
+        ciris_server::auth::ownership::promote_owner_binding_to_federation(&n.engine, n.pen.signer(), &n.node_key).await.expect("announce");
+    }
+    b.rooms.gateways_for_tests(vec![g.node_key.clone()]);
+    b.rooms.letters_only_for_tests();
+    let (_, k) = b.get("/v1/self/device-rows").await;
+    let (st, chat) = a.post("/v1/chat", json!({ "key_id": b.person, "introduction": k["rows_hex"] })).await;
+    assert_eq!(st.as_u16(), 200, "{chat}");
+    let room = chat["community_id"].as_str().unwrap().to_owned();
+    let invited = rooms_support::until(90, || async {
+        let (_, v) = b.get("/v1/self/invites").await;
+        v["invites"].as_array().is_some_and(|l| !l.is_empty()).then_some(())
+    })
+    .await;
+    assert!(invited.is_some(), "the phone never held the invitation");
+    assert_eq!(b.post("/v1/chat", json!({ "key_id": a.person })).await.0.as_u16(), 200);
+    let reach = json!({ "platform": "fcm", "token": "token-of-the-phone" });
+    let told = rooms_support::until(150, || async {
+        let _ = a.rooms.read_mail(&a.pen).await;
+        let _ = b.rooms.read_mail(&b.pen).await;
+        let v = put(&b, PUSH, reach.clone()).await;
+        (v["state"] == "registered" && v["devices"] == 1 && v["devices_told"] == 1).then_some(())
+    })
+    .await;
+    assert!(told.is_some(), "the letter did not arrive: {}", b.get(PUSH).await.1);
+    // Delivered; whoever it is for reads it with their mail.
+    let _ = a.rooms.read_mail(&a.pen).await;
+    b.mesh.as_ref().unwrap().shutdown(Duration::from_secs(5)).await;
+    tokio::time::sleep(Duration::from_secs(16)).await;
+    let (st, v) = a.post(&format!("/v1/chat/{room}/messages"), json!({ "body": "are you there?" })).await;
+    assert_eq!(st.as_u16(), 200, "{v}");
+    let (to, push) = sent.nth(0).await.expect("the phone was not woken");
+    assert_eq!((to.as_str(), push.loud), ("token-of-the-phone", true));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_phone_that_sleeps_is_woken_by_those_it_allows() {
+    let _one = ONE_AT_A_TIME.lock().await;
     let _ = tracing_subscriber::fmt().with_env_filter(tracing_subscriber::EnvFilter::from_default_env()).with_test_writer().try_init();
     let [gl, al, bl] = addresses::<3>();
     let g = rooms_support::node("gate", 0x31, Some((gl, Vec::new()))).await;
@@ -116,8 +173,11 @@ async fn a_phone_that_sleeps_is_woken_by_those_it_allows() {
     let key = p256::SecretKey::from_slice(&[0x21; 32]).unwrap();
     let (p256dh, auth) = (b64(key.public_key().to_encoded_point(false).as_bytes()), b64(&[7; 16]));
     let reach = json!({ "platform": "fcm", "token": "token-of-the-phone", "p256dh": p256dh, "auth": auth });
-    assert_eq!(put(&b, PUSH, reach.clone()).await["state"], json!("off"), "nobody asked for it");
-    set(&b, |s| s["push"]["on"] = json!(true)).await;
+    assert_eq!(b.get(PUSH).await.1["state"], json!("no_token"), "the app has handed over nothing");
+    // One switch: off is off for the closed device too, whatever the second says.
+    set(&b, |s| (s["on"], s["push"]["on"]) = (json!(false), json!(true))).await;
+    assert_eq!(put(&b, PUSH, reach.clone()).await["state"], json!("off"));
+    set(&b, |s| (s["on"], s["push"]["on"]) = (json!(true), json!(false))).await;
     let v = put(&b, PUSH, reach.clone()).await;
     assert_eq!(v["state"], json!("not_announced"), "{v}");
     assert!(!v.to_string().contains("token-of-the-phone"), "the token is not told back: {v}");
@@ -215,6 +275,17 @@ async fn a_phone_that_sleeps_is_woken_by_those_it_allows() {
     let said = open(&push);
     assert_eq!((&said["kind"], &said["handle"]), (&json!("message"), &mine["handle"]), "{said}");
     assert_eq!(said.as_object().unwrap().len(), 4, "who and what for, and no more: {said}");
+    // Ada's device waits for the phone to come for it, and the phone's app can show
+    // that something is on its way, and from whom (CIRISServer#1182).
+    let woken_at = std::time::Instant::now();
+    let stay = ciris_server::node_lifecycle::stay_awake_for();
+    assert!(stay > Duration::from_secs(20) && stay <= Duration::from_secs(60), "{stay:?}");
+    let (st, v) = b.post(WOKEN, json!({ "kind": "message", "handle": mine["handle"] })).await;
+    assert_eq!(st.as_u16(), 200, "{v}");
+    let w = &v["waiting"][0];
+    assert_eq!((&w["person"], &w["room"], &w["state"]), (&json!(a.person), &json!(room), &json!("fetching")), "{v}");
+    let (st, v) = b.post(WOKEN, json!({ "kind": "a cake" })).await;
+    assert_eq!((st.as_u16(), &v["reason_id"]), (400, &json!("notifications.not_a_wake")), "{v}");
     let began = std::time::Instant::now();
     let (st, v) = a.post(&format!("/v1/chat/{room}/call"), json!({ "video": false, "relay": false, "alert": "ring" })).await;
     assert_eq!(st.as_u16(), 200, "{v}");
@@ -229,6 +300,17 @@ async fn a_phone_that_sleeps_is_woken_by_those_it_allows() {
     ears(&b).await;
     b.rooms.gateways_for_tests(vec![g.node_key.clone()]);
     known_to_each_other(&b, &g).await;
+    // It is here: nothing waits any more, and Ada's device may sleep.
+    let here = rooms_support::until(90, || async {
+        let (_, v) = b.get(WAITING).await;
+        (v["waiting"] == json!([]) && ciris_server::node_lifecycle::stay_awake_for().is_zero()).then_some(())
+    })
+    .await;
+    let (_, chat) = b.get(&format!("/v1/chat/{room}/messages")).await;
+    assert!(here.is_some(), "still waiting: {} {chat}", b.get(WAITING).await.1);
+    assert!(chat.to_string().contains("the secret word is plum"), "{chat}");
+    // Past its minute Ada's device would sleep in any case, and this would prove nothing.
+    println!("step 5: what the phone was woken for is here, and both know, after {:?} (said by the phone: {})", woken_at.elapsed(), woken_at.elapsed() < stay);
     let them = a.person.clone();
     set(&b, |s| s["people"][&them] = json!({ "messages": { "mode": "off" } })).await;
     let off = rooms_support::until(60, || async {

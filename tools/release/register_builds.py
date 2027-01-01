@@ -87,6 +87,12 @@ KEY_PREFIX = "urn:ietf:params:oauth:ckt:sha-256:"
 MARKER = re.compile(rb"ciris-self-manifest-target=([A-Za-z0-9._-]{1,64});")
 #: Platform tags of wheels no record is made for (the app stores repackage them).
 PHONES = ("android", "ios")
+ANDROID_ABIS = {
+    "aarch64-linux-android": "android-arm64-v8a",
+    "armv7-linux-androideabi": "android-armeabi-v7a",
+    "x86_64-linux-android": "android-x86_64",
+}
+PYPI_TRIES, PYPI_WAIT_S = 10, 30
 #: The pipeline key the grant names (2026-12-22), after its `urn:…:sha-256:` prefix. Also shipped in the server as
 #: `self_manifest::PIPELINE_HINT`, whom a node asks about.
 PIPELINE_KEY = "ggFCZ2gKwZiTpH2VFO2ERpHrlSZQxj8Lk9yc17M6pP4"
@@ -200,15 +206,22 @@ def target_of(tree: Path) -> str:
 
 
 def binary_target(target: str) -> str:
-    """The binary manifest's target: the Rust triple the library was built for, the name Verify's runtime looks
-    itself up by (`registry::current_target`, `env!("TARGET")` off Android)."""
-    return target[len("wheel-") :]
+    """The binary manifest's target, as Verify's runtime names itself (`registry::current_target`) and the node asks
+    for it (`src/own_build.rs`): the Rust triple the library was built for, and on Android the name of the ABI."""
+    triple = target[len("wheel-") :]
+    return ANDROID_ABIS.get(triple, triple)
 
 
 def stage(version: str, out: Path) -> Dict[str, object]:
-    """Stage every desktop or server wheel of `version`: per wheel, a file-manifest record and a binary-manifest
-    record. A failure is recorded by wheel and kind, and the others go on."""
-    status, meta = _call(f"{PYPI}/{PROJECT}/{version}/json")
+    """Stage every wheel of `version` but iOS's: per wheel, a file-manifest record and a binary-manifest record (an
+    Android wheel has the second alone). A failure is recorded by wheel and kind, and the others go on."""
+    # In a tag's own run PyPI may not list what was sent a moment ago.
+    for left in range(PYPI_TRIES, 0, -1):
+        status, meta = _call(f"{PYPI}/{PROJECT}/{version}/json")
+        if status != 404 or left == 1:
+            break
+        print(f"PyPI does not list {PROJECT} {version} yet; asked again in {PYPI_WAIT_S} s")
+        time.sleep(PYPI_WAIT_S)
     if status != 200 or not isinstance(meta, dict):
         raise RegisterError(f"PyPI has no {PROJECT} {version} (answered {status})")
     (out / "blobs").mkdir(parents=True, exist_ok=True)
@@ -219,8 +232,9 @@ def stage(version: str, out: Path) -> Dict[str, object]:
         name = str(f.get("filename", ""))
         if f.get("packagetype") != "bdist_wheel":
             continue
-        if any(p in platform_tag(name) for p in PHONES):
-            print(f"{name}: a phone wheel, no record (the store repackages it)")
+        phone = next((p for p in PHONES if p in platform_tag(name)), None)
+        if phone == "ios":
+            print(f"{name}: no record (the store signs the library again and moves its code)")
             continue
         try:
             if wheel_version(name) != version:
@@ -247,6 +261,9 @@ def stage(version: str, out: Path) -> Dict[str, object]:
                 print(f"::error::{name}: {e}")
                 continue
             files = sum(1 for p in tree.rglob("*") if p.is_file())
+            # An app carries an Android wheel's library unchanged and its other files in another shape: the library
+            # alone is registered (CIRISServer#1181).
+            kinds = ("build_manifest",) if phone else ("file_manifest", "build_manifest")
             for kind, rec_target, make in (
                 ("file_manifest", target, lambda blob: _tool(
                     ["file-manifest", "--tree", str(tree), "--tree-include", *folders, "--project", PROJECT,
@@ -255,6 +272,8 @@ def stage(version: str, out: Path) -> Dict[str, object]:
                     ["generate-blob", "--binary", str(library_of(tree)), "--project", PROJECT, "--version", version,
                      "--target", binary_target(target), "--inline-functions", "--output", str(blob)])),  # fmt: skip
             ):
+                if kind not in kinds:
+                    continue
                 blob = out / "blobs" / f"{kind}.{rec_target}.blob"
                 try:
                     make(blob)

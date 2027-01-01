@@ -12,12 +12,15 @@
 //! under a test root with rcgen drives the whole verify → assert path. That
 //! the same chain passes is itself the gap the module docs name.
 
+mod rooms_support;
+
 use std::sync::Arc;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine as _;
+use ciris_server::own_facts::OwnFacts;
 use ciris_server::registry_integrity::{
     self as ri, IntegrityConfig, KeyStore, StoredAttestationKey,
 };
@@ -110,6 +113,13 @@ fn scratch_dir(tag: &str) -> std::path::PathBuf {
     let d = std::env::temp_dir().join(format!("ciris-registry-integrity-{tag}-{}-{}", std::process::id(), hex::encode(rand_8())));
     std::fs::create_dir_all(&d).unwrap();
     d
+}
+
+/// This node's own facts in a store under `dir`, as a start opens them.
+async fn facts(dir: &std::path::Path) -> Arc<OwnFacts> {
+    let dsn = format!("sqlite:///{}", dir.join("ciris.db").display());
+    let engine = ciris_persist::prelude::Engine::with_signer(rooms_support::signer_of(0x71, "qa-integrity-node"), &dsn).await.expect("engine");
+    OwnFacts::of(Arc::new(engine), dir)
 }
 
 fn rand_8() -> [u8; 8] {
@@ -244,7 +254,7 @@ fn assertion(dev: &DeviceKey, counter: u32, client_data: &[u8]) -> String {
 
 #[tokio::test]
 async fn nonces_decode_as_verify_reads_them() {
-    let app = ri::router_with(IntegrityConfig::unconfigured(), None);
+    let app = ri::router_with(IntegrityConfig::unconfigured(), KeyStore::in_memory());
     let (s, _, b) = call(&app, "GET", "/v1/integrity/nonce?context=test", None).await;
     assert_eq!(s, StatusCode::OK);
     let n: IntegrityNonce = serde_json::from_slice(&b).unwrap();
@@ -263,7 +273,7 @@ async fn nonces_decode_as_verify_reads_them() {
 
 #[tokio::test]
 async fn unconfigured_is_503_with_the_registry_envelope() {
-    let app = ri::router_with(IntegrityConfig::unconfigured(), None);
+    let app = ri::router_with(IntegrityConfig::unconfigured(), KeyStore::in_memory());
     let (s, _, b) = call(&app, "POST", "/v1/integrity/verify", Some(serde_json::json!({"integrity_token": "t", "nonce": "n"}))).await;
     assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE);
     let e = envelope(&b);
@@ -290,7 +300,7 @@ async fn unconfigured_is_503_with_the_registry_envelope() {
 
 #[tokio::test]
 async fn oversize_token_is_400_before_config() {
-    let app = ri::router_with(IntegrityConfig::unconfigured(), None);
+    let app = ri::router_with(IntegrityConfig::unconfigured(), KeyStore::in_memory());
     let big = "x".repeat(10_001);
     let (s, _, b) = call(&app, "POST", "/v1/integrity/verify", Some(serde_json::json!({"integrity_token": big, "nonce": "n"}))).await;
     assert_eq!(s, StatusCode::BAD_REQUEST);
@@ -299,7 +309,7 @@ async fn oversize_token_is_400_before_config() {
 
 #[tokio::test]
 async fn rate_limit_is_429_with_retry_after() {
-    let app = ri::router_with(IntegrityConfig::unconfigured(), None);
+    let app = ri::router_with(IntegrityConfig::unconfigured(), KeyStore::in_memory());
     for _ in 0..10 {
         let (s, _, _) = call(&app, "GET", "/v1/integrity/nonce", None).await;
         assert_eq!(s, StatusCode::OK);
@@ -339,7 +349,7 @@ fn play_verdict_decodes_as_verify_reads_it() {
 async fn play_verify_with_unknown_nonce_is_a_200_refusal() {
     let mut cfg = IntegrityConfig::unconfigured();
     cfg.service_account_json = Some("{}".into());
-    let app = ri::router_with(cfg, None);
+    let app = ri::router_with(cfg, KeyStore::in_memory());
     let (s, _, b) = call(&app, "POST", "/v1/integrity/verify", Some(serde_json::json!({"integrity_token": "t", "nonce": "never-issued"}))).await;
     assert_eq!(s, StatusCode::OK);
     let v: IntegrityVerifyResponse = serde_json::from_slice(&b).unwrap();
@@ -363,10 +373,9 @@ fn cbor_and_authenticator_data_decode() {
     assert!(ri::parse_attestation_cbor(b"\xa0").unwrap_err().contains("Missing fmt field"));
 }
 
-#[test]
-fn key_store_round_trips_and_counter_only_rises() {
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn key_store_round_trips_and_counter_only_rises() {
     let dir = scratch_dir("roundtrip");
-    let path = dir.join(ri::KEY_STORE_FILE);
     let k = StoredAttestationKey {
         key_id: "kid".into(),
         public_key: vec![4; 65],
@@ -376,25 +385,25 @@ fn key_store_round_trips_and_counter_only_rises() {
         created_at: 1_700_000_000,
     };
     {
-        let s = KeyStore::open(&path).unwrap();
-        s.put(&k).unwrap();
-        s.update_counter("kid", 7).unwrap();
-        s.update_counter("kid", 5).unwrap();
+        let s = KeyStore::of(facts(&dir).await);
+        s.put(&k).await.unwrap();
+        s.update_counter("kid", 7).await.unwrap();
+        s.update_counter("kid", 5).await.unwrap();
+        s.update_counter("nobody", 5).await.unwrap();
     }
-    let s = KeyStore::open(&path).unwrap();
-    let got = s.get("kid").unwrap().unwrap();
+    let s = KeyStore::of(facts(&dir).await);
+    let got = s.get("kid").await.unwrap().unwrap();
     assert_eq!(got.counter, 7);
     assert_eq!(StoredAttestationKey { counter: 3, ..got }, k);
-    assert!(s.get("other").unwrap().is_none());
+    assert!(s.get("other").await.unwrap().is_none() && s.get("nobody").await.unwrap().is_none());
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn app_attest_verify_then_assert_across_a_restart() {
     let dir = scratch_dir("restart");
-    let store_path = dir.join(ri::KEY_STORE_FILE);
     let dev = device_key();
     let key_id = ri::compute_key_id(&dev.public_key);
-    let app = ri::router_with(ios_config(), Some(store_path.clone()));
+    let app = ri::router_with(ios_config(), KeyStore::of(facts(&dir).await));
 
     let (_, _, b) = call(&app, "GET", "/v1/integrity/ios/nonce", None).await;
     let nonce: IntegrityNonce = serde_json::from_slice(&b).unwrap();
@@ -422,10 +431,10 @@ async fn app_attest_verify_then_assert_across_a_restart() {
     assert!(a.verified, "{:?}", a.error);
     assert_eq!(a.counter, Some(1));
 
-    // A node restart: a fresh router over the same file still knows the key
+    // A node restart: a fresh router over the same store still knows the key
     // and its counter.
     drop(app);
-    let app = ri::router_with(ios_config(), Some(store_path));
+    let app = ri::router_with(ios_config(), KeyStore::of(facts(&dir).await));
     let cd2 = b"client-data-2";
     let replay = serde_json::json!({"assertion": assertion(&dev, 1, cd2), "key_id": key_id, "client_data": B64.encode(cd2), "nonce": "n"});
     let (_, _, b) = call(&app, "POST", "/v1/integrity/ios/assert", Some(replay)).await;
@@ -453,7 +462,7 @@ async fn app_attest_verify_then_assert_across_a_restart() {
 
 #[tokio::test]
 async fn attestation_refusals() {
-    let app = ri::router_with(ios_config(), None);
+    let app = ri::router_with(ios_config(), KeyStore::in_memory());
     let dev = device_key();
     let key_id = ri::compute_key_id(&dev.public_key);
 
@@ -486,7 +495,7 @@ async fn a_chain_under_another_root_is_refused() {
     let mut cfg = ios_config();
     cfg.app_attest_root_der = ri::APPLE_APP_ATTESTATION_ROOT_CA_DER.to_vec();
     assert_eq!(IntegrityConfig::unconfigured().app_attest_root_der, ri::APPLE_APP_ATTESTATION_ROOT_CA_DER);
-    let app = ri::router_with(cfg, None);
+    let app = ri::router_with(cfg, KeyStore::in_memory());
     let dev = device_key();
     let key_id = ri::compute_key_id(&dev.public_key);
     let (_, _, b) = call(&app, "GET", "/v1/integrity/ios/nonce", None).await;
@@ -501,5 +510,5 @@ async fn a_chain_under_another_root_is_refused() {
 
 #[test]
 fn key_store_arc_router_builds() {
-    let _ = ri::router_with_store(ios_config(), Arc::new(KeyStore::in_memory().unwrap()));
+    let _ = ri::router_with(ios_config(), KeyStore::in_memory());
 }

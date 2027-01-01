@@ -48,13 +48,16 @@ document, an unknown field with 400 and its name. Owner's session, this device o
     "utc_offset_min": -360,
     "repeat_calls": true
   },
-  "push": { "on": false }
+  "push": { "on": true }
 }
 ```
 
 - `mode`: `sound` (rings, or makes its sound), `silent` (shown, no sound, no
   vibration), `off` (nothing shown outside the app; the chat still counts it).
-- `on`: notifications on this device at all. Off: `show` is false for everything.
+- `on`: notifications on this device at all, also while CIRIS is closed: one switch
+  (the owner, 2027-01-01). Off: `show` is false for everything, and nobody wakes it.
+  Whether a closed device is woken rests besides on the address its app handed over
+  (section 4). `push.on` always says the same as `on`.
 - A field left out takes the next more general value, at last `sound`,
   `default` and `true`; for `requests` the last is `silent`.
 - `mute` and `dnd.now`: not there is off; `until_ms` null is on until it is turned
@@ -117,6 +120,8 @@ sound. An app that finds no `tell` does what it does today.
 - `device_removal { request, key, this_device, asked_by, asked_here, since_ms,
   not_before_ms, again, tell }`: one of the person's devices is being removed
   (`FSD/OWN_DEVICES.md`), once for each request.
+- `waiting { waiting: [...] }`: what a push spoke of is waited for, or is here now; the
+  list as `GET /v1/self/notifications/waiting` has it.
 - `resync {}`: more came than this reader took; the lists hold everything.
 
 No event for a person's own words from another of their devices, for somebody they
@@ -125,6 +130,22 @@ the chat. Many at once are one event for each writer and chat. `request` and `in
 come at most every 5 seconds, each about the newest, with `waiting`, how many wait.
 Rings stay on
 `GET /v1/calls/events`.
+
+### Woken, and not here yet (CIRISServer#1182)
+
+A message lies on the devices of the people in the chat and nowhere in between.
+
+- **Who wrote it stays awake** until the woken device says it has the message, a minute
+  at most. Before the app calls `enter_background` it asks `stay_awake_secs()`, about
+  once a second, and waits while that is above 0 and the system lets it.
+- **The app that was woken** says so: `POST /v1/self/notifications/woken {kind, handle?,
+  at_ms?}`, also when it is opened later from the notice. The node then dials everybody
+  who may have the message.
+- `GET /v1/self/notifications/waiting` answers `{waiting: [{room, person, since_ms,
+  state}]}`. `room` and `person` are null where the push did not name the chat. `state`
+  is `fetching` for 45 seconds from when the app was woken or opened, then
+  `not_reachable`: nobody who has the message is there now. An entry goes when a
+  message is here, after seven days, or with `DELETE` on the same path.
 
 ## 4. Who may wake
 
@@ -135,6 +156,10 @@ Rings stay on
 - The person's own other devices get one too, for the "room" `own-devices`. It wakes
   for one thing, a removal of one of their devices, and without a sound. Each is told
   over the link between them, and again until it has read whose the phone is.
+- It is told as soon as there is a link, and by a sealed letter as well
+  (`src/rooms/wake_mail.rs`): a phone is open for a minute at a time, and whoever it
+  had no link to then could not wake it. The phone's node signs the letter; it is kept
+  for days and goes again at each opening until it was delivered.
 - It registers at the gateways: its push token, and the hashes of the handles, each
   with what it may wake for (message, call), whether with a sound, and whether also
   in quiet times. For a phone whose app cannot decide while it is closed (Apple) also
@@ -160,7 +185,8 @@ row.
 The app's side: `PUT /v1/self/notifications/push { platform: apns|fcm|web, token,
 sandbox?, p256dh?, auth?, vapid? }` at every start and for every new token; `DELETE`
 takes it back. `GET` says how it stands: `state` (`off`, `not_announced`, `no_token`,
-`waiting`, `registered`), `gateways`, `devices_told`, and `handles`: for each handle's
+`waiting`, `registered`), `gateways`, `devices` (those that could wake it) and
+`devices_told` (those that know how), and `handles`: for each handle's
 hash the room, the person, and what to do with a `message` or a `call` of theirs.
 `GET /v1/self/notifications/push/gateways` gives each gateway's services and its
 `vapid` key.

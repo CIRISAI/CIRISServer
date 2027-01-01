@@ -779,6 +779,8 @@ KNOWN_UNLOCALIZED: Tuple[str, ...] = (
     # room.
     # QUEUED 0.7.2, read by ceremony tools and test builds only (no client
     # screen shows them):
+    # Read by a command alone (`config set`, `config get`); no screen shows it.
+    "system.console_key_required",
     # QUEUED 0.7.13: read by a command alone (`identity add-device`); no screen
     # shows them yet.
     "this_device.no_hardware_store",
@@ -792,6 +794,7 @@ KNOWN_UNLOCALIZED: Tuple[str, ...] = (
     "membership.bad_page",
     "notifications.changed_meanwhile",
     "notifications.not_a_push_address",
+    "notifications.not_a_wake",
     "notifications.not_settings",
     "notifications.store_unavailable",
     # QUEUED 0.7.11 (#1150, #1157): for the client's next version, which shows

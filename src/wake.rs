@@ -28,6 +28,7 @@
 //! LIMITS ([`Limits`]). Calls and messages are counted apart: a message must not
 //! hold back the call that follows it, nor the second call of an emergency.
 
+use crate::own_facts::kept::{Kept, PHONE};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -275,18 +276,12 @@ impl Sent {
     }
 }
 
-/// The phones, each in a file of its own.
+/// The phones, kept with this node's own facts.
 struct Registry {
-    dir: Option<PathBuf>,
+    kept: Kept,
     phones: HashMap<String, Phone>,
     /// Handles of which the last part is not here yet.
     coming: HashMap<String, (u32, BTreeMap<String, u8>)>,
-}
-
-#[derive(Serialize, Deserialize)]
-struct Kept {
-    node: String,
-    phone: Phone,
 }
 
 pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
@@ -309,38 +304,20 @@ pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 }
 
 impl Registry {
-    /// A file that does not read is left out: its phone registers again at its
-    /// next opening.
-    fn open(dir: Option<PathBuf>) -> Self {
-        let kept = dir.as_deref().and_then(|d| std::fs::read_dir(d).ok()).into_iter().flatten().flatten();
-        let phones = kept
-            .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
-            .filter_map(|e| serde_json::from_slice::<Kept>(&std::fs::read(e.path()).ok()?).ok())
-            .map(|k| (k.node, k.phone))
-            .collect();
-        Self { dir, phones, coming: HashMap::new() }
-    }
-
-    fn file(&self, node: &str) -> Option<PathBuf> {
-        Some(self.dir.as_ref()?.join(format!("{}.json", hex::encode(Sha256::digest(node)))))
+    fn open(kept: Kept) -> Self {
+        let phones = kept.all(PHONE).into_iter().collect();
+        Self { kept, phones, coming: HashMap::new() }
     }
 
     fn put(&mut self, node: &str, phone: Phone) {
-        if let Some(f) = self.file(node) {
-            let kept = Kept { node: node.to_owned(), phone: phone.clone() };
-            if let Err(e) = serde_json::to_vec(&kept).map_err(std::io::Error::from).and_then(|b| write_private(&f, &b)) {
-                tracing::warn!(error = %e, "wake: a registration was not written; it holds until this node stops");
-            }
-        }
+        self.kept.put(PHONE, node, &phone);
         self.phones.insert(node.to_owned(), phone);
     }
 
     fn remove(&mut self, node: &str) {
         self.coming.remove(node);
         if self.phones.remove(node).is_some() {
-            if let Some(f) = self.file(node) {
-                let _ = std::fs::remove_file(f);
-            }
+            self.kept.delete(PHONE, node);
         }
     }
 
@@ -368,10 +345,10 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 type Due = (Phone, Push);
 
 impl Gateway {
-    /// A gateway that keeps its phones in `dir` (`None`: in memory).
+    /// A gateway that keeps its phones in `kept` (`None`: in memory).
     #[must_use]
-    pub fn new(dir: Option<PathBuf>, limits: Limits, sender: Arc<dyn Sender>) -> Arc<Self> {
-        let mut registry = Registry::open(dir);
+    pub fn new(kept: Option<Kept>, limits: Limits, sender: Arc<dyn Sender>) -> Arc<Self> {
+        let mut registry = Registry::open(kept.unwrap_or_default());
         registry.drop_old(now_ms());
         Arc::new(Self { registry: Mutex::new(registry), limits, sent: Mutex::default(), sender })
     }
@@ -409,7 +386,10 @@ impl Gateway {
                 // Its handles hold until the new ones are here.
                 phone.handles = r.phones.get(from).map(|p| p.handles.clone()).unwrap_or_default();
                 phone.at_ms = now;
+                let (platform, new) = (phone.platform, !r.phones.contains_key(from));
                 r.put(from, phone);
+                // No id and no address: that one is there now, and how many are.
+                tracing::info!(?platform, new, phones = r.phones.len(), "wake: a phone is registered here");
                 state("registered")
             }
             Say::Handles { part, last, list, .. } => {
@@ -571,7 +551,7 @@ pub fn start(home: &Path, engine: Arc<ciris_persist::prelude::Engine>, mesh: Arc
         match senders::Services::start(secrets, named) {
             Ok(sender) => {
                 let (apple, google) = (sender.serves(Platform::Apns), sender.serves(Platform::Fcm));
-                let gateway = Gateway::new(Some(home.join("phones")), Limits::default(), sender);
+                let gateway = Gateway::new(Some(crate::own_facts::kept::here()), Limits::default(), sender);
                 tracing::info!(apple, google, phones = gateway.phones(), "wake: this node is a gateway; it wakes phones for those the phones allow");
                 install(&mesh, gateway).await;
             }
@@ -608,8 +588,8 @@ mod tests {
     const NOW: u64 = 1_800_000_000_000;
     const ALL: u8 = flag::MESSAGES | flag::CALLS | flag::MESSAGES_SOUND | flag::CALLS_SOUND;
 
-    fn gw(rec: &Arc<Recorder>, dir: Option<PathBuf>) -> Arc<Gateway> {
-        Gateway::new(dir, Limits::default(), Arc::clone(rec) as Arc<dyn Sender>)
+    fn gw(rec: &Arc<Recorder>, kept: Option<Kept>) -> Arc<Gateway> {
+        Gateway::new(kept, Limits::default(), Arc::clone(rec) as Arc<dyn Sender>)
     }
     fn say(g: &Arc<Gateway>, from: &str, v: serde_json::Value, at: u64) -> Result<serde_json::Value, &'static str> {
         g.answer(from, v.to_string().as_bytes(), at)
@@ -740,7 +720,7 @@ mod tests {
 
     #[tokio::test]
     async fn phones_outlast_a_restart_and_one_that_is_gone_is_taken_off() {
-        let d = std::env::temp_dir().join(format!("wake-phones-{}-{}", std::process::id(), now_ms()));
+        let d = Kept::default();
         let rec = Arc::new(Recorder::default());
         let g = gw(&rec, Some(d.clone()));
         let real = now_ms();
@@ -750,11 +730,6 @@ mod tests {
             let list = [handle_entry(&hash_of(b"ada"), ALL)];
             say(&g, n, serde_json::json!({ "v": 1, "op": "handles", "part": 0, "last": true, "list": list }), real).unwrap();
         }
-        #[cfg(unix)]
-        for f in std::fs::read_dir(&d).unwrap().flatten() {
-            use std::os::unix::fs::PermissionsExt;
-            assert_eq!(f.metadata().unwrap().permissions().mode() & 0o777, 0o600);
-        }
         let g = gw(&rec, Some(d.clone()));
         assert_eq!(g.phones(), 2);
         let (phone, push) = g.due("phone", &b64(b"ada"), Kind::Call, real).expect("its handles are kept");
@@ -763,6 +738,5 @@ mod tests {
         assert_eq!(g.phones(), 1);
         say(&g, "tablet", serde_json::json!({ "v": 1, "op": "unregister" }), real).unwrap();
         assert_eq!(gw(&rec, Some(d.clone())).phones(), 0);
-        let _ = std::fs::remove_dir_all(&d);
     }
 }

@@ -251,6 +251,9 @@ DELETE	/v1/self/notifications/push
 GET	/v1/self/notifications/push
 PUT	/v1/self/notifications/push
 GET	/v1/self/notifications/push/gateways
+DELETE	/v1/self/notifications/waiting
+GET	/v1/self/notifications/waiting
+POST	/v1/self/notifications/woken
 POST	/v1/self/oauth-link
 POST	/v1/self/occurrence
 POST	/v1/self/occurrence/label
@@ -287,6 +290,8 @@ POST	/v1/setup/root
 POST	/v1/setup/sign-owner-binding
 GET	/v1/setup/status
 GET	/v1/steward-key
+GET	/v1/system/console/config
+POST	/v1/system/console/config
 POST	/v1/system/data/reset-account
 POST	/v1/system/data/wipe-signing-key
 GET	/v1/system/health

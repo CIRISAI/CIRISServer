@@ -286,10 +286,7 @@ async fn revoke_service_token(
         return err(StatusCode::BAD_REQUEST, "token too short");
     }
     let token_hash = hex::encode(Sha256::digest(req.token.as_bytes()));
-    let backend = match store::revocation_backend(&st.engine) {
-        Ok(b) => b,
-        Err(e) => return err(StatusCode::SERVICE_UNAVAILABLE, format!("store: {e}")),
-    };
+    let backend = store::revocations(&st.engine);
     let rec = RevokedServiceToken {
         token_hash: token_hash.clone(),
         revoked_at: chrono::Utc::now(),

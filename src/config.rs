@@ -263,7 +263,9 @@ impl ServerConfig {
         self.data_dir.join("ciris_engine.db")
     }
 
-    /// persist DSN — a SQLite file (relay mode requires a SQLite-backed Engine).
+    /// Persist's address of the store: the file of the store until 0.7.13. Since
+    /// persist 64 what it holds is moved into the folder beside it at the first
+    /// start ([`store_folder`]), and the address stays.
     pub fn dsn(&self) -> String {
         format!("sqlite:///{}", self.db_path().display())
     }
@@ -396,3 +398,12 @@ pub fn set_api_host(ip: std::net::IpAddr) {
 pub fn api_host() -> Option<std::net::IpAddr> {
     API_HOST.get().copied()
 }
+/// Where the store that `db` is the address of lies since persist 64: the folder
+/// beside it.
+#[must_use]
+pub fn store_folder(db: &std::path::Path) -> PathBuf {
+    let mut p = db.as_os_str().to_owned();
+    p.push(".ceg");
+    PathBuf::from(p)
+}
+

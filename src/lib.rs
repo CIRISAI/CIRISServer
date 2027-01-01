@@ -121,6 +121,8 @@ pub mod connect_requests;
 pub mod contact_trace;
 pub mod owner_requests;
 pub(crate) mod own_devices;
+pub mod own_facts;
+pub mod console_door;
 pub mod owner_binding_ends;
 pub mod owner_signer_capsule;
 
@@ -348,6 +350,7 @@ pub mod setup_options;
 
 /// Foreground / background: the node sleeps with its phone (steward 2026-11-01).
 pub mod node_lifecycle;
+pub mod own_build;
 pub mod network_watch;
 /// Three clocks that say which part of the node stopped (process, runtime, store).
 pub mod stall_probe;
