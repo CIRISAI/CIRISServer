@@ -535,11 +535,13 @@ async fn a_half_made_room_is_finished_and_used() {
     keep_the_log();
     let n = alone("creq-half", 0xaf).await;
     // A founding dropped after one poll, two, and so on, until one was dropped
-    // between the room and this node's binding in it.
-    let mut half = None;
-    for polls in 1..2_000 {
-        let other = nobody(30_000 + polls);
-        let whole = AtMost { f: Some(Box::pin(n.rooms.found_for_pair(&n.pen, &other))), left: polls }.await.is_some();
+    // between the room and this node's binding in it. On a busy machine one can get
+    // through whole before that moment was hit: then it begins at one poll again.
+    let (mut half, mut polls, mut whole) = (None, 0, 0);
+    for n_th in 1..2_000 {
+        polls += 1;
+        let other = nobody(30_000 + n_th);
+        let through = AtMost { f: Some(Box::pin(n.rooms.found_for_pair(&n.pen, &other))), left: polls }.await.is_some();
         // A write that was under way when it was dropped still ends.
         tokio::time::sleep(Duration::from_millis(20)).await;
         if let Ok(Some(r)) = n.rooms.pair_room(&n.person, &other).await {
@@ -548,7 +550,10 @@ async fn a_half_made_room_is_finished_and_used() {
                 break;
             }
         }
-        assert!(!whole, "the founding got through and was never dropped half way");
+        if through {
+            (polls, whole) = (0, whole + 1);
+            assert!(whole < 8, "eight foundings got through and none was dropped half way");
+        }
     }
     let (other, room) = half.expect("no founding was dropped between the room and the binding");
     let flag = |v: Value| {

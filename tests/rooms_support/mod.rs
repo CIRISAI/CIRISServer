@@ -41,7 +41,8 @@ pub struct Node {
 }
 
 /// A composite signer from seeds, as a home's key files hold one.
-fn signer_of(seed: u8, alias: &str) -> Arc<LocalSigner> {
+#[allow(dead_code)]
+pub fn signer_of(seed: u8, alias: &str) -> Arc<LocalSigner> {
     use ciris_keyring::MlDsa65SoftwareSigner;
     use ed25519_dalek::SigningKey;
     let pqc = MlDsa65SoftwareSigner::from_seed_bytes(&[seed ^ 0x55; 32], format!("{alias}-pqc")).expect("pqc seed");

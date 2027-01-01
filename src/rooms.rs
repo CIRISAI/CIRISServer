@@ -2093,8 +2093,9 @@ impl RoomsHost {
     /// proposal this node drafts.
     /// A read that fails is refused by name, never written as none (the
     /// vote would then silently not count). Rows of a member's key list
-    /// that can't be read yet are left out and noted; the row may still be
-    /// written.
+    /// that can't be read yet are left out and noted, and so is a resignation
+    /// that stands on what the others are never given (persist 63.11.0): who
+    /// left by it is counted on until a removal. The row may still be written.
     async fn counted_cites(&self, room: &RoomView, heads: &[Digest32]) -> Result<Vec<Digest32>, Refusal> {
         let unreadable = |diag: String| {
             said(
@@ -2114,13 +2115,46 @@ impl RoomsHost {
             .map_err(|e| unreadable(format!("counted_cites({}): {e}", room.group)))?;
         if !c.left_out.is_empty() {
             self.note(format!(
-                "counted row in {}: {} key list row(s) can't be read yet and are not cited: {}",
+                "counted row in {}: {} row(s) of a member's keys or of somebody who left can't be read yet, or not by all, and are not cited (who left by one is counted on): {}",
                 room.group,
                 c.left_out.len(),
                 c.left_out.iter().map(|r| row_hex(r)).collect::<Vec<_>>().join(", ")
             ));
         }
         Ok(c.cites.into_iter().map(|r| r.0).collect())
+    }
+
+    /// **What the member that `w` speaks as says of itself**, for the row by which
+    /// it takes a place in a room (persist 63.11.0, CC 2.4.1.1): what it is there is
+    /// read from what the row names, and by no word it says later. The records are
+    /// those of the key that is seated; a further key that signs for it is none.
+    async fn own_records(&self, w: &Writer) -> Result<Vec<Digest32>, Refusal> {
+        let key = w.iss().to_owned();
+        seats::own_first_records(self.engine.federation_directory().as_ref(), &key)
+            .await
+            .map_err(|e| store(format!("own_first_records({key}): {e}")))
+    }
+
+    /// **The open reports of `member` that are to go on** when they go (persist
+    /// 63.11.0, CC 3.3.4): the row by which they go names them, or nobody is asked
+    /// about them any more. Those the others could not read are not named, and one
+    /// that cannot be read now holds up nobody's going.
+    async fn reports_to_name(&self, group: &str, member: &str) -> Vec<Digest32> {
+        let Some(g) = seats::group_id32(group) else { return Vec::new() };
+        let dir = self.engine.federation_directory();
+        let now = i64::try_from(now_ms()).unwrap_or(i64::MAX);
+        match ciris_persist::ask::moderation::reports_to_name(dir.as_ref(), &g, &member.to_owned(), now).await {
+            Ok(r) => {
+                if !r.left_out.is_empty() {
+                    self.note(format!("{} report(s) of {member} in {group} end with their going", r.left_out.len()));
+                }
+                r.cites.into_iter().map(|r| r.0).collect()
+            }
+            Err(e) => {
+                self.note(format!("the reports of {member} in {group} do not read now and are not named: {e}"));
+                Vec::new()
+            }
+        }
     }
 
     /// The person's device key on this node, minted on first use. A key
@@ -8072,6 +8106,7 @@ impl RoomsHost {
                 &proposal,
                 None,
                 &speaks.room_voice(),
+                &self.own_records(&w).await?,
                 now_ms(),
             )
             .map_err(|e| write_failed("accept_invitation", e))?;
@@ -9160,6 +9195,7 @@ impl RoomsHost {
             &p.row_id.0,
             None,
             &RoomVoice::Private(&voice.head().map_err(store)?),
+            &self.own_records(&w).await?,
             now_ms(),
         )
         .map_err(|e| write_failed("accept_invitation", e))?;
@@ -9660,7 +9696,13 @@ impl RoomsHost {
         let speaks = self.speaks_as(&w, vhead.as_ref()).await?;
         // Persist names every resignation of the room here too (CC 3.1.3.2,
         // CIRISServer#1071), in every room kind.
-        let cites = self.counted_cites(&room, &all_heads(&head, &further_heads)).await?;
+        let mut cites = self.counted_cites(room, &all_heads(&head, &further_heads)).await?;
+        for r in self.reports_to_name(&room.group, member).await {
+            if !cites.contains(&r) {
+                cites.push(r);
+            }
+        }
+        cites.sort_unstable();
         let change = Change {
             kind: GroupKind::Community,
             group: &room.group,
@@ -9736,21 +9778,35 @@ impl RoomsHost {
             Some(v) => Some(v.head().map_err(store)?),
             None => None,
         };
-        // A public room's resignation names the head of the signer's own
-        // device list (persist 63.1): a key in no roster (an agent) has none
-        // and cannot resign from a public room.
-        let speaks = self.speaks_as(w, vh.as_ref()).await?;
-        let refs = match (&vh, &speaks) {
-            (Some(vh), _) => ResignRefs::PrivateRoom { head: &head, voice: vh, trusted_through: &trusted },
-            (None, SpeaksAs::Roster(own)) => ResignRefs::PublicRoom { head: &head, voice: &own.head, voice_cites: &own.cites, trusted_through: &trusted },
-            (None, _) => {
-                return Err(said(
-                    403,
-                    "chat.no_device_list",
-                    "This member can't be matched to a person's device, so it can't leave the room this way.",
-                    format!("resign (public): {} speaks for no roster", w.pen.iss),
-                ))
+        let mut cites = self.reports_to_name(&room.group, w.iss()).await;
+        // A public room's resignation names the head of the signer's own device
+        // list where the others have it. A key on no list, an agent's, names none
+        // (CC 2.6.1.4, #1172); a person's later device names it all the same: its
+        // word is the person's by that list alone, and the others get it later.
+        let named = match &vh {
+            Some(_) => None,
+            None => {
+                let gid = seats::group_id32(&room.group).ok_or_else(|| Refusal::new(404, "community.not_found", room.group.clone()))?;
+                let key = identity_ref(&w.pen.kid);
+                let own = match self.speaks_as(w, None).await? {
+                    SpeaksAs::Roster(own) => Some(own),
+                    _ => None,
+                };
+                let told = seats::voice_to_name(self.engine.federation_directory().as_ref(), &gid, &key)
+                    .await
+                    .map_err(|e| store(format!("voice_to_name({key}): {e}")))?;
+                let head = told.or_else(|| own.as_ref().filter(|_| key != w.pen.iss).map(|o| o.head));
+                if let Some(o) = own.filter(|_| head.is_some()) {
+                    cites.extend(o.cites);
+                }
+                head
             }
+        };
+        cites.sort_unstable();
+        cites.dedup();
+        let refs = match &vh {
+            Some(vh) => ResignRefs::PrivateRoom { head: &head, voice: vh, cites: &cites, trusted_through: &trusted },
+            None => ResignRefs::PublicRoom { head: &head, voice: named.as_ref(), cites: &cites, trusted_through: &trusted },
         };
         let d = pr::resign(&w.pen, GroupKind::Community, &room.group, &refs, None, now_ms())
             .map_err(|e| write_failed("resign", e))?;

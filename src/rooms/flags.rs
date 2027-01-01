@@ -246,7 +246,10 @@ impl RoomsHost {
         let decided = pm::new_report_names(self.engine.federation_directory().as_ref(), &gid, item)
             .await
             .map_err(|e| undecided("persist ask::moderation::new_report_names", e))?;
-        let after: Vec<_> = decided.iter().map(|row| row.0).collect();
+        if !decided.left_out.is_empty() {
+            self.note(format!("a report in {} can't name {} row(s) of what was decided before", room.group, decided.left_out.len()));
+        }
+        let after: Vec<_> = decided.cites.iter().map(|row| row.0).collect();
         let act = RoomAct {
             kind: GroupKind::Community,
             group: &room.group,

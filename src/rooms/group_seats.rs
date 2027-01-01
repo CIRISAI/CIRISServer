@@ -147,6 +147,12 @@ impl Voice {
     }
 }
 
+/// Whether a row of `family` changes a list of keys: a key's first record, one that
+/// is added, one that is taken off.
+fn changes_a_list(family: &str) -> bool {
+    ["key:record", "identity:occurrence", "identity:occurrence_revocation"].contains(&family)
+}
+
 impl RoomsHost {
     /// This device's seat in `room`'s call: `None` when no room key of
     /// `person` is held here for it.
@@ -170,12 +176,26 @@ impl RoomsHost {
         Ok(self.wrap_set(room).await?.into_iter().map(|t| (t.voice, t.key)).collect())
     }
 
-    /// The head of the voice's key roster that seats this device's key.
+    /// The head of the voice's key roster that seats this device's key: the row that
+    /// changed the list. Since persist 63.11.0 another key's yes to the change stands
+    /// beside it where that came in a row of its own, in the order of their ids; a
+    /// seat is given one row, and the other members never see such a yes (Edge,
+    /// 2027-01-01). None comes about here: a yes is a further voice on the change.
     async fn seat_head(&self, v: &Voice, key: &str, wraps: &[seats::WrapTo]) -> Option<Digest32> {
         if v.of_voice.is_none() {
             return v.head().ok();
         }
-        wraps.iter().find(|t| t.key == key).and_then(|t| t.roster_heads.first()).map(|r| r.0)
+        let heads = &wraps.iter().find(|t| t.key == key)?.roster_heads;
+        if let [one] = heads.as_slice() {
+            return Some(one.0);
+        }
+        for row in heads {
+            let Ok(Some(st)) = super::first_statement(&self.engine, row).await else { continue };
+            if rows::decode_statement(&st).is_ok_and(|r| changes_a_list(&r.family)) {
+                return Some(row.0);
+            }
+        }
+        None
     }
 
     /// Who proposed the newest change of the roster (else the author of a
@@ -410,7 +430,14 @@ async fn take_events(host: RoomsHost, mut rx: tokio::sync::mpsc::Receiver<MlsOut
 
 #[cfg(test)]
 mod tests {
-    use super::{changed, Changed, Told};
+    use super::{changed, changes_a_list, Changed, Told};
+
+    #[test]
+    fn a_seat_is_given_the_change_of_the_list_and_no_yes_to_it() {
+        let occurrence = ciris_persist::federation::edition2::occurrence::OCCURRENCE_FAMILY;
+        assert!(changes_a_list(occurrence) && changes_a_list(ciris_verify_core::edition2::keys::KEY_RECORD_FAMILY));
+        assert!(!changes_a_list("objection:assent") && !changes_a_list("objection:.stage"));
+    }
 
     fn told(seat: u8, heads: &[u8], roster: &[&str], keys: &[(&str, &str)]) -> Told {
         Told {
