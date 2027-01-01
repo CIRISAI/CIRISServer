@@ -254,7 +254,7 @@ async fn a_phone_that_sleeps_is_woken_by_those_it_allows() {
         async move {
             let (st, v) = rooms_support::call(&chat, "POST", &path, Some(&token), Some(json!({ "body": text }))).await;
             assert_eq!(st.as_u16(), 200, "{v}");
-            v["attestation_id"].as_str().and_then(|id| <[u8; 32]>::try_from(hex::decode(id).ok()?).ok()).expect("the message's row")
+            v["attestation_id"].as_str().and_then(ciris_server::rooms::row_of_hex).expect("the message's row")
         }
     };
     say("are you awake?").await;
@@ -304,7 +304,7 @@ async fn a_phone_that_sleeps_is_woken_by_those_it_allows() {
     // The message is here before the node's first look at what came in, as on a phone
     // that the push started: that look finds it all the same.
     let dir = b.engine.federation_directory();
-    let held = rooms_support::until(90, || async { dir.edition2_statement(&plum).await.expect("read").map(|_| ()) }).await;
+    let held = rooms_support::until(90, || async { (!dir.edition2_voices(&plum).await.expect("read").is_empty()).then_some(()) }).await;
     assert!(held.is_some(), "the message never came");
     assert_ne!(b.get(WAITING).await.1["waiting"], json!([]), "nobody looked yet");
     b.rooms.read_mail(&b.pen).await.expect("the first look");
