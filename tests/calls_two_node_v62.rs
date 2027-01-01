@@ -316,6 +316,21 @@ async fn a_call_across_two_nodes_below_the_owner_gate() {
         points.first().map(|p| p["attributes"][0]["value"]["stringValue"].to_string()).unwrap_or_default()
     );
 
+    // 5c. The numbers a measuring run reads (`GET /v1/chat/{room}/call/numbers`):
+    // each side has one link, to the other; B's stream is A's, with the frames it got.
+    let at_b = cb.numbers().await.expect("step 5c: B's mesh runs");
+    let at_a = ca.numbers().await.expect("step 5c: A's mesh runs");
+    println!("step 5c: B's numbers {at_b}");
+    for (v, other) in [(&at_a, &b.node_key), (&at_b, &a.node_key)] {
+        let legs = v["legs"].as_array().expect("legs");
+        assert_eq!(legs.len(), 1, "step 5c: {v}");
+        assert_eq!(legs[0]["member"], **other, "step 5c: {v}");
+    }
+    let from_a = at_b["streams"].as_array().expect("streams").iter().find(|s| s["own"] == false && s["publisher"] == *a.node_key).cloned();
+    let from_a = from_a.unwrap_or_else(|| panic!("step 5c: no stream of A's at B: {at_b}"));
+    assert!(from_a["frames"].as_u64() > Some(0) && from_a["bytes"].as_u64() >= Some(3000), "step 5c: {from_a}");
+    assert!(at_a["streams"].as_array().expect("streams").iter().any(|s| s["own"] == true), "step 5c: {at_a}");
+
     // 6. A ends; B hears the stream end.
     ca.leave_room(&room.group, "left").await.expect("A was in the call");
     let ended = tokio::time::timeout(Duration::from_secs(30), async {
