@@ -254,6 +254,7 @@ async fn a_phone_that_sleeps_is_woken_by_those_it_allows() {
         async move {
             let (st, v) = rooms_support::call(&chat, "POST", &path, Some(&token), Some(json!({ "body": text }))).await;
             assert_eq!(st.as_u16(), 200, "{v}");
+            v["attestation_id"].as_str().and_then(|id| <[u8; 32]>::try_from(hex::decode(id).ok()?).ok()).expect("the message's row")
         }
     };
     say("are you awake?").await;
@@ -264,7 +265,7 @@ async fn a_phone_that_sleeps_is_woken_by_those_it_allows() {
     b.mesh.as_ref().unwrap().shutdown(Duration::from_secs(5)).await;
     tokio::time::sleep(Duration::from_secs(16)).await;
     let began = std::time::Instant::now();
-    say("the secret word is plum").await;
+    let plum = say("the secret word is plum").await;
     let (to, push) = sent.nth(0).await.expect("step 4: the phone was not woken for a message");
     println!("step 4: woken {:?} after the message was sent", began.elapsed());
     assert_eq!((to.as_str(), push.loud), ("token-of-the-phone", true));
@@ -300,7 +301,15 @@ async fn a_phone_that_sleeps_is_woken_by_those_it_allows() {
     ears(&b).await;
     b.rooms.gateways_for_tests(vec![g.node_key.clone()]);
     known_to_each_other(&b, &g).await;
-    // It is here: nothing waits any more, and Ada's device may sleep.
+    // The message is here before the node's first look at what came in, as on a phone
+    // that the push started: that look finds it all the same.
+    let dir = b.engine.federation_directory();
+    let held = rooms_support::until(90, || async { dir.edition2_statement(&plum).await.expect("read").map(|_| ()) }).await;
+    assert!(held.is_some(), "the message never came");
+    assert_ne!(b.get(WAITING).await.1["waiting"], json!([]), "nobody looked yet");
+    b.rooms.read_mail(&b.pen).await.expect("the first look");
+    assert_eq!(b.get(WAITING).await.1["waiting"], json!([]), "it is here");
+    // Nothing waits any more, and Ada's device may sleep.
     let here = rooms_support::until(90, || async {
         let (_, v) = b.get(WAITING).await;
         (v["waiting"] == json!([]) && ciris_server::node_lifecycle::stay_awake_for().is_zero()).then_some(())

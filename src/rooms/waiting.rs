@@ -119,6 +119,10 @@ impl RoomsHost {
             let room = if key == SOME_CHAT { None } else { Some(self.shown_as(&key).await) };
             out.push(serde_json::json!({ "room": room, "person": w.person, "since_ms": w.since_ms, "state": state(w.asked_ms, back, now) }));
         }
+        if !out.is_empty() {
+            // Somebody looks at it: see whether it came, and not at the idle loop's turn.
+            crate::room_mail::wake();
+        }
         out
     }
 

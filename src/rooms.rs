@@ -8944,6 +8944,9 @@ impl RoomsHost {
         const MAX_PAGES: usize = 20;
         let voices = self.voices().await?;
         let mut cursor = voices.admitted_cursor().await.map_err(store)?;
+        // Without a kept place the feed is the whole store from its beginning, and
+        // nothing in that is news.
+        let had_place = cursor.is_some();
         let dir = self.engine.federation_directory();
         let mut items = Vec::new();
         let mut arrived = strangers::Arrived::Nothing;
@@ -8976,8 +8979,14 @@ impl RoomsHost {
         let first = !self.admitted_primed.swap(true, std::sync::atomic::Ordering::SeqCst);
         if first {
             self.membership_admitted().await?;
-        } else {
+        }
+        // The first pass too: what came in between the last pass before the stop and
+        // this one (a phone that a push started has its message before this pass runs)
+        // was read past until 2027-01-01, and went on being shown as waited for.
+        if !first || had_place {
             self.on_admitted(&items).await?;
+        }
+        if !first {
             // A seating, a later device's key or a roster change can arrive
             // under several families; any row that is not room content may
             // leave a mint unreached. A stranger's introduction is looked at
