@@ -114,10 +114,6 @@ pub(crate) struct Mine {
 }
 
 impl Mine {
-    pub(super) fn handle(&self) -> String {
-        b64(&self.handle)
-    }
-
     pub(crate) fn hash(&self) -> String {
         b64(&hash_of(&self.handle))
     }

@@ -318,8 +318,19 @@ async fn a_call_across_two_nodes_below_the_owner_gate() {
 
     // 5c. The numbers a measuring run reads (`GET /v1/chat/{room}/call/numbers`):
     // each side has one link, to the other; B's stream is A's, with the frames it got.
-    let at_b = cb.numbers().await.expect("step 5c: B's mesh runs");
-    let at_a = ca.numbers().await.expect("step 5c: A's mesh runs");
+    // Edge takes them once a second.
+    async fn taken(c: &ciris_server::call_routes::Calls) -> serde_json::Value {
+        let has = |v: &serde_json::Value, k: &str| v[k].as_array().is_some_and(|l| !l.is_empty());
+        for _ in 0..50 {
+            let v = c.numbers().await.expect("step 5c: the mesh runs");
+            if has(&v, "legs") && has(&v, "streams") {
+                return v;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        c.numbers().await.expect("step 5c: the mesh runs")
+    }
+    let (at_b, at_a) = (taken(&cb).await, taken(&ca).await);
     println!("step 5c: B's numbers {at_b}");
     for (v, other) in [(&at_a, &b.node_key), (&at_b, &a.node_key)] {
         let legs = v["legs"].as_array().expect("legs");

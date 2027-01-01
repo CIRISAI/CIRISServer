@@ -1260,8 +1260,8 @@ impl Calls {
     }
 
     /// What Edge measures of the running call: each link to a member, each stream,
-    /// the line and the pacer's budget, beside the counters. `None` when no mesh
-    /// runs.
+    /// the line and the pacer's budget, beside the counters. The links and streams
+    /// are of the last whole second. `None` when no mesh runs.
     pub async fn numbers(&self) -> Option<serde_json::Value> {
         let w = self.wire().await?;
         let egress = self.mesh()?.handle().await.as_ref().and_then(|h| h.egress()).map(|r| *r.borrow());

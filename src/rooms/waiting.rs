@@ -66,14 +66,14 @@ fn state(asked_ms: u64, back_ms: u64, now: u64) -> &'static str {
 
 impl RoomsHost {
     /// The app was woken for a message at `since_ms`, by `handle` where the push
-    /// said one.
+    /// said one: it names the handle by its hash, as the app's own list does.
     pub(crate) async fn woken(&self, person: &str, handle: Option<&str>, since_ms: u64) {
         let now = now_ms();
         let since_ms = since_ms.min(now).max(now.saturating_sub(KEPT_MS));
         let mut of = None;
         if let Some(h) = handle {
             if let Ok(s) = self.notify_settings(person).await {
-                of = self.my_handles(person, &s).await.unwrap_or_default().into_iter().find(|m| m.handle() == h);
+                of = self.my_handles(person, &s).await.unwrap_or_default().into_iter().find(|m| m.hash() == h);
             }
         }
         if of.as_ref().is_some_and(|m| m.is_of_an_own_device()) {

@@ -753,8 +753,8 @@ dependencies = [
 
 [[package]]
 name = "ciris-crypto"
-version = "27.4.1"
-source = "git+https://github.com/emooreatx/CIRISEdge?rev=4881e0e51b673a5c18f5e76e0700b091996db107#4881e0e51b673a5c18f5e76e0700b091996db107"
+version = "27.5.0"
+source = "git+https://github.com/emooreatx/CIRISEdge?rev=4c53faaea8e766ca9d20636b8112c0e54ba3e8d6#4c53faaea8e766ca9d20636b8112c0e54ba3e8d6"
 dependencies = [
  "aes-gcm 0.10.3",
  "chacha20poly1305 0.10.1",
@@ -783,7 +783,7 @@ dependencies = [
 [[package]]
 name = "ciris-edge"
 version = "47.11.2"
-source = "git+https://github.com/CIRISAI/CIRISEdge?rev=ac33a59a60b88ab888ed0771acbc435598269e09#ac33a59a60b88ab888ed0771acbc435598269e09"
+source = "git+https://github.com/CIRISAI/CIRISEdge?rev=20f469e472a441bae937abc64f597c651604e50f#20f469e472a441bae937abc64f597c651604e50f"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
