@@ -41,6 +41,8 @@ const OPEN: &[(&str, &[&str])] = &[
             "POST /v1/accord/rows",
             "POST /v1/accord/halt",
             "POST /v1/accord/drill",
+            "POST /v1/accord/halt/confirm",
+            "POST /v1/accord/halt/resume",
             "POST /v1/accord/canonical/add",
             "POST /v1/accord/canonical/cosign",
             "POST /v1/accord/canonical/propose",
@@ -267,12 +269,20 @@ async fn on_a_phone_another_app_is_a_stranger_too() {
     assert!(st == 403 && why.contains("own_app.proof_missing"), "the same proof twice: {st} {why}");
     let of_device: Vec<&str> = OPEN.iter().filter(|(why, _)| why.contains("only from the device itself")).flat_map(|(_, r)| r.iter().copied()).collect();
     assert!(of_device.len() >= 5);
-    for r in of_device.iter().chain(&["POST /v1/system/local-shutdown", "POST /v1/setup/root"]) {
+    for r in of_device.iter().chain(&["POST /v1/system/local-shutdown"]) {
         let (method, path) = r.split_once(' ').unwrap();
         let r = http.request(method.parse().unwrap(), format!("{base}{path}")).header("content-type", "application/json").body("{}").send().await.unwrap();
         let (st, why) = (r.status().as_u16(), r.text().await.unwrap_or_default());
-        assert!(st == 403 && why.contains("own_app.proof_missing"), "{method} {path} without the proof: {st} {why}");
+        // Some of them the owner may ask from elsewhere, too: they ask for the session then.
+        let no = (st == 403 && why.contains("own_app.proof_missing")) || (st == 401 && why.contains("auth.owner_gate.missing_bearer"));
+        assert!(no, "{method} {path} without the proof: {st} {why}");
     }
+    // To claim it takes the one-time number, from a file another app can't read.
+    let me: serde_json::Value = http.get(format!("{base}/v1/federation/node-code")).send().await.unwrap().json().await.unwrap();
+    let claim = serde_json::json!({ "node_code": me["code"].as_str().expect("its code") });
+    let r = http.post(format!("{base}/v1/setup/root")).json(&claim).send().await.unwrap();
+    let (st, why) = (r.status().as_u16(), r.text().await.unwrap_or_default());
+    assert!(st == 401 && why.contains("auth.claim.pin_missing"), "{st} {why}");
     assert!(http.get(format!("{base}/v1/setup/status")).send().await.unwrap().status().is_success(), "open to everybody");
 
     // Ours stops it.

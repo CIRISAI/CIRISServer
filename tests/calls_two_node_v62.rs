@@ -17,30 +17,15 @@
 
 mod rooms_support;
 
-use std::net::{SocketAddr, TcpListener};
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
 use ciris_persist::federation::FederationDirectory as _;
 
-fn free_port() -> u16 {
-    for _ in 0..200 {
-        let l = TcpListener::bind("127.0.0.1:0").expect("bind");
-        let p = l.local_addr().unwrap().port();
-        if (20000..60000).contains(&p) {
-            return p;
-        }
-    }
-    panic!("no free port");
-}
-
 fn two_addrs() -> (SocketAddr, SocketAddr) {
-    let a: SocketAddr = format!("127.0.0.1:{}", free_port()).parse().unwrap();
-    let mut pb = free_port();
-    while pb == a.port() {
-        pb = free_port();
-    }
-    (a, format!("127.0.0.1:{pb}").parse().unwrap())
+    let at = rooms_support::addrs(2);
+    (at[0], at[1])
 }
 
 async fn linked(a: &rooms_support::Node, b: &rooms_support::Node) -> bool {
@@ -57,11 +42,6 @@ async fn linked(a: &rooms_support::Node, b: &rooms_support::Node) -> bool {
 /// (1) The server's call code end to end.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_call_across_two_nodes_below_the_owner_gate() {
-    // `RUST_LOG=...` shows what edge's call and MLS runtimes say.
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
-        .with_test_writer()
-        .try_init();
     use ciris_server::call_routes::JoinBody;
     let (al, bl) = two_addrs();
     let a = rooms_support::node("ca", 0x71, Some((al, Vec::new()))).await;
@@ -343,6 +323,58 @@ async fn a_call_across_two_nodes_below_the_owner_gate() {
     let from_a = from_a.unwrap_or_else(|| panic!("step 5c: no stream of A's at B: {at_b}"));
     assert!(from_a["frames"].as_u64() > Some(0) && from_a["bytes"].as_u64() >= Some(3000), "step 5c: {from_a}");
     assert!(at_a["streams"].as_array().expect("streams").iter().any(|s| s["own"] == true), "step 5c: {at_a}");
+
+    // 5d. B's app shows A no more and hears them still (CIRISEdge#1322): no picture comes
+    // over the network. `next_frame` is what came, before the app's socket leaves
+    // anything out. Then B's app shows A again.
+    let pusher = {
+        let (ca, g) = (Arc::clone(&ca), room.group.clone());
+        tokio::spawn(async move {
+            for i in 0..3_000u32 {
+                let _ = ca.push_frame(&g, 0x01, (0, 0, 0), vec![0xA5u8; 3000]).await;
+                let _ = ca.push_frame(&g, 0xFF, (0, 0, 0), i.to_be_bytes().repeat(20)).await;
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+    };
+    // How many pictures and sounds of A came in so long.
+    async fn came(c: &ciris_server::call_routes::Calls, secs: u64) -> (usize, usize) {
+        let (mut pictures, mut sounds) = (0, 0);
+        let _ = tokio::time::timeout(Duration::from_secs(secs), async {
+            loop {
+                match c.next_frame().await {
+                    Some(f) if f.codec_id == 0xFF => sounds += 1,
+                    Some(_) => pictures += 1,
+                    None => tokio::time::sleep(Duration::from_millis(20)).await,
+                }
+            }
+        })
+        .await;
+        (pictures, sounds)
+    }
+    let (pictures, sounds) = came(&cb, 5).await;
+    assert!(pictures > 0 && sounds > 0, "step 5d: before: {pictures} pictures, {sounds} sounds");
+    let layers = format!("/v1/chat/{}/call/layers", room.group);
+    let (st, v) = b.post(&layers, serde_json::json!({ "member": "nobody-here", "policy": "audio_only" })).await;
+    assert_eq!((st.as_u16(), &v["reason_id"]), (404, &serde_json::json!("call.no_such_member")), "step 5d: {v}");
+    let (st, v) = b.post(&layers, serde_json::json!({ "member": a.node_key, "policy": "audio_only" })).await;
+    assert_eq!((st.as_u16(), &v["devices"]), (200, &serde_json::json!(1)), "step 5d: {v}");
+    came(&cb, 4).await; // what was under way, and the ask itself
+    let (pictures, sounds) = came(&cb, 5).await;
+    println!("step 5d: with sound only: {pictures} pictures, {sounds} sounds in 5 s");
+    assert!(pictures == 0 && sounds > 20, "step 5d: with sound only: {pictures} pictures, {sounds} sounds");
+    // The whole grid at once: nobody is named, so nothing is left out.
+    let (st, v) = b.post(&layers, serde_json::json!({ "members": [] })).await;
+    assert_eq!((st.as_u16(), &v["others"]), (200, &serde_json::Value::Null), "step 5d: {v}");
+    let mut back = (0, 0);
+    for _ in 0..10 {
+        back = came(&cb, 2).await;
+        if back.0 > 0 {
+            break;
+        }
+    }
+    pusher.abort();
+    assert!(back.0 > 0, "step 5d: the picture never came back: {back:?}");
 
     // 6. A ends; B hears the stream end.
     ca.leave_room(&room.group, "left").await.expect("A was in the call");

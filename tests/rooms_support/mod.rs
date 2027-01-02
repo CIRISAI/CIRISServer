@@ -167,6 +167,11 @@ pub async fn node_full(
     call_ports: Option<ciris_server::call_wire::CallPorts>,
     choices: Option<(ciris_server::setup_options::SetupChoices, ciris_server::setup_options::NodeClass)>,
 ) -> Node {
+    // `RUST_LOG=...` shows what the nodes say, and nothing does without it.
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .with_test_writer()
+        .try_init();
     node_inner(name, seed, mesh, call_ports, choices, true, None).await
 }
 
@@ -450,8 +455,20 @@ where
     }
 }
 
+/// A free port that no other test of this program gets and the system gives to nobody: it
+/// takes those of outgoing connections from 32768 up, and one that it named as free was
+/// given to a second test, or to a connection, before the node had it.
 fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    for _ in 0..12_000 {
+        let n = std::process::id().wrapping_mul(97).wrapping_add(NEXT.fetch_add(1, Ordering::Relaxed));
+        let p = 20_000 + u16::try_from(n % 12_000).unwrap();
+        if std::net::TcpListener::bind(("127.0.0.1", p)).is_ok() && std::net::UdpSocket::bind(("127.0.0.1", p)).is_ok() {
+            return p;
+        }
+    }
+    panic!("no free port between 20000 and 32000")
 }
 
 /// `n` free addresses on this machine.
@@ -499,4 +516,93 @@ pub async fn seat_b(a: &Node, b: &Node, room: &ciris_server::rooms::RoomView) ->
     })
     .await
     .unwrap_or_else(|| panic!("A never seated B; A's notes: {:?}", a.rooms.notes()))
+}
+
+/// A and B, linked, with B in the private room that A founded, as each of them sees it.
+pub async fn pair() -> (Node, Node, ciris_server::rooms::RoomView, ciris_server::rooms::RoomView) {
+    let at = addrs(2);
+    let a = node("decide-a", 0x71, Some((at[0], Vec::new()))).await;
+    let b = node("decide-b", 0x72, Some((at[1], vec![at[0]]))).await;
+    assert!(linked(&a, &b).await, "A and B never linked");
+    let room = a.rooms.found(&a.pen, "decides", true).await.expect("found");
+    let room = seat_b(&a, &b, &room).await;
+    let on_b = until(90, || async {
+        let _ = b.rooms.read_mail(&b.pen).await;
+        b.rooms.view(&room.group).await.ok().flatten().filter(|v| v.roster.len() == 2)
+    })
+    .await
+    .expect("B never saw the room with both in it");
+    (a, b, room, on_b)
+}
+
+/// The open reports as `n` sees them, once `ok` holds.
+pub async fn reports(n: &Node, room: &ciris_server::rooms::RoomView, ok: impl Fn(&ciris_server::rooms::members_check::RoomReports) -> bool) -> ciris_server::rooms::members_check::RoomReports {
+    let got = until(120, || async {
+        let _ = n.rooms.read_mail(&n.pen).await;
+        n.rooms.reports(room, n.pen.iss()).await.ok().filter(|r| ok(r))
+    })
+    .await;
+    match got {
+        Some(r) => r,
+        None => panic!("never so: {:?}", n.rooms.reports(room, n.pen.iss()).await),
+    }
+}
+
+/// Whether `n` has the message `id` within two minutes, edited since or not.
+pub async fn text_on(n: &Node, room: &ciris_server::rooms::RoomView, id: &ciris_persist::federation::edition2::names::RowId) -> bool {
+    until(120, || async {
+        let _ = n.rooms.read_mail(&n.pen).await;
+        n.rooms.messages(room, n.pen.iss()).await.ok()?.iter().any(|m| m.original == *id || m.id == *id).then_some(())
+    })
+    .await
+    .is_some()
+}
+
+/// What the Kernel says of each acceptance of an election in `group`, for a failure's words:
+/// whether it counts, and which of its rules stops it over its own past.
+pub async fn acceptances(n: &Node, group: &str) -> String {
+    use ciris_persist::ask::{elections, seats};
+    use ciris_persist::present::k5::seat::{self as law_of, Obj, SeatKind, SeatRow as _};
+    let dir = n.engine.federation_directory();
+    let gid = seats::group_id32(group).expect("a group id");
+    let cr = match seats::concluded_room(dir.as_ref(), &gid).await {
+        Ok(cr) => cr,
+        Err(e) => return format!("the room does not read: {e}"),
+    };
+    let obj = Obj::Row(cr.room());
+    let none = std::collections::BTreeSet::new();
+    let mut said = cr.ask(|c, spec, law| {
+        let mut said = vec![format!("now: {:?}", law_of::election_now(c, law, spec, &obj))];
+        for i in 0..c.g.len() {
+            let r = c.g.row(i);
+            if r.seat_kind() != SeatKind::Offer || r.election_id().is_none() {
+                continue;
+            }
+            let past: Vec<usize> = c.cs().iter().copied().filter(|&q| c.g.in_past(q, i)).collect();
+            said.push(format!(
+                "acceptance {:?}: concluded {}, counts {}, stands {}, stopped by {:?}, heads {:?}, set {:?}, of its past not there: {:?}",
+                r.id,
+                c.concluded(i),
+                law_of::election_counts(c, law, spec, i, &past, &none),
+                law_of::election_stands(c, law, spec, &std::collections::BTreeSet::new(), &none).contains(&i),
+                law_of::election_view_stop(c, law, spec, i, &past),
+                r.head(),
+                r.set(),
+                c.cs().iter().filter(|q| !past.contains(q) && **q != i).map(|&q| (c.g.row(q).seat_kind(), c.g.row(q).id)).collect::<Vec<_>>(),
+            ));
+        }
+        said
+    });
+    said.push(format!("persist's: {:?}", elections::election_now(dir.as_ref(), &gid).await));
+    said.push(cr.read(|st, c| {
+        let row = |i: &usize| (c.g.row(*i).seat_kind(), c.g.row(*i).id, c.g.row(*i).head().len());
+        let of = |w: &str| format!("{w}: holders {:?}, fold {:?}", st.holders(w, &obj, None), st.tips_fold(w, &obj));
+        format!(
+            "tips {:?}\n{}\nseats {:?}",
+            st.tips(&obj).iter().map(row).collect::<Vec<_>>(),
+            ["member", "moderate", "takedown", "review", "duty"].map(of).join("\n"),
+            st.recs().iter().filter(|r| r.obj == obj).map(|r| (&r.scope, &r.k, &r.offer)).collect::<Vec<_>>(),
+        )
+    }));
+    said.join("\n")
 }

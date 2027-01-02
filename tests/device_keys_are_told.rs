@@ -75,6 +75,10 @@ async fn a_later_device_founding_a_public_room_is_refused_by_name() {
     let first = Writer::of(signer(0xD4, "first")).await.expect("first key");
     let mut later = Writer::of(signer(0xD5, "later")).await.expect("later key");
     later.pen.iss = first.pen.iss.clone();
+    // Public rooms are off for everybody, and that is said first.
+    let r = host.found(&later, "a public room", false).await.err().expect("refused");
+    assert_eq!(r.reason, ciris_server::rooms::PUBLIC_ROOMS_OFF, "{r:?}");
+    host.public_rooms_for_tests();
     let r = host.found(&later, "a public room", false).await.err().expect("refused");
     assert_eq!(r.reason, ciris_server::rooms::FOUNDER_NEEDS_FIRST_KEY, "{r:?}");
     assert_eq!(r.status, 403);

@@ -194,7 +194,9 @@ async fn the_897_routes_are_retired_or_answer() {
     println!("GET /custody of a larger one -> {st} {v}");
     assert_eq!((st, v["copies_here"].as_u64(), v["devices"].as_array().map(Vec::len)), (200, Some(1), Some(1)), "{v}");
     let here = &v["devices"][0];
-    assert_eq!((here["state"].as_str(), here["size"].as_u64(), &here["live"]), (Some("here"), Some(60_000), &serde_json::json!(true)), "{v}");
+    assert_eq!((here["state"].as_str(), &here["live"]), (Some("here"), &serde_json::json!(true)), "{v}");
+    // What lies on the disk is the sealed file, a few bytes more than the file.
+    assert!(here["size"].as_u64().is_some_and(|n| (60_000..61_000).contains(&n)) && here["size"] == v["size"], "{v}");
     assert!(here["device_key_id"].as_str().is_some_and(|k| !k.is_empty()), "{v}");
     let (st, _, v) = reason(http.delete(format!("{base}/v1/files/{larger}")).bearer_auth(&token).send().await.unwrap()).await;
     assert_eq!(st, 200, "{v}");

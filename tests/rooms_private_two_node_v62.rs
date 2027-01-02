@@ -754,7 +754,7 @@ async fn reads(n: &rooms_support::Node, room: &str, text: &str, secs: u64) -> bo
 /// member's voice, and reads.
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 async fn a_third_member_is_seated_on_a_second_voice() {
-    let ([a, b, c], id, _) = three_seated(["wa", "wb", "wc"], 0x71).await;
+    let ([a, b, c], id, voices) = three_seated(["wa", "wb", "wc"], 0x71).await;
     let (st, s) = a.post(&format!("/v1/chat/{id}/messages"), json!({"body": "hello C"})).await;
     assert_eq!(st.as_u16(), 200, "step 7 send: {s}");
     assert_eq!(s["fully_readable"], json!(true), "step 7: C's room key is wrapped to: {s}");
@@ -769,7 +769,49 @@ async fn a_third_member_is_seated_on_a_second_voice() {
     }
     println!("step 7: B and C read A's message");
     nothing_is_judged_twice([&a, &b, &c], &id).await;
+    a_newcomer_can_count_by_what_it_is_sent(&a, &id, &voices).await;
     let _ = (std::fs::remove_dir_all(&a.home), std::fs::remove_dir_all(&b.home), std::fs::remove_dir_all(&c.home));
+}
+
+/// CIRISServer#1121: what A sends C once the room let C in is enough for C's own device
+/// to count itself in, with nothing else of the room there but what C had before: its
+/// invitation (the founding), the members' key records and its own rows. The yeses alone
+/// are not: nothing C had says how B came in, and B's yes decided.
+async fn a_newcomer_can_count_by_what_it_is_sent(a: &rooms_support::Node, id: &str, voices: &[String; 3]) {
+    let dir = a.engine.federation_directory();
+    let room = a.rooms.view(id).await.expect("A's room").expect("A holds the room");
+    let c = &voices[2];
+    let mut had = Vec::new();
+    for key in voices {
+        had.extend(dir.edition2_statements_about("key:record", key).await.expect("the key records"));
+    }
+    had.extend(dir.edition2_voices(&room.founding).await.expect("the founding"));
+    let sent = a.rooms.sent_to_a_newcomer(c).await;
+    let last = ciris_persist::federation::edition2::names::RowId::of_statement(sent.last().expect("something is sent")).expect("a row");
+    let yeses = dir.edition2_voices(&last).await.expect("the yeses");
+    assert_eq!(yeses.len(), 2, "A's and B's");
+    assert!(sent.ends_with(&yeses), "the yeses come last");
+    // C's own: what it was proposed by, and its acceptance.
+    for st in &sent {
+        let r = ciris_persist::ask::rows::decode_statement(st).expect("a statement");
+        if r.sub == *c && !yeses.contains(st) {
+            had.push(st.clone());
+        }
+    }
+    let gid = ciris_persist::ask::seats::group_id32(id).expect("a room");
+    for (seed, tag, brought, is_in) in [(0x7a, "yeses", &yeses, false), (0x7b, "all", &sent, true)] {
+        let home = rooms_support::temp_home(&format!("newcomer-{tag}"));
+        let dsn = format!("sqlite:///{}", home.join("n.db").display());
+        let empty = ciris_persist::prelude::Engine::with_signer(rooms_support::signer_of(seed, tag), &dsn).await.expect("a store");
+        for st in had.iter().chain(brought) {
+            let _ = empty.put_edition2_statement(st, None).await;
+        }
+        let d = empty.federation_directory();
+        let roster = ciris_persist::ask::seats::group_view(d.as_ref(), &gid).await.expect("the room").roster;
+        assert_eq!(roster.iter().any(|k| k == c), is_in, "with the {tag} of {} statements the newcomer reads {roster:?}", brought.len());
+        let _ = std::fs::remove_dir_all(&home);
+    }
+    println!("step 9: a newcomer counts itself in by the {} statements it is sent, and not by the {} yeses", sent.len(), yeses.len());
 }
 
 /// CIRISServer#1121: B's yes decided, so B's node sent A all that was said, A's own
@@ -1424,7 +1466,7 @@ async fn a_group_goes_on_with_its_second_moderator_and_is_locked_without_one() {
     let e = voted(&c, &id, &[&c_voice]).await;
     assert_eq!((&e["over"], &e["i_won"]), (&json!(true), &json!(true)), "{e}");
     let (st, v) = c.post(&format!("/v1/communities/{id}/election/accept"), json!({ "adult": true })).await;
-    assert_eq!((st.as_u16(), &v["i_moderate"]), (200, &json!(true)), "{v}");
+    assert_eq!((st.as_u16(), &v["i_moderate"]), (200, &json!(true)), "{v}\n{}", rooms_support::acceptances(&c, &id).await);
     let (st, v) = c.post(&format!("/v1/chat/{id}/messages"), json!({ "body": "alone" })).await;
     assert_eq!(st.as_u16(), 200, "{v}");
     let (st, l) = c.post(&format!("/v1/communities/{id}/leave"), json!({})).await;
