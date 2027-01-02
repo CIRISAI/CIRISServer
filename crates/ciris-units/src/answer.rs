@@ -13,7 +13,7 @@ pub struct Answer {
     /// What was said. Prose that another party wrote stands as
     /// `{"untrusted_text": "…"}`, wherever it is.
     pub said: Value,
-    /// One for each time a service was asked and something came back.
+    /// One for each time a service was asked.
     #[serde(default)]
     pub captures: Vec<Capture>,
 }
@@ -97,11 +97,13 @@ pub struct Capture {
     pub endpoint: String,
     /// What it asked, each secret still a reference.
     pub request: BytesOf,
-    /// What came back, its codings undone and its headers left out.
-    pub response: BytesOf,
+    /// What came back, its codings undone and its headers left out. Nothing
+    /// where nothing did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response: Option<BytesOf>,
     /// How it ended.
     pub status: Status,
-    /// The instant of the answer, POSIX milliseconds.
+    /// The instant of the answer, or of giving up, POSIX milliseconds.
     pub at_ms: u64,
     /// The signed row.
     pub row: Row,
@@ -123,6 +125,9 @@ pub enum Row {
 pub enum Unsigned {
     /// The owner's setting for this kind says not to sign.
     SwitchedOff,
+    /// Nothing came back, and the node's store has no form for a row that says
+    /// so.
+    NothingCameBack,
     /// The store refused the row, or it did not read back.
     Refused,
 }
@@ -141,13 +146,43 @@ pub enum Whose {
     Unreachable,
 }
 
+/// The reasons an asker acts on. Any other is told and not branched on.
+pub mod reason {
+    /// The call is not the one that was reviewed, or nothing was (CC 2.7.11).
+    pub const NOT_REVIEWED: &str = "action_not_reviewed";
+    /// A halt stands: no adapter sends anything, whoever asks (CC 2.7.11).
+    pub const HALTED: &str = "admission_halted";
+    /// The service asks to be left alone for a while.
+    pub const RATE_LIMITED: &str = "units.rate_limited";
+    /// What is under way uses up what may be spent at once. It frees itself.
+    pub const IN_FLIGHT_BUDGET: &str = "units.in_flight_budget";
+    /// The account or the key has nothing left to spend.
+    pub const SPENDING_LIMIT: &str = "units.spending_limit";
+    /// The service does not take the key.
+    pub const KEY_REFUSED: &str = "units.key_refused";
+    /// The service has no such model.
+    pub const NO_SUCH_MODEL: &str = "units.no_such_model";
+    /// The question, or the answer asked for, is longer than the model takes.
+    pub const TOO_LONG: &str = "units.too_long";
+    /// The service will not answer a question like this one.
+    pub const FILTERED: &str = "units.filtered";
+    /// The service refused, for another reason.
+    pub const REFUSED: &str = "units.refused";
+    /// The service has a fault.
+    pub const FAULT: &str = "units.fault";
+    /// Nobody answered.
+    pub const UNREACHABLE: &str = "units.unreachable";
+    /// Nobody answered in time.
+    pub const LATE: &str = "units.late";
+}
+
 /// No answer, and why.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Refusal {
     /// Who would not.
     pub whose: Whose,
-    /// The reason's id: the Constitution's token where it names one
-    /// (`action_not_reviewed`, `admission_halted`), else the node's.
+    /// The reason's id ([`reason`]): the Constitution's token where it names
+    /// one, else the node's.
     pub reason: String,
     /// For a person.
     pub text: String,
@@ -157,6 +192,10 @@ pub struct Refusal {
     /// When it may be asked again, where that is known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry_after_ms: Option<u64>,
+    /// One for each time a service was asked. A refusal by a service is a
+    /// signed row too.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub captures: Vec<Capture>,
 }
 
 impl fmt::Display for Refusal {

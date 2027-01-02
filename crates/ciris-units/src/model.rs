@@ -28,6 +28,9 @@ pub struct ModelAsk {
     pub most_tokens: u32,
     /// How freely it chooses its words.
     pub temperature: f64,
+    /// Where its dice start, for a service that takes such a number.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed: Option<i64>,
 }
 
 impl ModelAsk {
@@ -116,7 +119,7 @@ pub enum Part {
 }
 
 /// The form an answer must have.
-#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Form {
     /// Words.
@@ -126,20 +129,35 @@ pub enum Form {
     Object {
         /// The name of the form.
         name: String,
-        /// Its JSON Schema.
-        schema: Value,
+        /// Its JSON Schema, as text. A model writes the members in the order in
+        /// which it read them, and a form that puts its reasons before its
+        /// verdict relies on that, so the order has to survive.
+        schema: String,
     },
+}
+
+/// The words that ask for an object of the form `schema`, which a service that
+/// takes no schema finds at the end of the first system message. They are the
+/// Python agent's (instructor 1.18.0), to the last blank: the models were tried
+/// with these.
+#[must_use]
+pub fn form_in_words(schema: &str) -> String {
+    format!(
+        "\n            As a genius expert, your task is to understand the content and provide\n            \
+         the parsed objects in json that match the following json_schema:\n\n\n            {schema}\n\n            \
+         Make sure to return an instance of the JSON, not the schema itself\n"
+    )
 }
 
 /// What a model said.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ModelAnswer {
-    /// Its words; for a form, the JSON text as it wrote it.
+    /// Its words, as it wrote them. Another party's, always.
     pub text: String,
-    /// The object, where a form was asked for and the text holds one. Whether
-    /// it has the form is for the caller to check.
+    /// The JSON object in them, where a form was asked for and they hold one.
+    /// Whether it has the form is for the caller to check.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub object: Option<Value>,
+    pub object: Option<String>,
     /// Why it stopped, in the service's word (`stop`, `length`, …).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finish: Option<String>,
@@ -147,8 +165,27 @@ pub struct ModelAnswer {
     pub model: String,
     /// The service's own name for it.
     pub served_as: String,
+    /// Who ran it for the service, where the service says so.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub served_by: Option<String>,
     /// What it used.
     pub usage: Usage,
+    /// What it was really told, where that is not what was asked for.
+    pub sent: Sent,
+}
+
+/// The limits a model was given. A service that takes no temperature or no seed
+/// was told none.
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+pub struct Sent {
+    /// The temperature.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temperature: Option<f64>,
+    /// The seed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed: Option<i64>,
+    /// Whether [`form_in_words`] was added to what was said to it.
+    pub form_in_words: bool,
 }
 
 /// Tokens, as the service counted them.
@@ -169,9 +206,10 @@ mod tests {
         ModelAsk {
             model: None,
             messages: vec![Message::new(Role::System, "Answer shortly."), Message::new(Role::User, "1+1?")],
-            form: Form::Object { name: "Sum".into(), schema: json!({ "type": "object" }) },
+            form: Form::Object { name: "Sum".into(), schema: r#"{"why":1,"sum":2}"#.into() },
             most_tokens: 64,
             temperature: 0.0,
+            seed: None,
         }
     }
 
@@ -186,7 +224,7 @@ mod tests {
                     { "role": "system", "content": "Answer shortly." },
                     { "role": "user", "content": "1+1?" },
                 ],
-                "form": { "object": { "name": "Sum", "schema": { "type": "object" } } },
+                "form": { "object": { "name": "Sum", "schema": "{\"why\":1,\"sum\":2}" } },
                 "most_tokens": 64,
                 "temperature": 0.0,
             })

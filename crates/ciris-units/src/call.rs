@@ -117,15 +117,15 @@ impl Call {
     }
 }
 
-/// The digest that names a unit of several files: SHA-256 over the encoding of
-/// the map from each file's path to its digest. The order in which the files
-/// are read does not matter.
+/// The manifest of a unit: the encoding of the map from each of its files' paths
+/// to the file's digest. SHA-256 over it is the digest that names the unit, so
+/// the order in which the files are read does not matter.
 #[must_use]
-pub fn digest_of_files<'a>(files: impl IntoIterator<Item = (&'a str, &'a [u8])>) -> Digest {
+pub fn manifest<'a>(files: impl IntoIterator<Item = (&'a str, &'a [u8])>) -> Vec<u8> {
     // A map, so that a path named twice is one member, the last.
     let files: BTreeMap<&str, Digest> = files.into_iter().map(|(path, bytes)| (path, Digest::of(bytes))).collect();
     let members = files.into_iter().map(|(path, d)| (Cde::Text(path.to_owned()), cde::digest_value(&d.0))).collect();
-    Digest::of(&cde::encode(&Cde::Map(members)))
+    cde::encode(&Cde::Map(members))
 }
 
 fn map(m: &Map<String, Value>) -> Result<Cde, Unrepresentable> {
@@ -195,16 +195,34 @@ pub enum Asker {
     Agent {
         /// The thought the call is made for.
         thought: String,
-        /// The fingerprint its review passed, where the call is an act its four
-        /// faculties had to review. A model call that is itself part of the
-        /// thinking names none.
+        /// The task the thought belongs to. A service that bills by the task is
+        /// told a digest of it and never the id.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        reviewed: Option<Digest>,
+        task: Option<String>,
+        /// Why it asks.
+        #[serde(flatten)]
+        purpose: Purpose,
     },
     /// A person at this device. No agent is in the loop.
     Person,
     /// The node's own work.
     Node,
+}
+
+/// Why an agent asks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "for", rename_all = "snake_case")]
+pub enum Purpose {
+    /// An act it decided on.
+    Act {
+        /// The fingerprint its review passed. The call that is made must have it.
+        reviewed: Digest,
+    },
+    /// What it looks up before it thinks: a call the tool itself names for that
+    /// ([`crate::ToolInfo::context`]), which no thought has chosen.
+    Context,
+    /// The thinking itself: a question to a model.
+    Thinking,
 }
 
 /// A call, and for whom.
@@ -283,20 +301,33 @@ mod tests {
     #[test]
     fn a_unit_of_several_files_has_one_digest_whatever_the_order() {
         let (a, b): ((&str, &[u8]), (&str, &[u8])) = (("a.rs", b"1"), ("bb.rs", b"2"));
-        assert_eq!(digest_of_files([a, b]), digest_of_files([b, a]));
-        assert_ne!(digest_of_files([a, b]), digest_of_files([a]));
-        assert_ne!(digest_of_files([a, b]), digest_of_files([("a.rs", b.1), ("bb.rs", a.1)]), "which file holds what is in it");
+        assert_eq!(manifest([a, b]), manifest([b, a]));
+        assert_ne!(manifest([a, b]), manifest([a]));
+        assert_ne!(manifest([a, b]), manifest([("a.rs", b.1), ("bb.rs", a.1)]), "which file holds what is in it");
+        // Computed with the Python agent's own encoder, which names an imported
+        // skill by the same rule (`unit_admission.py`).
+        assert_eq!(manifest([a, b]).len(), 84);
+        assert_eq!(Digest::of(&manifest([a, b])).hex(), "7b01dbe34b457330f62b4c981a96152f19ae9496515deb5ca4e5877f9b36c457");
+        let agents: [(&str, &[u8]); 2] = [("a.py", b"one"), ("b/c.py", b"two")];
+        assert_eq!(Digest::of(&manifest(agents)).hex(), "e84164468e3e052acc53f417ba64d7ddab5d762cc0d6c6551d6c3084e88a68b5");
     }
 
     #[test]
     fn who_asks_reads_as_plain_json() {
         let a: Ask = serde_json::from_value(serde_json::json!({
             "call": { "verb": "tool", "tool": "weather", "arguments": { "days": 3 }, "channel": "c" },
-            "asker": { "who": "agent", "thought": "th-1" },
+            "asker": { "who": "agent", "thought": "th-1", "for": "thinking" },
         }))
         .expect("an ask");
-        assert_eq!(a.asker, Asker::Agent { thought: "th-1".into(), reviewed: None });
+        assert_eq!(a.asker, Asker::Agent { thought: "th-1".into(), task: None, purpose: Purpose::Thinking });
         assert_eq!(a.patience_ms, None);
+        let act = Asker::Agent { thought: "th-1".into(), task: Some("t".into()), purpose: Purpose::Act { reviewed: Digest::of(b"a") } };
+        let text = serde_json::to_string(&act).unwrap();
+        assert_eq!(text, format!(r#"{{"who":"agent","thought":"th-1","task":"t","for":"act","reviewed":"{}"}}"#, Digest::of(b"a")));
+        assert_eq!(serde_json::from_str::<Asker>(&text).unwrap(), act);
+        for unsaid in [r#"{"who":"agent","thought":"t"}"#, r#"{"who":"agent","thought":"t","for":"act"}"#] {
+            assert!(serde_json::from_str::<Asker>(unsaid).is_err(), "an act names what was reviewed: {unsaid}");
+        }
         assert_eq!(serde_json::to_value(Asker::Person).unwrap(), serde_json::json!({ "who": "person" }));
     }
 }

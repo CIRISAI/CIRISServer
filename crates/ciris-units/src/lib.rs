@@ -15,7 +15,7 @@
 //! | the call and its arguments | writes them | reads them, each secret still a reference |
 //! | the fingerprint ([`Call::fingerprint`]) | names the one its review passed | computes it again and compares |
 //! | the review of the four faculties, the decision to dispatch | an agent's own | asks for its fingerprint, never for its content |
-//! | the halt, the switch, the capabilities | | reads them before the call |
+//! | the halt, the switch, the capabilities | | reads them before every request |
 //! | a secret's value | never sees it | opens it at the send |
 //! | the row that says what was answered | gets its id | drafts, signs, puts it, reads it back |
 //!
@@ -27,10 +27,10 @@ mod call;
 mod model;
 mod unit;
 
-pub use answer::{Answer, BytesOf, Capture, Kind, Refusal, Row, Status, Unsigned, Whose};
-pub use call::{digest_of_files, Ask, Asker, Call, Digest, Unrepresentable, CALL_ARGUMENT_UNREPRESENTABLE, TOOL};
-pub use model::{Content, Form, Message, ModelAnswer, ModelAsk, Part, Role, Usage, MODEL_TOOL};
-pub use unit::{Admitted, Capability, ToolInfo, UnitInfo};
+pub use answer::{reason, Answer, BytesOf, Capture, Kind, Refusal, Row, Status, Unsigned, Whose};
+pub use call::{manifest, Ask, Asker, Call, Digest, Purpose, Unrepresentable, CALL_ARGUMENT_UNREPRESENTABLE, TOOL};
+pub use model::{form_in_words, Content, Form, Message, ModelAnswer, ModelAsk, Part, Role, Sent, Usage, MODEL_TOOL};
+pub use unit::{Capability, ToolInfo, UnitInfo};
 
 /// The node's door for calls to services outside the mesh.
 #[async_trait::async_trait]
@@ -51,6 +51,7 @@ pub trait Door: Send + Sync {
             text: "The model's answer could not be read.".to_owned(),
             detail: Some(e.to_string()),
             retry_after_ms: None,
+            captures: answer.captures.clone(),
         })?;
         Ok((said, answer.captures))
     }

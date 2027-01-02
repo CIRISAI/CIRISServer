@@ -1,7 +1,7 @@
 //! What an adapter is, as the node lists it.
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use crate::answer::Kind;
 use crate::call::Digest;
@@ -35,16 +35,6 @@ impl Capability {
     }
 }
 
-/// What lets a unit run here.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Admitted {
-    /// It is part of the node's own build.
-    ByTheBuild,
-    /// A live `admission:unit` row names its digest: the row's id (hex).
-    ByRow(String),
-}
-
 /// One adapter.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct UnitInfo {
@@ -56,10 +46,12 @@ pub struct UnitInfo {
     pub sends: String,
     /// The kind of service it asks.
     pub kind: Kind,
-    /// The digest that names it.
+    /// The digest that names it: SHA-256 over its manifest ([`crate::manifest`]).
     pub digest: Digest,
-    /// What lets it run here.
-    pub admitted: Admitted,
+    /// Whether a signed record of this node's build names it, as far as the
+    /// node has checked its own files. Phones and builds made by hand have no
+    /// record.
+    pub recorded: bool,
     /// What it may do.
     pub capabilities: Vec<Capability>,
     /// Whether it is switched on.
@@ -80,6 +72,8 @@ pub struct ToolInfo {
     pub when: Option<String>,
     /// JSON Schema of its arguments.
     pub arguments: Value,
-    /// Whether using it changes something outside this device.
-    pub acts: bool,
+    /// The arguments with which an agent asks it before it thinks, where it may
+    /// be asked so ([`crate::Purpose::Context`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<Map<String, Value>>,
 }
