@@ -872,21 +872,16 @@ impl Voices {
             .collect()
     }
 
-    /// The person's DEVICE key on this node (a composite key, `identity_type`
-    /// `user`, never the node key): the occurrence key of the person's
-    /// `identity:occurrence` (device under person) that carries this
-    /// device's `room_binding_xwing_pubkey`. Minted here once, sealed at rest.
     /// Whether a device key of `person` was ever minted here.
     async fn has_device(&self, person: &str) -> Result<bool> {
         let k = format!("device/{person}");
         Ok(self.kv.get(k.as_bytes()).await.map_err(|e| anyhow!("{e}"))?.is_some())
     }
 
-    async fn device(&self, person: &str) -> Result<Arc<LocalSigner>> {
-        Ok(self.device_minting(person).await?.0)
-    }
-
-    /// [`Self::device`], and whether the key was minted by this call.
+    /// The person's DEVICE key on this node, and whether this call minted it: a composite
+    /// key, `identity_type` `user`, never the node key, and the occurrence key of the
+    /// person's `identity:occurrence` (device under person) that carries this device's
+    /// `room_binding_xwing_pubkey`. Minted here once, sealed at rest.
     async fn device_minting(&self, person: &str) -> Result<(Arc<LocalSigner>, bool)> {
         let k = format!("device/{person}");
         let (seeds, minted) = match self.kv.get(k.as_bytes()).await.map_err(|e| anyhow!("{e}"))? {
@@ -6337,28 +6332,11 @@ impl RoomsHost {
         }
     }
 
-    /// Every voice key this node signs with in rooms (the `voices` persist's
-    /// `owed_by` takes: the inviting voices).
-    ///
-    /// # Errors
-    /// The sealed store.
-    pub async fn own_voice_keys(&self) -> Result<Vec<String>, Refusal> {
-        let mut out = Vec::new();
-        for v in self.voices().await?.all().await.map_err(store)? {
-            if let Ok(w) = v.writer().await {
-                out.push(w.iss().to_owned());
-            }
-        }
-        out.sort();
-        out.dedup();
-        Ok(out)
-    }
-
     /// Seal the invitation of `proposal` again, to `invitee`'s live device
     /// `device` (persist `owed_by` InvitationSeal, CIRISServer#982): a device
     /// that went live after the invitation left. Answers whether one was
-    /// sent now (`false`: not an invitation of this node, or already sealed
-    /// to that key).
+    /// sent now (`false`: not an invitation of this node, answered already, or
+    /// sealed to that key before).
     ///
     /// # Errors
     /// The sealed store; the device read; the mail.
@@ -6367,7 +6345,7 @@ impl RoomsHost {
         let Some((rcpt, pt)) = voices.invitation(&row_hex(proposal)).await.map_err(store)? else {
             return Ok(false);
         };
-        if self.used_pair_invitation(&row_hex(proposal)).await {
+        if self.used_pair_invitation(&row_hex(proposal)).await || voices.flag(&let_in::used(proposal)).await.map_err(store)? {
             return Ok(false);
         }
         let dir = self.engine.federation_directory();

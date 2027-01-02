@@ -641,3 +641,19 @@ pub async fn acceptances(n: &Node, group: &str) -> String {
     }));
     said.join("\n")
 }
+
+/// Every statement `from` holds, put into `to`, as replication carries them.
+#[allow(dead_code)]
+pub async fn carry(from: &Engine, to: &Engine) {
+    let dir = from.federation_directory();
+    let ids = dir.edition2_statement_ids_since(None, 100_000).await.expect("statement index");
+    for _ in 0..2 {
+        for id in &ids {
+            let raw: [u8; 32] = hex::decode(id).expect("hex").try_into().expect("32 bytes");
+            let Some(s) = dir.edition2_statement(&raw).await.expect("read") else { continue };
+            if to.put_edition2_statement(&s, None).await.is_err() {
+                let _ = to.submit_voice(&s).await;
+            }
+        }
+    }
+}

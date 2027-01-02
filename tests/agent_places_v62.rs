@@ -15,6 +15,7 @@
 //!
 //! `timeout 900 cargo test --features test-anchor --test agent_places_v62 -- --nocapture --test-threads=1`
 
+mod managed_home;
 mod rooms_support;
 
 use std::net::{SocketAddr, TcpListener};
@@ -606,4 +607,28 @@ async fn the_home_an_agent_began_on_is_started_over() {
 
     a.down().await;
     b.down().await;
+}
+
+/// CIRISServer#1174: only its owner says whether an agent's traces are analysed. Here,
+/// because the one who asks is on a device of their own: this program sets no identity
+/// for the process.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn nobody_but_its_owner_says_whether_an_agents_traces_are_analysed() {
+    let _serial = ONE_AT_A_TIME.lock().await;
+    let phone = rooms_support::node("phone5", 0xC1, None).await;
+    let ada = phone.pen.signer();
+    let (one, brain, agent) = managed_home::managed("home5", 0xD1, 0xD2, &phone, ada).await;
+    managed_home::settled(&phone, ada, &one, &brain).await;
+    let bob = rooms_support::node("bob5", 0xE1, None).await;
+    let of = format!("/v1/self/consent/capacity-analysis?agent={agent}");
+    for (who, is) in [(&bob, StatusCode::FORBIDDEN), (&phone, StatusCode::OK)] {
+        rooms_support::carry(&brain, &who.engine).await;
+        for method in ["POST", "GET", "DELETE"] {
+            let (st, said) = call(&who.chat, method, &of, Some(&who.token), None).await;
+            assert_eq!(st, is, "{} {method}: {said}", who.name);
+            if is == StatusCode::FORBIDDEN {
+                assert_eq!(said["reason_id"], "consent.consent_signer_not_owner", "{said}");
+            }
+        }
+    }
 }

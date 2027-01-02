@@ -34,8 +34,8 @@ use ciris_persist::federation::edition2::door::AdmittedRow;
 use super::blocked_answer::behind;
 use super::inviter_proof::{InviterProof, Signed, Vouch};
 use super::{
-    family_of_dimension, now_ms, rows, store, text_of, Invitation, Refusal, RoomView, RoomsHost, RowId, Value, Voices, Writer, INVITE_TTL_S,
-    REMOVAL_DIMENSION, RESIGNATION_DIMENSION,
+    family_of_dimension, now_ms, row_hex, rows, store, text_of, Invitation, Refusal, RoomView, RoomsHost, RowId, Value, Voices, Writer,
+    INVITE_TTL_S, REMOVAL_DIMENSION, RESIGNATION_DIMENSION,
 };
 use crate::connect_requests::{self as requests, short};
 
@@ -105,7 +105,8 @@ fn waits_its_turn(since: u64, now: u64) -> bool {
     now.saturating_sub(since) < ONE_AT_A_TIME_MS
 }
 
-fn used(row: &RowId) -> String {
+/// Where it is kept that the invitation `row` was answered and its invitee let in.
+pub(super) fn used(row: &RowId) -> String {
     format!("invite_used/{}", super::row_hex(row))
 }
 
@@ -285,6 +286,40 @@ impl RoomsHost {
             return Ok(());
         }
         Err(why)
+    }
+
+    /// The room keys of this device that signed an invitation nobody has answered yet.
+    ///
+    /// Persist's `owed_by` names everything owed for the keys it is given. Of what it
+    /// names for a room key only an open invitation is acted on there: a device the
+    /// invitee added later gets it too (CIRISServer#982). Until 3.2 it was given every
+    /// room key of this device, and worked out for each epoch of each who in the room
+    /// still lacks it, which this device finds and hands on by itself. While a room
+    /// grew that was a third and more of all work (CIRISServer#1121).
+    ///
+    /// To Persist an invitation into a private room stays open until it runs out: the
+    /// answer is a new room key's, and nothing in the rows says whose that is. That it
+    /// was answered is what this device noted when it let them in ([`used`]).
+    ///
+    /// # Errors
+    /// The store's.
+    pub async fn inviting_voices(&self) -> Result<Vec<String>, Refusal> {
+        let Some(family) = family_of_dimension(PROPOSAL_DIMENSION) else { return Ok(Vec::new()) };
+        let dir = self.engine.federation_directory();
+        let voices = self.voices().await?;
+        let mut out = BTreeSet::new();
+        for v in voices.all().await.map_err(store)? {
+            let Ok(w) = v.writer().await else { continue };
+            for id in dir.edition2_rows_authored_in_family(&family, w.iss()).await.map_err(store)? {
+                let ours = voices.invitation(&row_hex(&id)).await.map_err(store)?.is_some();
+                let waits = ours && !voices.flag(&used(&id)).await.map_err(store)?;
+                if waits && proposal_reading(dir.as_ref(), &id).await.is_ok_and(|p| p.state == ProposalState::Open) {
+                    out.insert(w.iss().to_owned());
+                    break;
+                }
+            }
+        }
+        Ok(out.into_iter().collect())
     }
 
     /// The held proposals of `person` into `group`: the row, and its author's

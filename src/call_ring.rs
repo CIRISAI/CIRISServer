@@ -116,8 +116,10 @@ pub const RATE_WINDOW: Duration = Duration::from_secs(60);
 
 /// The decline reasons a client may give.
 pub const DECLINE_REASONS: [&str; 2] = ["declined", "busy"];
-/// The word a member in no call answers an ask who is in a call with
-/// (`Calls::ask_who_is_in`), in a room of two: nobody else is in that call.
+/// The word a device in no call answers an ask who is in a call with
+/// (`Calls::ask_who_is_in`): it is not in that one. Until 3.2 only in a room of two;
+/// in a larger one silence was all there was, and whoever called again right after
+/// everybody had hung up sat in the old call while nothing rang (CIRISServer#935).
 pub const NOT_IN: &str = "not_in";
 /// Why a ring ended, as the callee's events say it.
 pub const END_WHYS: [&str; 5] = [
@@ -428,6 +430,18 @@ pub(crate) struct Incoming {
     heard: Instant,
 }
 
+impl Incoming {
+    /// When its caller called, by the caller's clock.
+    pub(crate) fn since_ms(&self) -> u64 {
+        u64::try_from(self.since_ms).unwrap_or(0)
+    }
+
+    /// When this device heard it last.
+    pub(crate) fn heard(&self) -> Instant {
+        self.heard
+    }
+}
+
 /// Another call of the room than the one this node waits at, and who named it.
 #[derive(Debug, Clone)]
 pub(crate) struct Instead {
@@ -545,6 +559,9 @@ pub(crate) struct RingState {
     /// A ring for a younger call of the room than the one that rings here: it
     /// rings when that one is over with nobody in it.
     behind: StdMutex<HashMap<String, Incoming>>,
+    /// The last call of the room that rang here until somebody else answered it: it
+    /// is on, and whoever presses call goes there ([`Self::on_without_us`]).
+    answered: StdMutex<HashMap<String, Incoming>>,
     outgoing: StdMutex<HashMap<String, Outgoing>>,
     rate: StdMutex<HashMap<String, RingLog>>,
     /// The last calls that rang here and are over ([`Past`]), newest last.
@@ -559,6 +576,7 @@ impl Default for RingState {
         Self {
             incoming: StdMutex::new(HashMap::new()),
             behind: StdMutex::new(HashMap::new()),
+            answered: StdMutex::new(HashMap::new()),
             outgoing: StdMutex::new(HashMap::new()),
             rate: StdMutex::new(HashMap::new()),
             past: StdMutex::new(VecDeque::new()),
@@ -657,9 +675,20 @@ impl RingState {
             lock(&self.rang).over(c, crate::notifications::RangOut::of(why));
         }
         if let Some(i) = &gone {
+            if why == "answered_elsewhere" {
+                lock(&self.answered).insert(room.to_owned(), i.clone());
+            }
             self.publish(ended_json(room, &i.call_id, why));
         }
         gone
+    }
+
+    /// The call of `room` that rang here until somebody else answered it, for as long
+    /// as its row would be looked at, too. Whether anybody is still in it is asked by
+    /// whoever goes there.
+    pub(crate) fn on_without_us(&self, room: &str) -> Option<Incoming> {
+        let window = Duration::from_millis(crate::call_routes::JOIN_EXISTING_WINDOW_MS);
+        lock(&self.answered).get(room).filter(|i| i.heard.elapsed() <= window).cloned()
     }
 
     /// Whether `call_id` rings in `room` now, here or from here.
@@ -1097,16 +1126,14 @@ impl Calls {
                             "since_ms": since_ms,
                         }));
                     }
-                    // In a room of two, a member that rejoined a call through
-                    // its row asks who is in it (`Calls::join`). This node is
-                    // in no call: say so, and the asker opens a new call at
-                    // once instead of waiting out its probe (Client 12-18: a
-                    // leave answered just before the next press left the
-                    // presser 4 s in the old call, every call from the third).
-                    let pair = matches!(self.rooms.view(&room).await, Ok(Some(v)) if v.roster.len() <= 2);
-                    if pair {
-                        self.say_not_in(&room, call_id, &from, &my_voice, &my_key).await;
-                    }
+                    // A member that came into a call without hearing a ring asks
+                    // who is in it (`Calls::join`). This node is in no call: say
+                    // so, and the asker opens a new call at once instead of
+                    // waiting out its probe (Client 12-18: a leave answered just
+                    // before the next press left the presser 4 s in the old call,
+                    // every call from the third). Whoever is still on the way in
+                    // says nothing (above).
+                    self.say_not_in(&room, call_id, &from, &my_voice, &my_key).await;
                     return;
                 }
                 match self.ring.past_of(&call_id, Instant::now()) {

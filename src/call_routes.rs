@@ -1887,7 +1887,8 @@ impl Calls {
     /// [`ROW_JOIN_PROBE`]; whoever was still on the way in cannot say that they are
     /// in it, only that they are not, and has a second for that. In a room of two only their "I am not in it" counts, and
     /// silence does not: on slow phones a word takes longer than that. In a larger
-    /// one nobody says so ([`crate::call_ring::NOT_IN`]).
+    /// one a device before 3.2 never says so ([`crate::call_ring::NOT_IN`]), and the
+    /// silence of all who had been let in counts as well.
     ///
     /// `with`: the devices that were in it, and they have to say so. One of this
     /// person's own that was not is not waited for: a laptop that is off says nothing,
@@ -1990,11 +1991,16 @@ impl Calls {
             j.probing.store(true, Ordering::Release);
             self.ask_who_is_in(room, &j).await;
         }
-        // Everybody who could be in it, this person's other devices too.
-        let (others, own) = match self.current(room) {
+        // Everybody who could be in it, this person's other devices too. In a larger
+        // room each of them has to say that they are not: who is in it is not known
+        // here, and may be the one that is slow to speak.
+        let (others, mut likely) = match self.current(room) {
             Some(j) => self.who_could_be_in(room, &j).await,
             None => Default::default(),
         };
+        if !matches!(self.rooms.view(room).await, Ok(Some(v)) if v.roster.len() <= 2) {
+            likely.clone_from(&others);
+        }
         let deadline = tokio::time::Instant::now() + ROW_JOIN_PROBE;
         let present = loop {
             // A give-way in flight moves this node to another call: that is
@@ -2021,7 +2027,7 @@ impl Calls {
                 }
                 // They said that they are in no call (`call_ring::NOT_IN`):
                 // nobody is in this one.
-                Some(j) if j.nobody_in_it(&others, &own) => {
+                Some(j) if j.nobody_in_it(&others, &likely) => {
                     mark_call_over(probed);
                     break None;
                 }
@@ -2153,11 +2159,26 @@ impl Calls {
             tracing::info!(room, "call: edge was not told this room's seat before the join");
         }
         let answering = self.ring.incoming_in(room);
-        // "Rejoin": which call it is is known, and nothing is read for it.
+        // It rang here until somebody else answered it: that is the room's call now.
+        let newer = |i: &crate::call_ring::Incoming| newer_than.is_some_and(|t| i.since_ms() > t) && !call_is_over(&i.call_id);
+        let mut on = self.ring.on_without_us(room).filter(|i| answering.is_none() && newer(i));
+        if let Some(i) = &on {
+            // Its row withdrawn: whoever was in it has left, and nobody need be asked.
+            let since = i.since_ms().saturating_sub(60_000);
+            let rows = slow_step(room, "call_rows", self.rooms.call_rows_since(&view, since)).await;
+            if rows.iter().any(|r| r.withdrawn && r.call_id == Some(i.call_id)) {
+                on = None;
+            }
+        }
+        // "Rejoin": which call it is is known, and nothing is read for it. Unless one
+        // that rang since is on: everybody had hung up and somebody called again, and
+        // whoever pressed once the ring had stopped went back into the old call alone,
+        // and the others came after them (CIRISServer#935).
         let back = if answering.is_none() && newer_than.is_some() { self.coming_back_to(room) } else { None };
+        let back = back.filter(|l| on.as_ref().is_none_or(|i| i.call_id == l.call_id || i.heard() < l.at));
         // The call's row is read with the room's keys: grants held in the store
         // are installed first. Where no row is read they go in beside the join.
-        if answering.is_none() && back.is_none() {
+        if answering.is_none() && back.is_none() && on.is_none() {
             if let Err(e) = slow_step(room, "install_held_grants", self.rooms.install_held_grants(&view, person.iss())).await {
                 tracing::info!(room, error = %e, "call: held grants not installed at join");
             }
@@ -2180,19 +2201,25 @@ impl Calls {
         let mut attendees: BTreeSet<String> = BTreeSet::new();
         attendees.insert(self.node.clone());
         let mut by = JoinedBy::Ring;
-        let (call_id, opened) = match (&answering, &back) {
-            (None, Some(l)) => {
+        let (call_id, opened) = match (&answering, &back, &on) {
+            (None, Some(l), _) => {
                 tracing::info!(room, others = l.others.len(), left_ms = l.at.elapsed().as_millis() as u64, "call: back into the call this device has just left");
                 attendees.extend(l.others.iter().cloned());
                 by = JoinedBy::Return { linked: l.linked, with: l.others.clone() };
                 (l.call_id, false)
             }
-            (Some(i), _) => {
+            (Some(i), ..) => {
                 // The caller's device, by the room's own rows; not known, the
                 // call's reach names it later.
                 if let Some(n) = &i.node {
                     attendees.insert(n.clone());
                 }
+                (i.call_id, false)
+            }
+            (None, None, Some(i)) => {
+                tracing::info!(room, "call: joining the call that somebody else answered");
+                attendees.extend(i.node.clone());
+                by = JoinedBy::Row(i.caller.address().to_owned(), i.since_ms());
                 (i.call_id, false)
             }
             // No ring heard. A call opened WITHOUT a ring (alert open or
@@ -2204,7 +2231,7 @@ impl Calls {
             // row, so recency is the only liveness there is; joining an id
             // nobody is in any more is the same as opening one, and everyone
             // who presses call in the window meets on the same id.
-            (None, None) => {
+            (None, None, None) => {
                 let now = now_ms();
                 let rows = if newer_than.is_some() { slow_step(room, "call_rows", self.rooms.call_rows(&view)).await } else { Vec::new() };
                 let live = rows

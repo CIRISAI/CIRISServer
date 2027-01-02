@@ -1597,6 +1597,106 @@ async fn a_group_chooses_its_moderator_and_takes_the_duty_back() {
     let _ = (std::fs::remove_dir_all(&a.home), std::fs::remove_dir_all(&b.home), std::fs::remove_dir_all(&c.home));
 }
 
+/// Everybody hangs up, one calls again and another answers, so the ring stops for the
+/// third. Who presses only then comes into that call, and not back into the one that
+/// everybody has left (CIRISServer#935).
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn who_presses_after_the_ring_was_answered_joins_that_call() {
+    use ciris_server::call_routes::JoinBody;
+    /// The call that rings at `n`.
+    async fn rings(n: &rooms_support::Node) -> Option<String> {
+        let (_, v) = n.get("/v1/calls/ringing").await;
+        v["ringing"].as_array()?.first()?["call_id"].as_str().map(str::to_owned)
+    }
+    let ([a, b, c], id, voices) = seated(three_nodes_linked(["ka", "kb", "kc"], 0xa4, true).await).await;
+    // Who let them in knows their devices; the two hear of each other in the call.
+    let known = rooms_support::until(120, || async {
+        let _ = a.rooms.read_mail(&a.pen).await;
+        for v in &voices[1..] {
+            a.rooms.node_of_room_key(&id, v).await?;
+        }
+        Some(())
+    })
+    .await;
+    assert!(known.is_some(), "A never knew their devices; notes {:?}", a.rooms.notes());
+    let press = |n: &rooms_support::Node| {
+        let (calls, pen, id, name) = (n.rooms.calls(), n.pen.clone(), id.clone(), n.name);
+        async move {
+            let b = JoinBody { video: false, relay: Some(false), alert: Some("ring".into()), shows: None, video_people: None };
+            let v = calls.join(&id, &pen, &b, Vec::new()).await.unwrap_or_else(|e| panic!("{name} pressed call: {e}"));
+            v["call_id"].as_str().expect("a call id").to_owned()
+        }
+    };
+    let all_in = |call: String, step: &'static str| {
+        let of = [&a, &b, &c].map(|n| (n.rooms.calls(), n.name));
+        let id = id.clone();
+        async move {
+            let ok = rooms_support::until(120, || async {
+                of.iter()
+                    .all(|(calls, _)| calls.current(&id).is_some_and(|j| hex::encode(j.call_id()) == call && j.others_present().len() == 2))
+                    .then_some(())
+            })
+            .await;
+            let now: Vec<_> = of.iter().map(|(calls, n)| (*n, calls.current(&id).map(|j| (hex::encode(&j.call_id()[..6]), j.others_present().len())))).collect();
+            assert!(ok.is_some(), "{step}: not all in {call}: {now:?}");
+        }
+    };
+
+    let first = press(&a).await;
+    for n in [&b, &c] {
+        assert_eq!(press(n).await, first, "{}", n.name);
+    }
+    all_in(first.clone(), "the first call").await;
+    // C first, while the others are still in it: to C's device that call may go on.
+    let hung_up = std::time::Instant::now();
+    for n in [&c, &b, &a] {
+        assert!(n.rooms.calls().leave_room(&id, "left").await.is_some(), "{} was in no call", n.name);
+    }
+
+    let second = press(&a).await;
+    assert_ne!(second, first, "everybody has left the first call");
+    for n in [&b, &c] {
+        let rang = rooms_support::until(20, || async { rings(n).await.filter(|r| *r == second) }).await;
+        assert!(rang.is_some(), "{} never rang for the second call", n.name);
+    }
+    assert_eq!(press(&b).await, second, "B answers");
+    let quiet = rooms_support::until(10, || async { rings(&c).await.is_none().then_some(()) }).await;
+    assert!(quiet.is_some(), "the ring never stopped at C");
+    // As long as a press would count as a coming back into the first call.
+    assert!(hung_up.elapsed() < std::time::Duration::from_secs(20), "too slow to prove anything: {:?}", hung_up.elapsed());
+    assert_eq!(press(&c).await, second, "C comes into the call that is on");
+    all_in(second.clone(), "the second call").await;
+
+    // They hang up before anybody heard anybody, A first, and A calls again: that rings.
+    let hang_up = || {
+        let of = [&a, &b, &c].map(|n| n.rooms.calls());
+        let id = id.clone();
+        async move {
+            for calls in &of {
+                let _ = calls.leave_room(&id, "left").await;
+            }
+        }
+    };
+    hang_up().await;
+    let short = press(&a).await;
+    assert_ne!(short, second, "everybody has left the second call");
+    for n in [&b, &c] {
+        let rang = rooms_support::until(20, || async { rings(n).await.filter(|r| *r == short) }).await;
+        assert!(rang.is_some(), "{} never rang for the short call", n.name);
+    }
+    for n in [&b, &c] {
+        assert_eq!(press(n).await, short, "{}", n.name);
+    }
+    hang_up().await;
+    let again = press(&a).await;
+    assert_ne!(again, short, "everybody has left the short call");
+    for n in [&b, &c] {
+        let rang = rooms_support::until(20, || async { rings(n).await.filter(|r| *r == again) }).await;
+        assert!(rang.is_some(), "{} never rang when A called again", n.name);
+    }
+    let _ = (std::fs::remove_dir_all(&a.home), std::fs::remove_dir_all(&b.home), std::fs::remove_dir_all(&c.home));
+}
+
 /// The store takes the rows that close a day of a vote (CIRISVerify#461). While it doesn't,
 /// a vote ends only once everybody voted; `true` with the Verify that reads them.
 const A_DAY_CAN_END: bool = false;

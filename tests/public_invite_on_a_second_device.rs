@@ -229,3 +229,50 @@ async fn a_private_invitation_on_a_second_device_is_proposed_to_its_node() {
         let _ = std::fs::remove_dir_all(&n.home);
     }
 }
+
+/// CIRISServer#982: F invites G into a private room, and G adds a device before they
+/// answer. F's catch-up sends the invitation to that device too, and it is the only
+/// thing F's room key is asked about: once G has answered, nothing is (#1121).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unanswered_invitation_reaches_a_device_added_later() {
+    let fl = free_addr(&[]);
+    let g1l = free_addr(&[fl]);
+    let g2l = free_addr(&[fl, g1l]);
+    let f = rooms_support::node("lif", 0xC1, Some((fl, Vec::new()))).await;
+    let g1 = rooms_support::node("lig1", 0xC2, Some((g1l, vec![fl]))).await;
+    let g2 = rooms_support::node_unclaimed("lig2", 0xC3, Some((g2l, vec![g1l, fl]))).await;
+    assert!(linked(&f, &g1).await && linked(&g1, &g2).await, "the three nodes never linked");
+
+    let room = f.rooms.found(&f.pen, "private, a device added later", true).await.expect("found");
+    assert!(f.rooms.inviting_voices().await.expect("read").is_empty(), "nobody is invited yet");
+    let intro = g1.rooms.device_rows(&g1.pen).await.expect("G1's device rows");
+    f.rooms.invite(&room, &f.pen, &g1.person, &intro).await.unwrap_or_else(|r| panic!("invite: {r:?}"));
+    assert_eq!(f.rooms.inviting_voices().await.expect("read").len(), 1, "F's key of that room");
+
+    add_second_device(&g1, &g2).await;
+    let pen2 = g2.rooms.seated_device_pen(&g1.person).await.expect("seat lane").expect("G2 holds a seated device pen of G");
+    rooms_support::carry(&g2.engine, &f.engine).await;
+    let catch_up = ciris_server::add_device::AddDevice::install(f.rooms.clone(), f.mesh.clone().expect("mesh")).await.expect("install");
+    let got = until(60, || async {
+        catch_up.owed_pass().await;
+        g2.rooms.read_mail(&pen2).await.ok()?;
+        g2.rooms.invitations().await.ok()?.into_iter().find(|i| i.room == room.group)
+    })
+    .await;
+    assert!(got.is_some(), "G2 never held the invitation; F's notes: {:?}; G2's notes: {:?}", f.rooms.notes(), g2.rooms.notes());
+
+    g2.rooms.answer(&pen2, &room.group, true).await.unwrap_or_else(|r| panic!("G2 accepts: {r:?}"));
+    let seated = until(120, || async {
+        let _ = g2.rooms.read_mail(&pen2).await;
+        f.rooms.read_mail(&f.pen).await.ok()?;
+        (f.rooms.view(&room.group).await.ok()??.roster.len() == 2).then_some(())
+    })
+    .await;
+    assert!(seated.is_some(), "F never seated G; F's notes: {:?}", f.rooms.notes());
+    let done = until(30, || async { f.rooms.inviting_voices().await.ok()?.is_empty().then_some(()) }).await;
+    assert!(done.is_some(), "the invitation is answered: F's room key is asked about no more");
+    for n in [&f, &g1, &g2] {
+        n.mesh.as_ref().unwrap().shutdown(Duration::from_secs(5)).await;
+        let _ = std::fs::remove_dir_all(&n.home);
+    }
+}

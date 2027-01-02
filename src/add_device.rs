@@ -1557,7 +1557,7 @@ impl AddDevice {
         // this device's occurrence for that contact a duty.
         let passed = self.take_held_invitations(&person).await + self.address_owed_contacts(&person).await;
         let my_device = self.rooms.own_device_key(&person).await.ok().flatten();
-        let voices = self.rooms.own_voice_keys().await.unwrap_or_default();
+        let voices = self.rooms.inviting_voices().await.unwrap_or_default();
         let dir = self.rooms.engine.federation_directory();
         // Persist reads it from the held rows alone, so it is read again only
         // when one changed, or a contact or a voice of ours did.

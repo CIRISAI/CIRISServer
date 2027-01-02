@@ -334,7 +334,7 @@ jobs:
           --test connect_requests_v077 --test lists_are_read_once --test device_by_keyset
           --test accord_halt_status_v62 --test one_chat_v078 --test pictures_v0710
           --test claim_split_home_v62 --test self_key_record_v62 --test apple_browser_signin --test several_sign_ins --test strangers_change_nothing
-          --test agent_places_v62 --test agent_owner_requests --test amendment_profile --test deferral_v62
+          --test agent_places_v62 --test agent_owner_requests --test agent_traces_consent --test amendment_profile --test deferral_v62
           --test one_key_for_each_device --test contact_after_its_address --test own_phone_is_woken_for_a_removal --test agent_leaves_a_public_room --test backend_parity --test registry_integrity --test config_beside_a_running_node --test owner_login_v62 --test emergency_compose_v62 --test own_facts --test calls_two_node_v62
       # The genesis-ceremony tool (CIRISServer#1045). On 2026-12-20 its tests
       # were run by hand before the sitting, and it pinned persist v63.2.0

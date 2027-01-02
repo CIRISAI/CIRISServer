@@ -278,10 +278,14 @@ impl Listed {
 pub(crate) async fn listed(engine: &Engine, person: &str) -> Result<Listed, String> {
     use ciris_persist::ask::seats::{devices_of, Reader};
     let dir = engine.federation_directory();
-    let rows = devices_of(dir.as_ref(), &person.to_owned(), true, Reader::of_keys(crate::rooms::own_keys().as_ref()))
-        .await
-        .map_err(|e| format!("devices_of: {e}"))?;
-    let live: BTreeSet<String> = rows.iter().filter(|d| d.live).map(|d| d.key.clone()).collect();
+    let (person, of_ours) = (person.to_owned(), crate::rooms::own_keys());
+    let read = |history| devices_of(dir.as_ref(), &person, history, Reader::of_keys(of_ours.as_ref()));
+    // Asked with their history the rows alone answer, and a first key that never stated
+    // a row of its own (a home from before 0.7.14) is named by none. Who is on the list
+    // now is asked second: a key taken off in between reads as ended, and none that was
+    // just added does.
+    let rows = read(true).await.map_err(|e| format!("devices_of: {e}"))?;
+    let live: BTreeSet<String> = read(false).await.map_err(|e| format!("devices_of: {e}"))?.into_iter().map(|d| d.key).collect();
     let ended = rows.iter().map(|d| d.key.clone()).filter(|k| !live.contains(k)).collect();
     Ok(Listed { live, ended, rows })
 }
@@ -294,7 +298,7 @@ pub(crate) async fn listed(engine: &Engine, person: &str) -> Result<Listed, Stri
 /// The list could not be read. That is no "no": nothing was decided.
 pub(crate) async fn owner_key(engine: &Engine, owner: &str, key: &str) -> Result<bool, String> {
     let list = listed(engine, owner).await?;
-    Ok(list.live.contains(key) || (list.rows.is_empty() && key == owner))
+    Ok(list.live.contains(key) || (list.live.is_empty() && list.rows.is_empty() && key == owner))
 }
 
 /// Read them. `this` is this node and its own device key; the person's first key

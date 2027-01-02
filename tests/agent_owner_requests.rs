@@ -10,6 +10,7 @@
 //!
 //! `cargo test --features test-anchor --test agent_owner_requests -- --test-threads=1`
 
+mod managed_home;
 mod rooms_support;
 
 use std::sync::Arc;
@@ -18,84 +19,20 @@ use axum::http::StatusCode;
 use ciris_persist::ask::agent_keys;
 use ciris_persist::federation::edition2::names::RowId;
 use ciris_persist::graph::types::{GraphNode, GraphScope};
-use ciris_persist::prelude::{Engine, LocalSigner};
+use ciris_persist::prelude::Engine;
 use ciris_server::agent_deferral as deferral;
 use ciris_server::agent_places as places;
 use ciris_server::auth::ownership;
 use ciris_server::owner_requests::{
-    self as requests, OwnerRequest, SignedOwnerRequests, SignedRequestStatement, KIND_AGENT_BINDING, KIND_AGENT_KEY,
-    KIND_CAPACITY_ANALYSIS,
+    OwnerRequest, SignedOwnerRequests, SignedRequestStatement, KIND_AGENT_BINDING, KIND_AGENT_KEY,
 };
 use serde_json::json;
 
-use rooms_support::{call, node, node_with_agent, temp_home, Node};
+use managed_home::{applied, asked, kinds, managed, settled, signed};
+use rooms_support::{call, carry, node, temp_home};
 
 fn now_ms() -> u64 {
     u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or(0)
-}
-
-/// A home that runs an agent, claimed by `who` from their own device: their key
-/// is not on it.
-async fn managed(name: &'static str, seed: u8, agent: u8, phone: &Node, who: &LocalSigner) -> (Node, Arc<Engine>, String) {
-    let home = node_with_agent(name, seed, agent, None, false).await;
-    let scopes: Vec<String> = ownership::OWNER_BINDING_INFRA_SCOPES.iter().map(|s| (*s).to_owned()).collect();
-    let claim = ownership::build_signed_owner_binding(&phone.engine, who, &home.node_key, &scopes, "self")
-        .await
-        .expect("the owner signs the claim on their phone");
-    ownership::apply_signed_owner_binding(&home.engine, &home.node_key, "self", Default::default(), &claim)
-        .await
-        .expect("the home takes the claim");
-    let brain = home.agent.clone().expect("an agent runs here");
-    let key = brain.local_derived_key_id().await.expect("the agent's key");
-    (home, brain, key)
-}
-
-/// What the home asks its owner for its agent.
-async fn asked(home: &Node, brain: &Engine) -> Vec<OwnerRequest> {
-    let all = requests::pending_on(brain, &home.node_key).await.expect("what the home needs");
-    all.into_iter().filter(|r| [KIND_AGENT_BINDING, KIND_AGENT_KEY].contains(&r.kind.as_str())).collect()
-}
-
-fn kinds(asked: &[OwnerRequest]) -> Vec<&str> {
-    asked.iter().map(|r| r.kind.as_str()).collect()
-}
-
-/// The owner's tool carries `asked` to the phone, where they are signed.
-async fn signed(phone: &Node, who: &LocalSigner, home: &Node, asked: &[OwnerRequest]) -> SignedOwnerRequests {
-    let carried: Vec<OwnerRequest> = serde_json::from_str(&serde_json::to_string(asked).unwrap()).unwrap();
-    let out = requests::sign(&phone.engine, who, &home.node_key, &carried).await.expect("the phone answers");
-    serde_json::from_str(&serde_json::to_string(&out).unwrap()).unwrap()
-}
-
-/// The home takes them; what became of each.
-async fn applied(home: &Node, brain: &Arc<Engine>, bundle: &SignedOwnerRequests) -> Vec<String> {
-    let out = requests::apply_on(brain, &home.node_key, Default::default(), bundle).await.expect("the home answers");
-    out.outcomes.into_iter().map(|o| if o.outcome == "applied" { o.outcome } else { format!("{}: {}", o.outcome, o.detail) }).collect()
-}
-
-/// Both rounds a new home needs.
-async fn settled(phone: &Node, who: &LocalSigner, home: &Node, brain: &Arc<Engine>) {
-    for _ in 0..2 {
-        let bundle = signed(phone, who, home, &asked(home, brain).await).await;
-        assert!(bundle.refused.is_empty(), "{:?}", bundle.refused);
-        assert_eq!(applied(home, brain, &bundle).await, ["applied"]);
-    }
-    assert!(asked(home, brain).await.is_empty(), "nothing more is asked of the owner");
-}
-
-/// Every statement `from` holds, put into `to`, as replication carries them.
-async fn carry(from: &Engine, to: &Engine) {
-    let dir = from.federation_directory();
-    let ids = dir.edition2_statement_ids_since(None, 100_000).await.expect("statement index");
-    for _ in 0..2 {
-        for id in &ids {
-            let raw: [u8; 32] = hex::decode(id).expect("hex").try_into().expect("32 bytes");
-            let Some(s) = dir.edition2_statement(&raw).await.expect("read") else { continue };
-            if to.put_edition2_statement(&s, None).await.is_err() {
-                let _ = to.submit_voice(&s).await;
-            }
-        }
-    }
 }
 
 /// Whether what the brain keeps under `id` is a record of the agent's.
@@ -193,78 +130,6 @@ async fn a_home_without_the_owners_key_names_what_to_sign_to_make_it_a_place() {
     let agents = places::agents_of(&brain_one, &phone.person).await.expect("read");
     assert_eq!(agents.len(), 1, "{agents:?}");
     assert_eq!(agents[0].places.iter().map(|p| (p.key.as_str(), p.live)).collect::<Vec<_>>(), [(agent.as_str(), true), (key.as_str(), true)]);
-}
-
-/// What the home asks of its owner for the analysis of its agent's traces.
-async fn asked_for_analysis(home: &Node, brain: &Engine) -> Vec<OwnerRequest> {
-    let all = requests::pending_on(brain, &home.node_key).await.expect("what the home needs");
-    all.into_iter().filter(|r| r.kind == KIND_CAPACITY_ANALYSIS).collect()
-}
-
-/// CIRISServer#1174: the owner lets the traces of an agent be analysed that runs where
-/// their key is not, takes it back, and says it from their own device.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn the_owner_of_a_managed_agent_says_whether_its_traces_are_analysed() {
-    let phone = node("phone5", 0xC1, None).await;
-    let ada = phone.pen.signer();
-    let (one, brain, agent) = managed("home5", 0xD1, 0xD2, &phone, ada).await;
-    ciris_server::node_key::set_wire_identity(&one.node_key);
-    let routes = ciris_server::contacts_chat::router(
-        Arc::clone(&brain),
-        Arc::new(ciris_server::gone::edge::identity::LocalSigner),
-        temp_home("no-keys-5"),
-        one.rooms.clone(),
-    );
-    let path = "/v1/self/consent/capacity-analysis";
-    let stance = |st: StatusCode, v: &serde_json::Value| (st, v["stance"].as_str().unwrap_or_default().to_owned());
-
-    assert!(asked_for_analysis(&one, &brain).await.is_empty(), "nobody is asked what they never spoke of");
-    // Said before the agent has its owner: that is signed first, then this.
-    let (st, said) = call(&routes, "POST", path, Some(&one.token), None).await;
-    assert_eq!((st, said["reason_id"].as_str(), &said["requests"]), (StatusCode::CONFLICT, Some("consent.sign_elsewhere"), &json!([])), "{said}");
-    settled(&phone, ada, &one, &brain).await;
-
-    let to_sign = asked_for_analysis(&one, &brain).await;
-    assert_eq!(to_sign.len(), 1, "{to_sign:?}");
-    assert_eq!((to_sign[0].agent_key_id.as_deref(), to_sign[0].consent.as_deref()), (Some(agent.as_str()), Some("granted")));
-    let (st, said) = call(&routes, "GET", path, Some(&one.token), None).await;
-    assert_eq!(stance(st, &said), (StatusCode::OK, "unspecified".into()), "saying it is not signing it: {said}");
-
-    // Another word than the one that was shown is not signed.
-    let mut other = to_sign.clone();
-    other[0].scope = Some("analyze:everything".into());
-    assert!(signed(&phone, ada, &one, &other).await.statements.is_empty());
-
-    let bundle = signed(&phone, ada, &one, &to_sign).await;
-    assert!(bundle.refused.is_empty(), "{:?}", bundle.refused);
-    assert_eq!(applied(&one, &brain, &bundle).await, ["applied"]);
-    let (st, said) = call(&routes, "GET", path, Some(&one.token), None).await;
-    assert_eq!(stance(st, &said), (StatusCode::OK, "granted".into()), "{said}");
-    assert!(asked_for_analysis(&one, &brain).await.is_empty());
-
-    // Taken back the same way.
-    let (st, said) = call(&routes, "DELETE", path, Some(&one.token), None).await;
-    assert_eq!(st, StatusCode::CONFLICT, "{said}");
-    let to_sign: Vec<OwnerRequest> = serde_json::from_value(said["requests"].clone()).expect("the request");
-    assert_eq!(to_sign[0].consent.as_deref(), Some("revoked"));
-    let bundle = signed(&phone, ada, &one, &to_sign).await;
-    assert!(bundle.refused.is_empty(), "{:?}", bundle.refused);
-    assert_eq!(applied(&one, &brain, &bundle).await, ["applied"]);
-    let (st, said) = call(&routes, "GET", path, Some(&one.token), None).await;
-    assert_eq!(stance(st, &said), (StatusCode::OK, "revoked".into()), "{said}");
-
-    // From the phone, for that agent, and for none that isn't hers.
-    carry(&brain, &phone.engine).await;
-    let of = format!("{path}?agent={agent}");
-    let (st, said) = call(&phone.chat, "POST", &of, Some(&phone.token), None).await;
-    assert_eq!(stance(st, &said), (StatusCode::OK, "granted".into()), "{said}");
-    carry(&phone.engine, &brain).await;
-    let (st, said) = call(&routes, "GET", path, Some(&one.token), None).await;
-    assert_eq!(stance(st, &said), (StatusCode::OK, "granted".into()), "it reached the agent's node: {said}");
-    let bob = node("bob5", 0xE1, None).await;
-    carry(&brain, &bob.engine).await;
-    let (st, said) = call(&bob.chat, "POST", &of, Some(&bob.token), None).await;
-    assert_eq!((st, said["reason_id"].as_str()), (StatusCode::FORBIDDEN, Some("consent.consent_signer_not_owner")), "{said}");
 }
 
 /// A home that somebody else got into asks for something else in the name of its
