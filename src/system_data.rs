@@ -1682,6 +1682,35 @@ mod tests {
         let _ = std::fs::remove_dir_all(&h);
     }
 
+    /// CIRISServer#1189: with Persist's own store the older file stays beside the
+    /// store's folder until the move is over. Stopped with only one of the two deleted,
+    /// whichever it is, the next start deletes the other before anything opens a store,
+    /// so an old file is never moved over again; and while it can't, it doesn't start.
+    #[test]
+    fn a_store_half_moved_and_half_deleted_does_not_come_back() {
+        for gone in ["data/ciris_engine.db", "data/ciris_engine.db.ceg"] {
+            let h = home("stop-moved");
+            fill(&h);
+            std::fs::create_dir_all(h.join("data/ciris_engine.db.ceg/log")).expect("dir");
+            for f in ["ciris_engine.db-wal", "ciris_engine.db.ceg/lock", "ciris_engine.db.ceg/log/0"] {
+                std::fs::write(h.join("data").join(f), b"marker-word").expect("file");
+            }
+            committed(&h, "reset", Item::RESET);
+            let gone = h.join(gone);
+            if gone.is_dir() { std::fs::remove_dir_all(&gone) } else { std::fs::remove_file(&gone) }.expect("the cut-off deletion");
+            #[cfg(unix)]
+            if !is_root() {
+                hold(&h.join("data"), true);
+                let refused = finish_pending_within(&cfg_at(&h), Start::BeforeAnythingOpens, 2, std::time::Duration::from_millis(1));
+                hold(&h.join("data"), false);
+                assert!(refused.is_err() && h.join(PENDING).exists(), "it started on what was to be deleted");
+            }
+            assert!(finish_pending(&cfg_at(&h), Start::BeforeAnythingOpens).expect("finish"));
+            assert!(!h.join("data").exists() && !h.join(PENDING).exists(), "something of the store is left");
+            let _ = std::fs::remove_dir_all(&h);
+        }
+    }
+
     /// The same for Erase everything: the key goes, the ends stay.
     #[test]
     fn a_stop_after_the_commit_of_erase_everything_keeps_the_ends_and_takes_the_key() {

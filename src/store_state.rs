@@ -94,6 +94,13 @@ impl Told {
     }
 }
 
+/// What is wrong with this store now, as the node's health says it: empty where all is
+/// well, `None` where the store is none of Persist's own.
+#[must_use]
+pub fn now(engine: &Engine) -> Option<Vec<Warning>> {
+    engine.store_news().map(|n| Told::of(&n).warnings())
+}
+
 /// Raise what is so, and take back what is so no longer.
 fn say(told: &Told, was: &Told) {
     let now = told.warnings();

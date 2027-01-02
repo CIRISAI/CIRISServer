@@ -201,6 +201,9 @@ def main() -> int:
         "agent_graph_changes": ["since"],
         "agent_who_decides": ["what", "asked_ms"],
         "agent_has_decided": ["what", "asked_ms", "outcome", "why"],
+        # CIRISPersist#1447: the move of an older store, and what the store lost.
+        "move_under_way": [],
+        "store_news": [],
     }
     for name, params in want.items():
         fn = getattr(ciris_server, name, None)
@@ -213,6 +216,7 @@ def main() -> int:
     assert ciris_server.agent_graph_changes() is None, "no node runs here, so nothing keeps an agent's graph"
     assert ciris_server.agent_who_decides("wakeup", 0) is None, "nor says who decides"
     assert ciris_server.agent_has_decided("wakeup", 0, "completed") is None
+    assert ciris_server.move_under_way() is None, "no store is being moved here"
 
     # 10. persist's module functions.
     import ciris_server.persist as persist_mod

@@ -945,6 +945,36 @@ fn agent_graph_changes(since: u64) -> PyResult<Option<String>> {
         .map_err(|e| PyRuntimeError::new_err(format!("agent_graph_changes: {e}")))
 }
 
+/// `move_under_way() -> str | None` — JSON `{step, part, done, of}`: how far the move of
+/// an older store into Persist's own is. It runs inside the first `Engine(...)`, which
+/// releases the GIL, so another thread can ask. `None`: none runs, or this build has the
+/// older store. `step` is `preparing`, `copying`, `checking` (the older store is the one
+/// in use until these end), `reading_back` or `emptying_the_old` (at a later start); the
+/// others are there where there is a number. The app reads the same words
+/// (`store_move::under_way`).
+#[pyfunction]
+fn move_under_way() -> Option<String> {
+    #[cfg(feature = "ceg")]
+    return crate::store_move::under_way().map(|at| at.to_string());
+    #[cfg(not(feature = "ceg"))]
+    None
+}
+
+/// `store_news() -> str | None` — JSON list of what is wrong with the store now: what was
+/// lost or damaged, and what it can't do for want of room. The same entries the node's
+/// health shows (`store_state`), so one sentence and one id wherever a person meets it.
+/// `[]`: all is well. `None`: this build has the older store. Memory only.
+#[pyfunction]
+fn store_news() -> PyResult<Option<String>> {
+    #[cfg(feature = "ceg")]
+    return crate::store_state::now(&*engine()?)
+        .map(|w| serde_json::to_string(&w))
+        .transpose()
+        .map_err(|e| PyRuntimeError::new_err(format!("store_news: {e}")));
+    #[cfg(not(feature = "ceg"))]
+    Ok(None)
+}
+
 /// `agent_who_decides(what, asked_ms) -> str | None` — JSON `{who, place, at_ms,
 /// outcome, why}`: who decides `what` (`wakeup`, `shutdown`) for all the places
 /// the agent runs in (`crate::agent_decisions`), of which this one was asked at
@@ -1477,6 +1507,8 @@ fn _native(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(signer_key_id, m)?)?;
     m.add_function(wrap_pyfunction!(crate_version, m)?)?;
     m.add_function(wrap_pyfunction!(finish_pending_reset, m)?)?;
+    m.add_function(wrap_pyfunction!(move_under_way, m)?)?;
+    m.add_function(wrap_pyfunction!(store_news, m)?)?;
     m.add_function(wrap_pyfunction!(start_mesh, m)?)?;
     m.add_function(wrap_pyfunction!(knows_peer, m)?)?;
     m.add_function(wrap_pyfunction!(resolve_peer_kex_pubkeys, m)?)?;

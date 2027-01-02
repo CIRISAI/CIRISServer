@@ -599,6 +599,15 @@ record. Every call blocks and releases the GIL: not on an event loop.
   while it is not known) and `of_another_owner` says that records of a former
   owner's went: what the brain kept for them beside the graph goes too. `None`
   where the node keeps no agent's graph.
+- `ciris_server.move_under_way()` and `ciris_server.store_news()` (Persist's own
+  store, CIRISPersist#1447): JSON or `None`. The first says how far the move of an
+  older store is, for the screen of the first start; ask from a second thread while
+  `Engine(...)` waits. Its `step` is `preparing`, `copying`, `checking`,
+  `reading_back` or `emptying_the_old`. The second is a list of `{code, message,
+  severity, action_url}`, empty where all is well: the entries that the node's health
+  shows, so the app need not show them twice. There is no call to delete a store:
+  Reset and Wipe are the node's, and `finish_pending_reset` ends one that was cut off
+  before anything opens the store.
 - The node brings the graph to the rows that came by itself
   (`src/agent_state.rs`): the brain reads its graph as before and drops what it
   holds of it in memory.

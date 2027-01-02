@@ -26,6 +26,10 @@ submodule ``ciris_server._native`` (``[tool.maturin] module-name``). This
 * ``agent_who_decides(what, asked_ms)`` and ``agent_has_decided(what, asked_ms,
   outcome, why=None)``: what the agent decides once for all those places, its
   wakeup and its shutdown;
+* ``move_under_way()``: how far the move of an older store is, as JSON, while the
+  first ``Engine(...)`` waits for it in another thread; ``store_news()``: what the
+  store lost or can't do now, as JSON, in the words of the node's health
+  (CIRISPersist#1447);
 * (rev 16) the agent's remaining day-one names: ``resolve_bearer``,
   ``egress_scrub``, ``consent_disclosure``; and ``main`` (the node's command
   line, what the ``ciris-server`` scripts and ``python -m ciris_server`` run);
@@ -139,6 +143,8 @@ __all__ = [
     "signer_key_id",
     "crate_version",
     "finish_pending_reset",
+    "move_under_way",
+    "store_news",
     "knows_peer",
     "resolve_peer_kex_pubkeys",
     "list_peers",
