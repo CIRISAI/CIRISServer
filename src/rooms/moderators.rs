@@ -10,7 +10,8 @@
 //!   `Room::locked`): founded when either of them opens it to write or writes,
 //!   never by itself. The old room stays readable and its messages stay in the
 //!   one chat.
-//! - **A group** can have a second moderator before that: one offers it to a
+//! - **A group** chooses a new one ([`super::election`]).
+//! - It can have a second moderator before that: one offers it to a
 //!   member ([`RoomsHost::offer_duty`]) and the member accepts
 //!   ([`RoomsHost::accept_duty`]). With two moderators or more, more than half of
 //!   them have to agree to a further one; each says so with the same offer.
@@ -62,11 +63,12 @@ pub struct Moderators {
 
 impl RoomsHost {
     /// Whether `room` is locked, asked of persist only where nobody its founding
-    /// names is a member any more: nearly every room has its founder. A room whose
+    /// names is a member with the duty any more: nearly every room has its founder. A room whose
     /// rows are not all here is not known to be, and nothing is done for one that
     /// is not known to be.
     pub(crate) async fn is_locked(&self, room: &RoomView) -> bool {
-        if room.duty_holders.values().flatten().any(|k| room.roster.contains(k)) {
+        let founders = room.duty_holders.values().flatten().filter(|k| room.roster.contains(k));
+        if founders.clone().next().is_some() && !self.lost_a_duty(room, founders).await {
             return false;
         }
         match self.nobody_moderates(&room.group).await {
@@ -76,6 +78,22 @@ impl RoomsHost {
                 false
             }
         }
+    }
+
+    /// Whether something here ends a duty the founding gave: its holder laid it down, or
+    /// the members took it. Two looks at an index, for nearly every room without a find.
+    async fn lost_a_duty(&self, room: &RoomView, founders: impl Iterator<Item = &String>) -> bool {
+        let dir = self.engine.federation_directory();
+        if !dir.edition2_rows_naming(&room.founding, "target").await.is_ok_and(|r| r.is_empty()) {
+            return true;
+        }
+        let Some(family) = family_of_dimension("duty_seat:end:v1") else { return false };
+        for k in founders {
+            if !dir.edition2_statements_about(&family, k).await.is_ok_and(|r| r.is_empty()) {
+                return true;
+            }
+        }
+        false
     }
 
     /// Each duty of `room` with its holders now; as the founding names them while
@@ -127,7 +145,7 @@ impl RoomsHost {
 
     /// The rows that give `member` the `duty` in `group` and were not taken back, each
     /// with who signed it.
-    async fn offered_to(&self, group: &str, member: &str, duty: &str) -> Result<BTreeMap<RowId, BTreeSet<String>>, Refusal> {
+    pub(super) async fn offered_to(&self, group: &str, member: &str, duty: &str) -> Result<BTreeMap<RowId, BTreeSet<String>>, Refusal> {
         let undecided = |e: String| said(503, "community.undecided", "The room has no member list yet.", e);
         let Some(family) = family_of_dimension(ciris_persist::federation::self_at_login::DIMENSION_DELEGATES_TO) else {
             return Err(undecided("the family of a conferral is not registered".to_owned()));
@@ -306,7 +324,7 @@ impl RoomsHost {
         Ok(())
     }
 
-    async fn voice_an_offer(&self, room: &RoomView, w: &Writer, row: &RowId) -> Result<RowId, Refusal> {
+    pub(super) async fn voice_an_offer(&self, room: &RoomView, w: &Writer, row: &RowId) -> Result<RowId, Refusal> {
         let st = first_statement(&self.engine, row).await?.ok_or_else(|| write_failed("further_voice", "no statement of the row is held"))?;
         let d = pr::further_voice(&st, &w.pen).map_err(|e| write_failed("further_voice", e))?;
         let (id, _) = self.sign_put(w, &d, "further_voice").await?;

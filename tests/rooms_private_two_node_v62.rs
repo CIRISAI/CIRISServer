@@ -1345,8 +1345,150 @@ async fn a_group_goes_on_with_its_second_moderator_and_is_locked_without_one() {
     let (st, v) = c.post(&format!("/v1/communities/{id}/members"), json!({ "key_id": b.person })).await;
     assert_eq!((st.as_u16(), &v["reason_id"]), (409, &json!("community.locked_no_invitations")), "{v}");
     assert!(reads(&c, &id, "still here", 5).await, "it stays readable");
+    // Who is left chooses. Alone, C needs nobody else, and writes again.
+    let e = voted(&c, &id, &[&c_voice]).await;
+    assert_eq!((&e["over"], &e["i_won"]), (&json!(true), &json!(true)), "{e}");
+    let (st, v) = c.post(&format!("/v1/communities/{id}/election/accept"), json!({ "adult": true })).await;
+    assert_eq!((st.as_u16(), &v["i_moderate"]), (200, &json!(true)), "{v}");
+    let (st, v) = c.post(&format!("/v1/chat/{id}/messages"), json!({ "body": "alone" })).await;
+    assert_eq!(st.as_u16(), 200, "{v}");
     let (st, l) = c.post(&format!("/v1/communities/{id}/leave"), json!({})).await;
     assert_eq!(st.as_u16(), 200, "{l}");
+    let _ = (std::fs::remove_dir_all(&a.home), std::fs::remove_dir_all(&b.home), std::fs::remove_dir_all(&c.home));
+}
+
+/// `n` votes, and how the vote stands for it then.
+async fn voted(n: &rooms_support::Node, room: &str, ranks: &[&String]) -> Value {
+    let (st, v) = n.post(&format!("/v1/communities/{room}/election/vote"), json!({ "ranks": ranks })).await;
+    assert_eq!(st.as_u16(), 200, "{} votes: {v}", n.name);
+    assert_eq!(v["election"]["my_ranks"], json!(ranks), "{}: {v}", n.name);
+    v["election"].clone()
+}
+
+/// The vote of `room` as `n` reads it, once `ok` holds.
+async fn vote_on(n: &rooms_support::Node, room: &str, what: &str, ok: impl Fn(&Value) -> bool) -> Value {
+    let got = rooms_support::until(120, || async {
+        let _ = n.rooms.read_mail(&n.pen).await;
+        let (_, v) = n.get(&format!("/v1/communities/{room}/election")).await;
+        ok(&v["election"]).then(|| v["election"].clone())
+    })
+    .await;
+    match got {
+        Some(v) => v,
+        None => panic!("{} never read that {what}: {:?}", n.name, n.get(&format!("/v1/communities/{room}/election")).await),
+    }
+}
+
+/// What waits for the word of `n`'s person.
+async fn asked(n: &rooms_support::Node) -> Vec<String> {
+    n.rooms.waits_for_word(n.pen.iss()).await.expect("what waits").into_iter().map(|w| w.what).collect()
+}
+
+/// **A group without a moderator chooses one, and takes the duty back** (CC 4.5.13;
+/// CIRISServer#1183): the moderator stops and stays a member, the three vote, the winner
+/// says yes, and the other two take the duty from them again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn a_group_chooses_its_moderator_and_takes_the_duty_back() {
+    let ([a, b, c], id, [a_voice, b_voice, c_voice]) = seated(three_nodes_linked(["ea", "eb", "ec"], 0x8c, true).await).await;
+    let of = |rest: &str| format!("/v1/communities/{id}/{rest}");
+    let (st, v) = a.post(&of("election/vote"), json!({ "ranks": [b_voice] })).await;
+    assert_eq!((st.as_u16(), &v["reason_id"]), (409, &json!("community.has_a_moderator")), "{v}");
+    let (st, v) = b.post(&of("moderators/lay-down"), json!({})).await;
+    assert_eq!((st.as_u16(), &v["reason_id"]), (403, &json!("community.not_a_moderator")), "{v}");
+    let (st, v) = a.post(&of("moderators/lay-down"), json!({})).await;
+    assert_eq!(st.as_u16(), 200, "{v}");
+
+    // It is locked though its founder is still in it, and each is asked to vote.
+    for n in [&a, &b, &c] {
+        let e = vote_on(n, &id, "there is a vote", |e| e.is_object()).await;
+        assert_eq!((e["voters"].as_u64(), e["needed"].as_u64(), &e["over"]), (Some(3), Some(2), &json!(false)), "{}: {e}", n.name);
+        assert_eq!(roster_on(n, &id).await.len(), 3, "{}: A stays a member", n.name);
+        assert_eq!(asked(n).await, ["moderator_vote"], "{}", n.name);
+    }
+    let (st, v) = c.post(&format!("/v1/chat/{id}/messages"), json!({ "body": "hello?" })).await;
+    assert_eq!((st.as_u16(), &v["reason_id"]), (409, &json!("community.locked")), "{v}");
+    let (st, v) = a.post(&of("election/vote"), json!({ "ranks": [b_voice, b_voice] })).await;
+    assert_eq!((st.as_u16(), &v["reason_id"]), (400, &json!("community.ranks_malformed")), "{v}");
+    let (st, v) = a.post(&of("election/vote"), json!({ "ranks": [a.person] })).await;
+    assert_eq!((st.as_u16(), &v["reason_id"]), (409, &json!("community.not_a_candidate")), "a member is named by their key in the room: {v}");
+
+    // A thinks again: one vote at any time. C's second choice decides.
+    voted(&a, &id, &[&c_voice]).await;
+    voted(&a, &id, &[&a_voice, &b_voice]).await;
+    voted(&b, &id, &[&b_voice]).await;
+    vote_on(&c, &id, "two voted", |e| e["voted"].as_array().is_some_and(|v| v.len() == 2)).await;
+    let (st, v) = c.post(&of("election/decline"), json!({})).await;
+    assert_eq!((st.as_u16(), &v["election"]["i_declined"]), (200, &json!(true)), "{v}");
+    voted(&c, &id, &[&b_voice, &a_voice]).await;
+    let e = vote_on(&b, &id, "B won", |e| e["i_won"] == json!(true)).await;
+    assert_eq!((&e["over"], &e["leads"]), (&json!(true), &json!(b_voice)), "{e}");
+    assert_eq!(asked(&b).await, ["moderator_won"]);
+    let (st, v) = a.post(&of("election/accept"), json!({ "adult": true })).await;
+    assert_eq!((st.as_u16(), &v["reason_id"]), (409, &json!("community.not_elected")), "{v}");
+    let (st, v) = b.post(&of("election/accept"), json!({ "adult": false })).await;
+    assert_eq!((st.as_u16(), &v["reason_id"]), (403, &json!("community.moderator_not_an_adult")), "{v}");
+    let (st, v) = b.post(&of("election/accept"), json!({ "adult": true })).await;
+    assert_eq!((st.as_u16(), &v["i_moderate"]), (200, &json!(true)), "{v}");
+    for n in [&a, &b, &c] {
+        vote_on(n, &id, "the vote is over", Value::is_null).await;
+        assert_eq!(moderating(n, &id).await["moderators"], json!([b_voice]), "{}", n.name);
+        assert!(asked(n).await.is_empty(), "{}", n.name);
+    }
+    let (st, v) = c.post(&format!("/v1/chat/{id}/messages"), json!({ "body": "here again" })).await;
+    assert_eq!(st.as_u16(), 200, "{v}");
+
+    // The others take the duty from B: one of them is not enough.
+    let take = of(&format!("moderators/{b_voice}/recall"));
+    let (st, v) = b.post(&take, json!({})).await;
+    assert_eq!((st.as_u16(), &v["reason_id"]), (409, &json!("community.recall_yourself")), "{v}");
+    let (st, v) = a.post(&of(&format!("moderators/{c_voice}/recall")), json!({})).await;
+    assert_eq!((st.as_u16(), &v["reason_id"]), (409, &json!("community.does_not_moderate")), "{v}");
+    let (st, v) = a.post(&take, json!({})).await;
+    assert_eq!((st.as_u16(), &v["done"]), (200, &json!(false)), "{v}");
+    let heard = rooms_support::until(120, || async {
+        let _ = c.rooms.read_mail(&c.pen).await;
+        moderating(&c, &id).await["recalls"].as_array()?.first().cloned()
+    })
+    .await
+    .expect("C hears of it");
+    assert_eq!((&heard["key_id"], &heard["agreed"], &heard["i_agreed"]), (&json!(b_voice), &json!([a_voice]), &json!(false)), "{heard}");
+    assert_eq!(asked(&c).await, ["moderator_recall"]);
+    let (st, v) = c.post(&take, json!({})).await;
+    assert_eq!((st.as_u16(), &v["done"]), (200, &json!(true)), "{v}");
+    for n in [&a, &b, &c] {
+        vote_on(n, &id, "there is a vote again", |e| e.is_object()).await;
+    }
+    let _ = (std::fs::remove_dir_all(&a.home), std::fs::remove_dir_all(&b.home), std::fs::remove_dir_all(&c.home));
+}
+
+/// The store takes the rows that close a day of a vote (CIRISVerify#461). While it doesn't,
+/// a vote ends only once everybody voted; `true` with the Verify that reads them.
+const A_DAY_CAN_END: bool = false;
+
+/// Two of three vote for B, and the third says nothing: after a day B is asked all the same.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn a_vote_is_over_after_a_day() {
+    const HOUR: i64 = 3_600_000;
+    let ([a, b, c], id, [_, b_voice, _]) = seated(three_nodes_linked(["da", "db", "dc"], 0x9c, true).await).await;
+    let (st, v) = a.post(&format!("/v1/communities/{id}/moderators/lay-down"), json!({})).await;
+    assert_eq!(st.as_u16(), 200, "{v}");
+    voted(&a, &id, &[&b_voice]).await;
+    vote_on(&b, &id, "A voted", |e| e["voted"].as_array().is_some_and(|v| v.len() == 1)).await;
+    let e = voted(&b, &id, &[&b_voice]).await;
+    assert_eq!((&e["over"], &e["leads"]), (&json!(false), &json!(b_voice)), "C can still vote: {e}");
+    let now = chrono::Utc::now().timestamp_millis();
+    let began = a.rooms.settle_elections(&a.pen, now).await.expect("A counts a day");
+    assert_eq!(began, usize::from(A_DAY_CAN_END), "the store takes these rows now: the constant goes");
+    if A_DAY_CAN_END {
+        let e = vote_on(&b, &id, "a day is counted", |e| e["ends_at_ms"].is_i64()).await;
+        assert!((now + 23 * HOUR..=now + 25 * HOUR).contains(&e["ends_at_ms"].as_i64().unwrap()), "{e}");
+        assert_eq!(b.rooms.settle_elections(&b.pen, now).await.expect("B"), 0, "one device counts");
+        assert_eq!(a.rooms.settle_elections(&a.pen, now + 23 * HOUR).await.expect("A"), 0, "it is not over");
+        assert_eq!(a.rooms.settle_elections(&a.pen, now + 25 * HOUR).await.expect("A"), 1, "it is over");
+        vote_on(&b, &id, "B won", |e| e["i_won"] == json!(true)).await;
+        let (st, v) = b.post(&format!("/v1/communities/{id}/election/accept"), json!({ "adult": true })).await;
+        assert_eq!((st.as_u16(), &v["i_moderate"]), (200, &json!(true)), "{v}");
+    }
     let _ = (std::fs::remove_dir_all(&a.home), std::fs::remove_dir_all(&b.home), std::fs::remove_dir_all(&c.home));
 }
 

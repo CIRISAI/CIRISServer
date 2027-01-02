@@ -126,6 +126,10 @@ POST	/v1/chat/{room}/call/stats
 GET	/v1/communities
 POST	/v1/communities
 GET	/v1/communities/{community_id}
+GET	/v1/communities/{community_id}/election
+POST	/v1/communities/{community_id}/election/accept
+POST	/v1/communities/{community_id}/election/decline
+POST	/v1/communities/{community_id}/election/vote
 GET	/v1/communities/{community_id}/invites
 POST	/v1/communities/{community_id}/invites
 POST	/v1/communities/{community_id}/join
@@ -134,7 +138,9 @@ POST	/v1/communities/{community_id}/members
 DELETE	/v1/communities/{community_id}/members/{key_id}
 GET	/v1/communities/{community_id}/moderators
 POST	/v1/communities/{community_id}/moderators
+POST	/v1/communities/{community_id}/moderators/lay-down
 POST	/v1/communities/{community_id}/moderators/{attestation_id}/accept
+POST	/v1/communities/{community_id}/moderators/{attestation_id}/recall
 PUT	/v1/communities/{community_id}/name
 POST	/v1/communities/{id}/changes/assemble
 POST	/v1/communities/{id}/changes/cosign

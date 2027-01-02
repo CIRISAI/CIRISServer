@@ -126,7 +126,7 @@ impl RoomsHost {
     }
 
     /// The duties `key` holds in `room` now.
-    async fn duties_held(&self, room: &RoomView, key: &str) -> Result<Vec<String>, Refusal> {
+    pub(super) async fn duties_held(&self, room: &RoomView, key: &str) -> Result<Vec<String>, Refusal> {
         let held = self.duties(&room.group).await.map_err(|e| said(503, "community.undecided", "The room has no member list yet.", format!("duty_holders({}): {e}", room.group)))?;
         Ok(held.into_iter().filter(|(_, k)| k.contains(key)).map(|(d, _)| d).collect())
     }

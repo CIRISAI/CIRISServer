@@ -5,6 +5,8 @@
 //!
 //! `timeout 1500 cargo test --test members_decide_v62 -- --nocapture --test-threads=1`
 
+#![recursion_limit = "256"]
+
 mod rooms_support;
 
 use std::collections::BTreeMap;

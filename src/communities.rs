@@ -1015,6 +1015,10 @@ async fn read_moderators(State(st): State<ChatState>, headers: HeaderMap, Path(i
         Some(k) => st.rooms.statement_owed(&room, k).await.ok().flatten(),
         None => None,
     };
+    let recalls = match st.rooms.recalls(&room, me.as_deref().unwrap_or_default()).await {
+        Ok(r) => r,
+        Err(r) => return answer(r),
+    };
     match st.rooms.moderators(&room).await {
         Ok(m) => {
             let mine = |k: &String| Some(k) == me.as_ref();
@@ -1032,6 +1036,8 @@ async fn read_moderators(State(st): State<ChatState>, headers: HeaderMap, Path(i
                     "offered_by": o.by,
                     "accepted": o.accepted,
                 })).collect::<Vec<_>>(),
+                // Moderators whom some members want to take the duty from.
+                "recalls": recalls,
             }))
             .into_response()
         }
@@ -1100,6 +1106,148 @@ async fn accept_moderating(State(st): State<ChatState>, headers: HeaderMap, Path
     };
     match st.rooms.accept_duty(&room, &pen, &rid, said.adult == Some(true)).await {
         Ok(now) => Json(serde_json::json!({ "community_id": room.group, "attestation_id": row, "i_moderate": now })).into_response(),
+        Err(r) => answer(r),
+    }
+}
+
+/// The room `id` with the member who acts in it, a group and no chat of two.
+async fn group_to_act_in(st: &ChatState, headers: &HeaderMap, id: &str) -> Result<(Owner, Writer, RoomView), Response> {
+    let (owner, pen) = writer(st, headers).await?;
+    let room = room_as_member(st, &owner, id).await?;
+    if st.rooms.pair_with(&room.group).await.is_some() {
+        return Err(refuse(StatusCode::CONFLICT, "community.no_moderators_in_a_chat", "A chat of two needs no second moderator."));
+    }
+    Ok((owner, pen, room))
+}
+
+/// How the vote stands, after an act in it too.
+async fn the_vote(st: &ChatState, owner: &Owner, room: &RoomView) -> Response {
+    match st.rooms.election(room, &owner.key_id).await {
+        Ok(e) => Json(serde_json::json!({ "community_id": room.group, "election": e })).into_response(),
+        Err(r) => answer(r),
+    }
+}
+
+/// `GET /v1/communities/{id}/election`: the vote of a group without a moderator
+/// (`crate::rooms::election`). `election` is null while it has one.
+async fn read_election(State(st): State<ChatState>, headers: HeaderMap, Path(id): Path<String>) -> Response {
+    let owner = match reader(&st, &headers).await {
+        Ok(o) => o,
+        Err(r) => return r,
+    };
+    match room_as_member(&st, &owner, &id).await {
+        Ok(room) => the_vote(&st, &owner, &room).await,
+        Err(r) => r,
+    }
+}
+
+/// `POST /v1/communities/{id}/election/vote` `{"ranks": ["<key>", …]}`: up to three
+/// members, best first. Again takes the earlier vote back.
+async fn vote_for_moderator(State(st): State<ChatState>, headers: HeaderMap, Path(id): Path<String>, body: axum::body::Bytes) -> Response {
+    #[derive(Deserialize)]
+    struct Vote {
+        ranks: Vec<String>,
+    }
+    let vote: Vote = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(e) => return malformed(format!("expected {{\"ranks\": [\"…\"]}}: {e}")),
+    };
+    let (owner, pen, room) = match group_to_act_in(&st, &headers, &id).await {
+        Ok(x) => x,
+        Err(r) => return r,
+    };
+    match st.rooms.vote_for_moderator(&room, &pen, &vote.ranks).await {
+        Ok(_) => the_vote(&st, &owner, &room).await,
+        Err(r) => answer(r),
+    }
+}
+
+/// `POST /v1/communities/{id}/election/decline`: the caller doesn't want to moderate.
+async fn decline_moderating(State(st): State<ChatState>, headers: HeaderMap, Path(id): Path<String>) -> Response {
+    let (owner, pen, room) = match group_to_act_in(&st, &headers, &id).await {
+        Ok(x) => x,
+        Err(r) => return r,
+    };
+    match st.rooms.decline_moderating(&room, &pen).await {
+        Ok(()) => the_vote(&st, &owner, &room).await,
+        Err(r) => answer(r),
+    }
+}
+
+/// `POST /v1/communities/{id}/election/accept` `{"adult": true}`: the one who won takes
+/// the duty. They say on the screen that they are an adult, as with an offer.
+async fn accept_election(State(st): State<ChatState>, headers: HeaderMap, Path(id): Path<String>, body: axum::body::Bytes) -> Response {
+    #[derive(Deserialize)]
+    struct Accept {
+        adult: bool,
+    }
+    let said: Accept = match serde_json::from_slice(&body) {
+        Ok(a) => a,
+        Err(e) => return malformed(format!("expected {{\"adult\": true}}: {e}")),
+    };
+    if !said.adult {
+        return answer(rooms::moderators::not_an_adult());
+    }
+    let (_, pen, room) = match group_to_act_in(&st, &headers, &id).await {
+        Ok(x) => x,
+        Err(r) => return r,
+    };
+    match st.rooms.accept_election(&room, &pen).await {
+        Ok(now) => Json(serde_json::json!({ "community_id": room.group, "i_moderate": now })).into_response(),
+        Err(r) => answer(r),
+    }
+}
+
+/// What becomes of what a moderator withheld when their duty ends.
+#[derive(Deserialize)]
+struct EndOfDuty {
+    /// It stays withheld. Without a word it does.
+    #[serde(default = "kept")]
+    keep_what_they_did: bool,
+}
+
+fn kept() -> bool {
+    true
+}
+
+fn end_of_duty(body: &[u8]) -> Result<EndOfDuty, Response> {
+    if body.is_empty() {
+        return Ok(EndOfDuty { keep_what_they_did: true });
+    }
+    serde_json::from_slice(body).map_err(|e| malformed(format!("expected {{\"keep_what_they_did\"?: bool}}: {e}")))
+}
+
+/// `POST /v1/communities/{id}/moderators/lay-down`: the caller moderates no longer, and
+/// stays a member. Where they were the last, the group is locked and chooses
+/// (`locks_when_i_leave` says it beforehand).
+async fn lay_down(State(st): State<ChatState>, headers: HeaderMap, Path(id): Path<String>, body: axum::body::Bytes) -> Response {
+    let end = match end_of_duty(&body) {
+        Ok(e) => e,
+        Err(r) => return r,
+    };
+    let (_, pen, room) = match group_to_act_in(&st, &headers, &id).await {
+        Ok(x) => x,
+        Err(r) => return r,
+    };
+    match st.rooms.lay_duty_down(&room, &pen, end.keep_what_they_did).await {
+        Ok(()) => Json(serde_json::json!({ "community_id": room.group, "i_moderate": false })).into_response(),
+        Err(r) => answer(r),
+    }
+}
+
+/// `POST /v1/communities/{id}/moderators/{key_id}/recall`: the caller wants to take the
+/// duty from a moderator, or agrees with the members who do. `done`: enough agreed.
+async fn recall(State(st): State<ChatState>, headers: HeaderMap, Path((id, holder)): Path<(String, String)>, body: axum::body::Bytes) -> Response {
+    let end = match end_of_duty(&body) {
+        Ok(e) => e,
+        Err(r) => return r,
+    };
+    let (_, pen, room) = match group_to_act_in(&st, &headers, &id).await {
+        Ok(x) => x,
+        Err(r) => return r,
+    };
+    match st.rooms.recall(&room, &pen, &holder, end.keep_what_they_did).await {
+        Ok(done) => Json(serde_json::json!({ "community_id": room.group, "key_id": holder, "done": done })).into_response(),
         Err(r) => answer(r),
     }
 }
@@ -2671,6 +2819,12 @@ pub(crate) fn routes() -> Router<ChatState> {
         .route("/v1/communities/{community_id}/leave", post(leave_community))
         .route("/v1/communities/{community_id}/moderators", get(read_moderators).post(offer_moderating))
         .route("/v1/communities/{community_id}/moderators/{attestation_id}/accept", post(accept_moderating))
+        .route("/v1/communities/{community_id}/moderators/lay-down", post(lay_down))
+        .route("/v1/communities/{community_id}/moderators/{attestation_id}/recall", post(recall))
+        .route("/v1/communities/{community_id}/election", get(read_election))
+        .route("/v1/communities/{community_id}/election/vote", post(vote_for_moderator))
+        .route("/v1/communities/{community_id}/election/decline", post(decline_moderating))
+        .route("/v1/communities/{community_id}/election/accept", post(accept_election))
         .route("/v1/communities/{community_id}/join", post(join_community))
         .route("/v1/chat", post(start_chat))
         .route(

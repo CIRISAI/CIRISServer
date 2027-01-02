@@ -117,7 +117,7 @@ fn now_i64() -> i64 {
     i64::try_from(super::now_ms()).unwrap_or(i64::MAX)
 }
 
-fn group_of(room: &RoomView) -> Result<seats::GroupId32, Refusal> {
+pub(super) fn group_of(room: &RoomView) -> Result<seats::GroupId32, Refusal> {
     seats::group_id32(&room.group).ok_or_else(|| Refusal::new(404, "community.not_found", room.group.clone()))
 }
 
@@ -150,12 +150,7 @@ impl RoomsHost {
             if r.family != family || r.iss != me {
                 continue;
             }
-            let mut ended = false;
-            for w in dir.edition2_rows_naming(&id, "target").await.map_err(store)? {
-                let Some(st) = first_statement(&self.engine, &w).await? else { continue };
-                ended |= rows::decode_statement(&st).is_ok_and(|w| w.row_type == "withdraws" && w.iss == me);
-            }
-            if !ended {
+            if !self.took_back(&id, me).await? {
                 out.push(Own {
                     row: id,
                     choice: r.payload.get_text("choice").and_then(|c| c.as_text()).map(str::to_owned),
@@ -165,6 +160,17 @@ impl RoomsHost {
             }
         }
         Ok(out)
+    }
+
+    /// Whether `me` took their row `id` back.
+    pub(super) async fn took_back(&self, id: &RowId, me: &str) -> Result<bool, Refusal> {
+        for w in self.engine.federation_directory().edition2_rows_naming(id, "target").await.map_err(store)? {
+            let Some(st) = first_statement(&self.engine, &w).await? else { continue };
+            if rows::decode_statement(&st).is_ok_and(|w| w.row_type == "withdraws" && w.iss == me) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     async fn open_reports(&self, room: &RoomView) -> Result<pm::OpenReports, Refusal> {

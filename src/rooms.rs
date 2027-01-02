@@ -308,6 +308,8 @@ pub use leave::{LeftRoom, Leaving};
 mod connect;
 pub(crate) use connect::{ContactNodeHandler, CONTACT_NODE_KIND};
 pub mod one_chat;
+/// 0.7.14: a group chooses its moderator, and takes the duty from one (#1183).
+pub mod election;
 /// Who moderates a room, and a room nobody moderates (CC 4.5.13).
 pub mod moderators;
 mod pair;

@@ -60,6 +60,9 @@ pub const FEATURE_MEMBERS: &str = "room:members-decide";
 /// `features` word: a moderator removes an item for everybody.
 pub const FEATURE_REMOVE: &str = "room:remove-for-everybody";
 
+/// `features` word: a group without a moderator chooses one, and takes the duty from one.
+pub const FEATURE_ELECTION: &str = "room:elects-a-moderator";
+
 /// Whether the node names [`FEATURE`]. Since 0.7.9. The ruling (Eric, through
 /// the Client, 2026-12-22, CIRISClient#512): the app's moderation screens stay
 /// off until moderation is proven on a real node and blocking a person holds
@@ -602,7 +605,8 @@ async fn take_back(State(st): State<ChatState>, headers: HeaderMap, Path((id, of
 /// How often a device looks at what it owes the count of the reports.
 const COUNT_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
 
-/// [`RoomsHost::settle_reports`] and the takedowns a room decided, by themselves.
+/// [`RoomsHost::settle_reports`], the takedowns a room decided and the days of its votes for
+/// a moderator, by themselves.
 pub(crate) fn spawn_count(st: ChatState) -> tokio::task::JoinHandle<()> {
     crate::workload::spawn_loop("room_reports", async move {
         let mut over = BTreeMap::new();
@@ -619,6 +623,9 @@ pub(crate) fn spawn_count(st: ChatState) -> tokio::task::JoinHandle<()> {
             let Some(pen) = crate::block_everywhere::pen_here(&st.engine, &st.rooms, &st.user_seed_dir, &node, &person).await else { continue };
             if let Err(e) = st.rooms.settle_reports(&pen, &mut over, chrono::Utc::now().timestamp_millis()).await {
                 tracing::debug!(reason = e.reason, detail = %e.detail, "reports: looked at again later");
+            }
+            if let Err(e) = st.rooms.settle_elections(&pen, chrono::Utc::now().timestamp_millis()).await {
+                tracing::debug!(reason = e.reason, detail = %e.detail, "votes for a moderator: looked at again later");
             }
         }
     })
