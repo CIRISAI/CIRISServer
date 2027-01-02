@@ -30,6 +30,9 @@
 //!    the slot key against the seated holder, and puts the row through the
 //!    accord door ([`crate::accord_halt_status::put_row`]).
 //!
+//! **The answer to a halt** (`/v1/accord/halt/confirm/…` and `/v1/accord/halt/resume/…`) goes
+//! the same two ways; what is drafted is [`crate::accord_lifecycle`]'s.
+//!
 //! Rulings that bind it (owner, 2026-12-20): the second half stays on the
 //! holder's USB key; the node assembles; the app holds no key and has no
 //! ML-DSA code. **A seed is a secret that does not end with the call**:
@@ -75,11 +78,13 @@ use axum::response::{IntoResponse, Response};
 use axum::{Json, Router};
 use base64::Engine as _;
 use ciris_persist::federation::edition2::emit::Draft;
-use ciris_persist::federation::edition2::halt::InvokeKind;
+use ciris_persist::federation::edition2::halt::{InvokeKind, LifecycleKind};
 use ciris_persist::prelude::Engine;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use zeroize::{Zeroize, Zeroizing};
+
+use crate::accord_lifecycle::Act;
 
 /// `features` word: a drill drafted and submitted from a holder's device.
 pub const FEATURE_DRILL: &str = "accord:drill:device";
@@ -98,7 +103,7 @@ pub struct Refusal {
     pub detail: String,
 }
 
-fn refusal(status: StatusCode, reason_id: &'static str, detail: impl Into<String>) -> Refusal {
+pub(crate) fn refusal(status: StatusCode, reason_id: &'static str, detail: impl Into<String>) -> Refusal {
     Refusal { status, reason_id, detail: detail.into() }
 }
 
@@ -113,33 +118,31 @@ impl IntoResponse for Refusal {
     }
 }
 
-/// The two acts these routes serve.
-fn act_name(kind: InvokeKind) -> &'static str {
-    match kind {
-        InvokeKind::Constitutional => "halt",
-        InvokeKind::Drill => "drill",
-        InvokeKind::Notify => "notify",
-    }
-}
-
 /// What the person is told the act does, before the token is tapped.
-fn effect(kind: InvokeKind) -> &'static str {
-    match kind {
-        InvokeKind::Drill => {
+fn effect(act: Act) -> &'static str {
+    match act {
+        Act::Invoke(InvokeKind::Drill) => {
             "A drill is a rehearsal of the halt. It pauses nothing. It goes to every node, and each records that you ran it."
         }
-        InvokeKind::Constitutional => {
+        Act::Invoke(InvokeKind::Constitutional) => {
             "A halt pauses every assistant on every node that receives it, at once; the nodes keep running. Unless a \
              majority of the holders confirms it, each node lifts it when its own fuse runs out (24 hours unless the \
              trust root names another)."
         }
-        InvokeKind::Notify => "A notice goes to every node. It pauses nothing.",
+        Act::Invoke(InvokeKind::Notify) => "A notice goes to every node. It pauses nothing.",
+        Act::Answer(LifecycleKind::Confirmed) => {
+            "This keeps the halt in force until a majority of the holders ends it. It counts once a majority has signed it, \
+             and only before the halt runs out."
+        }
+        Act::Answer(LifecycleKind::Active) => {
+            "This lets every assistant go on, once a majority of the holders has signed it. It ends this one halt and no other."
+        }
     }
 }
 
 /// A draft kept until it is submitted.
 struct Kept {
-    kind: InvokeKind,
+    act: Act,
     /// The owner whose session drafted it.
     owner: String,
     holder: String,
@@ -260,30 +263,47 @@ async fn seated_holder(
         })
 }
 
-/// **Draft `kind` for a seated holder** and keep it for `owner`'s submit.
+/// **Draft `act` for a seated holder** and keep it for `owner`'s submit.
 /// Answers the bytes the token signs and what the person must be shown.
 ///
 /// # Errors
-/// [`Refusal`]: the holder is not seated, the holders cannot be read, or the
-/// draft cannot be made.
+/// [`Refusal`]: the holder is not seated, the holders cannot be read, the
+/// draft cannot be made, or (an answer to a halt) what
+/// [`crate::accord_lifecycle::open`] refuses.
 pub async fn draft(
     engine: &Engine,
-    kind: InvokeKind,
+    act: impl Into<Act>,
     owner: &str,
     holder: Option<&str>,
     ed25519: Option<&[u8; 32]>,
 ) -> Result<Value, Refusal> {
     let h = seated_holder(engine, holder, ed25519).await?;
-    let asserted_at_ms = now_ms();
-    let d = crate::accord_invoke::draft_for_kid(kind, &h.kid, asserted_at_ms)
-        .map_err(|e| refusal(StatusCode::BAD_GATEWAY, "accord.device.draft_failed", format!("The act could not be drafted: {e}")))?;
+    let act = act.into();
+    let now = now_ms();
+    let (d, asserted_at_ms, valid_until_ms, counted) = match act {
+        Act::Invoke(kind) => {
+            let d = crate::accord_invoke::draft_for_kid(kind, &h.identity_ref, &h.kid, now)
+                .map_err(|e| refusal(StatusCode::BAD_GATEWAY, "accord.device.draft_failed", format!("The act could not be drafted: {e}")))?;
+            (d, now, now + crate::accord_invoke::PRESENT_WITHIN_MS, None)
+        }
+        Act::Answer(kind) => {
+            let a = crate::accord_lifecycle::open(engine, kind).await?.draft_for(&h.kid, now)?;
+            let counted = json!({
+                "names_halt": a.halt.hex(),
+                "voices_held": a.voices_held,
+                "voices_needed": a.voices_needed,
+                // What this holder's signature adds to.
+                "opens_the_row": a.voices_held.is_empty(),
+            });
+            (a.drafted, a.asserted_at_ms, a.valid_until_ms, Some(counted))
+        }
+    };
     let representative = ciris_crypto::composite::message_representative(&d.draft.sig_structure);
-    let valid_until_ms = asserted_at_ms + crate::accord_invoke::PRESENT_WITHIN_MS;
-    let name = act_name(kind);
+    let name = act.name();
     let ed_half: [u8; 32] = *h.key.ed25519_half();
     let answer_draft = d.draft.to_json();
     let draft_id = keep(Kept {
-        kind,
+        act,
         owner: owner.to_owned(),
         holder: d.holder.clone(),
         ed25519: ed_half,
@@ -346,7 +366,9 @@ pub async fn draft(
             "target": crate::accord_halt_status::ACCORD_FAMILY_KEY_ID,
             "holder": d.holder,
             "expires_at": rfc3339_ms(valid_until_ms),
-            "effect": effect(kind),
+            "effect": effect(act),
+            // An answer to a halt: which halt, and how many holders have signed this row.
+            "counted": counted,
         },
         "draft": answer_draft,
     }))
@@ -424,13 +446,14 @@ fn second_half_loopback_only() -> Refusal {
 /// # Errors
 /// [`Refusal`], each by its own id; a refusal before the door leaves the
 /// draft as it was, so the holder can try again.
-pub async fn submit(engine: &Engine, kind: InvokeKind, owner: &str, sub: Submission) -> Result<(StatusCode, Value), Refusal> {
+pub async fn submit(engine: &Engine, act: impl Into<Act>, owner: &str, sub: Submission) -> Result<(StatusCode, Value), Refusal> {
+    let act = act.into();
     let (exp, kept) = take(&sub.draft_id)?;
-    match check_and_assemble(engine, kind, owner, &kept, &sub).await {
+    match check_and_assemble(engine, act, owner, &kept, &sub).await {
         Ok(statement) => {
             used(&sub.draft_id, exp);
             drop(sub);
-            let name = act_name(kind);
+            let name = act.name();
             let answer = crate::accord_halt_status::put_row(engine, &statement).await;
             let status = answer.status();
             let bytes = axum::body::to_bytes(answer.into_body(), 1 << 20).await.unwrap_or_default();
@@ -460,7 +483,7 @@ pub async fn submit(engine: &Engine, kind: InvokeKind, owner: &str, sub: Submiss
 /// carries the draft id back so the caller can return the draft.
 async fn check_and_assemble(
     engine: &Engine,
-    kind: InvokeKind,
+    act: Act,
     owner: &str,
     kept: &Kept,
     sub: &Submission,
@@ -481,11 +504,11 @@ async fn check_and_assemble(
             "That draft is gone or too old. Start again.",
         )));
     }
-    if kept.kind != kind {
+    if kept.act != act {
         return Err(fail(refusal(
             StatusCode::BAD_REQUEST,
             "accord.device.kind_mismatch",
-            format!("This draft is a {}, not a {}. Submit it to its own route.", act_name(kept.kind), act_name(kind)),
+            format!("This draft is for {}, not for {}. Submit it to its own route.", kept.act.name(), act.name()),
         )));
     }
     if sub.ed25519_public != kept.ed25519 {
@@ -647,7 +670,7 @@ impl Drop for SubmitBody {
     }
 }
 
-async fn draft_route(kind: InvokeKind, st: St, headers: HeaderMap, body: axum::body::Bytes) -> Response {
+async fn draft_route(act: impl Into<Act>, st: St, headers: HeaderMap, body: axum::body::Bytes) -> Response {
     let owner = match owner_of_session(&st.engine, &headers).await {
         Ok(o) => o,
         Err(r) => return r.into_response(),
@@ -667,7 +690,7 @@ async fn draft_route(kind: InvokeKind, st: St, headers: HeaderMap, body: axum::b
     if holder.is_none() == ed.is_none() {
         return bad_request("Name the holder by exactly one of holder or ed25519_public_hex.").into_response();
     }
-    match draft(&st.engine, kind, &owner, holder, ed.as_ref()).await {
+    match draft(&st.engine, act, &owner, holder, ed.as_ref()).await {
         Ok(v) => Json(v).into_response(),
         Err(r) => r.into_response(),
     }
@@ -693,7 +716,7 @@ struct SubmitShape {
 /// A submit body is small: two signatures in hex, or a seed file.
 const SUBMIT_BODY_LIMIT: usize = 64 * 1024;
 
-async fn submit_route(kind: InvokeKind, st: St, req: axum::extract::Request) -> Response {
+async fn submit_route(act: impl Into<Act>, st: St, req: axum::extract::Request) -> Response {
     let (parts, body) = req.into_parts();
     let owner = match owner_of_session(&st.engine, &parts.headers).await {
         Ok(o) => o,
@@ -793,7 +816,7 @@ async fn submit_route(kind: InvokeKind, st: St, req: axum::extract::Request) -> 
         second_half,
         from_own_device: own_device,
     };
-    match submit(&st.engine, kind, &owner, sub).await {
+    match submit(&st.engine, act, &owner, sub).await {
         Ok((status, v)) => (status, Json(v)).into_response(),
         Err(r) => r.into_response(),
     }
@@ -811,8 +834,20 @@ async fn drill_submit(State(st): State<St>, req: axum::extract::Request) -> Resp
 async fn halt_submit(State(st): State<St>, req: axum::extract::Request) -> Response {
     submit_route(InvokeKind::Constitutional, st, req).await
 }
+async fn confirm_draft(State(st): State<St>, headers: HeaderMap, body: axum::body::Bytes) -> Response {
+    draft_route(LifecycleKind::Confirmed, st, headers, body).await
+}
+async fn confirm_submit(State(st): State<St>, req: axum::extract::Request) -> Response {
+    submit_route(LifecycleKind::Confirmed, st, req).await
+}
+async fn resume_draft(State(st): State<St>, headers: HeaderMap, body: axum::body::Bytes) -> Response {
+    draft_route(LifecycleKind::Active, st, headers, body).await
+}
+async fn resume_submit(State(st): State<St>, req: axum::extract::Request) -> Response {
+    submit_route(LifecycleKind::Active, st, req).await
+}
 
-/// The four routes, each over the owner's session (checked in the handler).
+/// The eight routes, each over the owner's session (checked in the handler).
 pub fn router(engine: Arc<Engine>) -> Router {
     router_on(engine, crate::host_kind::is_personal_install())
 }
@@ -825,6 +860,10 @@ pub fn router_on(engine: Arc<Engine>, personal_install: bool) -> Router {
         .route("/v1/accord/drill/submit", axum::routing::post(drill_submit))
         .route("/v1/accord/halt/draft", axum::routing::post(halt_draft))
         .route("/v1/accord/halt/submit", axum::routing::post(halt_submit))
+        .route("/v1/accord/halt/confirm/draft", axum::routing::post(confirm_draft))
+        .route("/v1/accord/halt/confirm/submit", axum::routing::post(confirm_submit))
+        .route("/v1/accord/halt/resume/draft", axum::routing::post(resume_draft))
+        .route("/v1/accord/halt/resume/submit", axum::routing::post(resume_submit))
         .with_state(St { engine, personal_install })
 }
 
@@ -847,7 +886,7 @@ mod tests {
     #[test]
     fn a_draft_is_taken_once_and_a_second_take_is_already_submitted() {
         let kept = Kept {
-            kind: InvokeKind::Drill,
+            act: InvokeKind::Drill.into(),
             owner: "alice".into(),
             holder: "h".into(),
             ed25519: [0; 32],

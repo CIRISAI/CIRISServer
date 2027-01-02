@@ -79,7 +79,16 @@ async fn routes_answer_the_owners_session_from_off_the_box_and_refuse_without_on
     a.claimed.as_ref().expect("the node is claimed");
     let router = ciris_server::accord::router(Arc::clone(&a.engine));
 
-    for path in ["/v1/accord/drill/draft", "/v1/accord/halt/draft", "/v1/accord/drill/submit", "/v1/accord/halt/submit"] {
+    for path in [
+        "/v1/accord/drill/draft",
+        "/v1/accord/halt/draft",
+        "/v1/accord/halt/confirm/draft",
+        "/v1/accord/halt/resume/draft",
+        "/v1/accord/drill/submit",
+        "/v1/accord/halt/submit",
+        "/v1/accord/halt/confirm/submit",
+        "/v1/accord/halt/resume/submit",
+    ] {
         let (st, v) = call_from(&router, OFF_BOX, "POST", path, None, Some(json!({}))).await;
         assert_eq!((st.as_u16(), v["reason_id"].as_str()), (401, Some("accord.device.owner_session_required")), "{path}: {v}");
     }
@@ -180,11 +189,12 @@ mod genesis {
     use ciris_persist::federation::edition2::fixture_genesis::{
         bundle_v2, identity_ref_of, kid_of, later_v2, test_key, TestCeremonyV2, FAMILY_KEY_ID,
     };
-    use ciris_persist::federation::edition2::halt::{self, InvokeKind, FAMILY_LIFECYCLE};
+    use ciris_persist::federation::edition2::halt::{self, InvokeKind, LifecycleKind, FAMILY_LIFECYCLE};
     use ciris_persist::federation::edition2::names::RowId;
     use ciris_persist::signing::LocalSigner;
     use ciris_persist::Engine;
     use ciris_server::accord_device::{self, SecondHalf, Submission};
+    use ciris_server::accord_lifecycle::Act;
     use ciris_server::accord_waiting::waiting_for;
     use ciris_verify_core::cde::{self, Value as Cde};
     use ed25519_dalek::{Signer as _, SigningKey};
@@ -539,6 +549,57 @@ mod genesis {
             !waiting_for(&node, None, &keys(&[1, 2, 3])).await.unwrap().iter().any(|e| e["kind"] == "accord_lifecycle"),
             "a met count leaves the list"
         );
+    }
+
+    /// One holder's act through the two device routes' own functions.
+    async fn act(node: &Engine, what: impl Into<Act> + Copy, n: u8) -> Result<(Value, Value), &'static str> {
+        let v = accord_device::draft(node, what, OWNER, Some(identity_ref_of(n).as_str()), None).await.map_err(|r| r.reason_id)?;
+        let rep = to_sign(&v);
+        let (st, out) = accord_device::submit(node, what, OWNER, submission(&v, &token(n), &rep, stick(n))).await.map_err(|r| r.reason_id)?;
+        assert_eq!(st, StatusCode::OK, "{out}");
+        Ok((v, out))
+    }
+
+    /// CC 4.2.1.3: a majority of the holders confirms a halt, and a majority ends it, each
+    /// holder from their own device. The second holder signs the row the first one opened.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_holders_confirm_a_halt_and_then_end_it_from_their_devices() {
+        let node = node(0xA7).await;
+        let dir = node.federation_directory();
+        let in_force = || async { halt::halt_in_force(dir.as_ref(), FAMILY_KEY_ID, chrono::Utc::now()).await.expect("the halt reads") };
+        for k in [LifecycleKind::Confirmed, LifecycleKind::Active] {
+            assert_eq!(act(&node, k, 2).await.err(), Some("accord.lifecycle.no_halt"), "nothing is halted");
+        }
+        let (_, halted) = act(&node, InvokeKind::Constitutional, 1).await.expect("one holder halts");
+        assert_eq!(halted["latched"], json!(true), "{halted}");
+
+        for (k, word) in [(LifecycleKind::Confirmed, "confirm"), (LifecycleKind::Active, "resume")] {
+            // The first voice opens the row and changes nothing.
+            let (drafted, first) = act(&node, k, 2).await.expect("the first voice");
+            assert_eq!((drafted["kind"].clone(), drafted["show"]["counted"]["opens_the_row"].clone()), (json!(word), json!(true)), "{drafted}");
+            assert_eq!(drafted["show"]["counted"]["names_halt"], halted["row_id"], "{drafted}");
+            assert_eq!(drafted["show"]["counted"]["voices_needed"], json!(2), "{drafted}");
+            assert_eq!(first["outcome"], "pending", "{first}");
+            let now = in_force().await.expect("one holder ends no halt");
+            assert_eq!(now.confirmed, k == LifecycleKind::Active, "and confirms none alone");
+            assert_eq!(act(&node, k, 2).await.err(), Some("accord.lifecycle.already_yours"));
+            // The second voice is on the same row, and it counts.
+            let (drafted, second) = act(&node, k, 3).await.expect("the second voice");
+            assert_eq!(drafted["show"]["counted"]["voices_held"], json!([identity_ref_of(2)]), "{drafted}");
+            assert_eq!(second["row_id"], first["row_id"], "two holders, one row");
+            assert_eq!(second["outcome"], "applied", "{second}");
+            if k == LifecycleKind::Confirmed {
+                let now = in_force().await.expect("a confirmed halt stands");
+                assert!(now.confirmed && now.remaining_ms.is_none(), "past its fuse");
+                assert_eq!(act(&node, k, 1).await.err(), Some("accord.lifecycle.already_confirmed"));
+            }
+        }
+        assert!(in_force().await.is_none(), "a majority ended it");
+        assert_eq!(act(&node, LifecycleKind::Active, 1).await.err(), Some("accord.lifecycle.no_halt"));
+
+        // It ended that halt and no other.
+        act(&node, InvokeKind::Constitutional, 3).await.expect("another holder halts");
+        assert!(in_force().await.is_some(), "the earlier end does not reach a later halt");
     }
 
     /// The ceremony routes, loopback, to build the grant and binding rows

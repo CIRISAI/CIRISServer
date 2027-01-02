@@ -36,6 +36,8 @@ pub mod accord_halt_status;
 pub mod accord_invoke;
 /// A drill or a halt drafted for a holder and signed on their own device (0.7.7, #1049).
 pub mod accord_device;
+/// The holders confirm a halt or end it: one row, several voices (CC 4.2.1.3).
+pub mod accord_lifecycle;
 /// What waits on someone, and the accord's history (0.7.7, #1050).
 pub mod accord_waiting;
 pub mod not_in_0_6;

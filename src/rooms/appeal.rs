@@ -69,7 +69,7 @@ impl RoomsHost {
 
     async fn author_of(&self, item: &RowId) -> Result<String, Refusal> {
         let r = self.row_here(item).await?;
-        r.map(|r| r.iss).ok_or_else(|| said(404, "moderation.item_not_found", "That message isn't here.", row_hex(item)))
+        r.map(|r| r.iss).ok_or_else(|| said(404, "moderation.item_not_found", "That message or file isn't in this room.", row_hex(item)))
     }
 
     /// The appeal against the removal of `item`, as the key `me` sees it. `None`: it was

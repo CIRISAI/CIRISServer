@@ -20,7 +20,13 @@ POST	/v1/accord/genesis/cosign
 POST	/v1/accord/genesis/propose
 POST	/v1/accord/halt
 GET	/v1/accord/halt-status
+POST	/v1/accord/halt/confirm
+POST	/v1/accord/halt/confirm/draft
+POST	/v1/accord/halt/confirm/submit
 POST	/v1/accord/halt/draft
+POST	/v1/accord/halt/resume
+POST	/v1/accord/halt/resume/draft
+POST	/v1/accord/halt/resume/submit
 POST	/v1/accord/halt/submit
 GET	/v1/accord/holders
 GET	/v1/accord/invocations
