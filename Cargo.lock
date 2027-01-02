@@ -616,7 +616,7 @@ dependencies = [
 [[package]]
 name = "ceg-store"
 version = "0.0.0"
-source = "git+https://www.github.com/CIRISAI/CIRISPersist?rev=0ad3321f4410ee0ada1cb7561a8513dd59fc1dbc#0ad3321f4410ee0ada1cb7561a8513dd59fc1dbc"
+source = "git+https://www.github.com/CIRISAI/CIRISPersist?rev=0457433c38efd27a9e2ac50e67cdbb0051e55d1e#0457433c38efd27a9e2ac50e67cdbb0051e55d1e"
 dependencies = [
  "crc32fast",
  "fs4",
@@ -873,7 +873,7 @@ dependencies = [
 [[package]]
 name = "ciris-persist"
 version = "63.11.0"
-source = "git+https://www.github.com/CIRISAI/CIRISPersist?rev=0ad3321f4410ee0ada1cb7561a8513dd59fc1dbc#0ad3321f4410ee0ada1cb7561a8513dd59fc1dbc"
+source = "git+https://www.github.com/CIRISAI/CIRISPersist?rev=0457433c38efd27a9e2ac50e67cdbb0051e55d1e#0457433c38efd27a9e2ac50e67cdbb0051e55d1e"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -8308,8 +8308,3 @@ checksum = "27bc9d5b815bc103f142aa054f561d9187d191692ec7c2d1e2b4737f8dbd7296"
 dependencies = [
  "zune-core",
 ]
-
-[[patch.unused]]
-name = "ciris-host-abi"
-version = "27.6.0"
-source = "git+https://www.github.com/CIRISAI/CIRISVerify?tag=v27.6.0#b3156d23a8fa748b8f6fea1b0a93bcb8227d6f57"
