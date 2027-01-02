@@ -408,6 +408,12 @@ async fn in_room_among(
                 continue;
             }
         }
+        // Its person took it back: the device is somebody else's now (#1167).
+        match ciris_persist::ask::withdrawals::withdrawals_naming(dir.as_ref(), &id).await {
+            Ok(ws) if ws.iter().any(|w| w.author.as_ref().unwrap_or(&w.signer) == &author) => continue,
+            Ok(_) => {}
+            Err(_) => whole = false,
+        }
         for st in &voices {
             let Ok(said) = ciris_persist::ask::rows::decode_statement(st) else { continue };
             if said.iss == author {

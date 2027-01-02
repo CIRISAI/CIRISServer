@@ -306,11 +306,26 @@ impl Removals {
                 nodes.insert(n);
             }
         }
+        self.given_up_in_rooms(person, own.as_deref()).await?;
         if nodes.is_empty() {
             return Ok(false);
         }
         let rooms = self.rooms.end_room_keys_of(person, &nodes).await.map_err(|r| (r.status, r.detail.to_string()))?;
         Ok(!rooms.done())
+    }
+
+    /// A device the person gave up while it could tell nobody: what was said of it
+    /// in their rooms is taken back from here (CIRISServer#1167).
+    async fn given_up_in_rooms(&self, person: &str, own: Option<&str>) -> Result<(), (u16, String)> {
+        let dir = self.engine.federation_directory();
+        let nodes = self.rooms.nodes_in_own_rooms(person).await.map_err(|r| (r.status, r.detail.to_string()))?;
+        for n in nodes.into_iter().filter(|n| own != Some(n.as_str())) {
+            let said = crate::owner_binding_ends::stated_by(dir.as_ref(), person, &n).await.map_err(|e| (503, e))?;
+            if let (true, Some(ended)) = (said.live.is_empty(), said.ended_at_ms) {
+                self.rooms.not_my_device_in_rooms(person, &n, ended).await.map_err(|r| (r.status, r.detail.to_string()))?;
+            }
+        }
+        Ok(())
     }
 }
 

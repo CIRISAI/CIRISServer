@@ -11,7 +11,7 @@
 //! is reached at (`RoomsHost::ensure_in_room_binding`).
 
 use super::{identity_ref, store, Refusal, RoomsHost, Voice, Writer};
-use ciris_persist::ask::produce::GroupKind;
+use ciris_persist::ask::produce::{self as pr, GroupKind};
 use ciris_persist::ask::seats::RemovalStep;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -89,6 +89,76 @@ impl RoomsHost {
             }
         }
         Ok(n)
+    }
+
+    /// **What the person said about `node` in their rooms is over** (CIRISServer#1167).
+    ///
+    /// In a private room a person states which of their devices stands for them
+    /// there. Left standing when the device is somebody else's, that statement and
+    /// the new owner's are two about one device, and persist gives the device
+    /// nothing in that room for either. So whoever gives it up takes the statement
+    /// back, in each room, at the statement's own reach: its members learn it and
+    /// nobody else does. Any device of the person's in the room may sign it.
+    ///
+    /// `said_until_ms`: nothing newer is touched; the person may have the device
+    /// again. Answers how many were taken back.
+    ///
+    /// # Errors
+    /// The sealed store's. A room that fails alone is logged.
+    pub(crate) async fn not_my_device_in_rooms(&self, person: &str, node: &str, said_until_ms: u64) -> Result<usize, Refusal> {
+        let dir = self.engine.federation_directory();
+        let fam = ciris_verify_core::namespace_match::family_id(crate::auth::ownership::OWNERSHIP_FAMILY);
+        let about = dir.edition2_statements_about(&fam, node).await.map_err(store)?;
+        let mut taken_back = BTreeSet::new();
+        for st in &about {
+            if let Ok(r) = ciris_persist::ask::rows::decode_statement(st) {
+                if r.row_type == "withdraws" {
+                    taken_back.extend(r.names.iter().filter(|n| n.role == "target").map(|n| n.row));
+                }
+            }
+        }
+        let mut n = 0;
+        for v in self.voices().await?.all().await.map_err(store)?.into_iter().filter(|v| v.person == person) {
+            let w = v.writer().await.map_err(store)?;
+            let mut done = BTreeSet::new();
+            for st in &about {
+                let Some((voice, _, room)) = crate::room_binding::in_room_binding_of(st) else { continue };
+                let Ok(r) = ciris_persist::ask::rows::decode_statement(st) else { continue };
+                let standing = !taken_back.contains(&r.row_id) && r.asserted_at_ms <= said_until_ms;
+                if room != v.group || voice != w.iss() || r.iss != voice || !standing || !done.insert(r.row_id) {
+                    continue;
+                }
+                let signed = async {
+                    let head = v.head().map_err(store)?;
+                    let d = pr::claim_withdraw_voiced(&w.pen, st, None, Some(&head), &[], super::now_ms())
+                        .map_err(|e| super::write_failed("a device is no longer the person's in a room", e))?;
+                    self.sign_put(&w, &d, "a device is no longer the person's in a room").await
+                };
+                match signed.await {
+                    Ok(_) => n += 1,
+                    Err(why) => tracing::info!(room = %v.group, node, why = %why, "a given-up device: what was said of it in a room stands for now"),
+                }
+            }
+        }
+        if n > 0 {
+            tracing::info!(node, rooms = n, "a given-up device: what the person said of it in their rooms is taken back");
+            self.wake().await;
+        }
+        Ok(n)
+    }
+
+    /// The nodes that stand for `person` in the private rooms this device is in.
+    ///
+    /// # Errors
+    /// The sealed store's.
+    pub(crate) async fn nodes_in_own_rooms(&self, person: &str) -> Result<BTreeSet<String>, Refusal> {
+        let mut out = BTreeSet::new();
+        for v in self.voices().await?.all().await.map_err(store)?.into_iter().filter(|v| v.person == person) {
+            let voice = v.writer().await.map_err(store)?.iss().to_owned();
+            let at = crate::room_binding::nodes_in_room_by(&self.engine, &v.group, &BTreeSet::from([voice])).await;
+            out.extend(at.into_iter().map(|i| i.node));
+        }
+        Ok(out)
     }
 
     /// The person saw on THIS device that it is to be removed: its keys in the

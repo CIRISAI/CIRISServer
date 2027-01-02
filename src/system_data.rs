@@ -1017,6 +1017,15 @@ async fn end_ownership_then_clear(
         somebody |= reach.somebody;
         not_connected = not_connected.max(Some(reach.contacts_not_connected));
     }
+    // In their private rooms too: left standing there, the device would get
+    // nothing in a room its next owner is in as well (#1167). It is told to the
+    // rooms' members, so none of it goes into the file the next owner finds.
+    if let (Some(rooms), ResetOwnership::Ended { node, .. }) = (&st.rooms, &ownership) {
+        match rooms.not_my_device_in_rooms(&node.owner, &node.node, node.at_ms).await {
+            Ok(n) => somebody |= n > 0 && crate::mesh_runtime::current().is_some_and(|m| !m.attributed_peers().is_empty()),
+            Err(e) => tracing::warn!(why = %e, "what was said of this device in its owner's rooms could not be taken back here; their other devices do it"),
+        }
+    }
     // Nobody can say who has TAKEN a row, only who a link stands to: with
     // somebody there the act waits for as long as a row takes to leave, with
     // nobody there it does not.
