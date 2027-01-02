@@ -14,6 +14,7 @@
 //! | `POST /v1/chat/{id}/items/{item}/clear` | the flag's signer | a withdrawal of each standing flag of theirs on the item |
 //! | `POST /v1/chat/{id}/items/{item}/reveal` | a member | the member's own `view_consent:{class}` for each class flagged on the item |
 //! | `POST /v1/chat/{id}/items/{item}/hide` | a member | a withdrawal of the member's own standing consents on the item: held again (CC 4.5.13) |
+//! | `POST /v1/chat/{id}/items/{item}/remove` `{"why"}` | a moderator | the item is gone for everybody, deleted after 30 days (`crate::rooms::takedown`) |
 //! | `GET /v1/chat/{id}/items/{item}/moderation` | a member, or a delegate with `chat_read` | the flags on the item as persist reads them |
 //! | `GET /v1/chat/{id}/reports` | a member, or a delegate with `chat_read` | the open reports: about what, by whom, until when, the caller's own vote |
 //! | `POST /v1/chat/{id}/reports/{report}/answer` `{"answer", "as_member"}` | a member | `keep` or `remove`: a vote, or a moderator's word that settles it |
@@ -55,6 +56,9 @@ pub const FEATURE: &str = "room:moderation";
 /// The word for the members' part (CC 4.5.13): any member reports an item, the room
 /// votes, and members can object to what a moderator did. Since 0.7.14.
 pub const FEATURE_MEMBERS: &str = "room:members-decide";
+
+/// `features` word: a moderator removes an item for everybody.
+pub const FEATURE_REMOVE: &str = "room:remove-for-everybody";
 
 /// Whether the node names [`FEATURE`]. Since 0.7.9. The ruling (Eric, through
 /// the Client, 2026-12-22, CIRISClient#512): the app's moderation screens stay
@@ -149,13 +153,15 @@ pub async fn held_for_viewer(rooms: &RoomsHost, room: &RoomView, items: &[RowId]
     };
     let now = chrono::Utc::now().timestamp_millis();
     let dir = rooms.engine.federation_directory();
-    // An item no flag names is shown, and with no flag held here no flag names
-    // one. Persist looks for them in a scan of the whole store, which it carries
+    // An item no flag and no removal names is shown, and with none held here none
+    // names one. Persist looks for them in a scan of the whole store, which it carries
     // on at every change: an open chat asks this every few seconds.
-    if let Ok(flags) = ciris_persist::ask::rows::rows_by_family(dir.as_ref(), &rooms::flag_family()).await {
-        if flags.is_empty() {
-            return items.iter().map(|i| (*i, Hold::Shown)).collect();
-        }
+    let mut none = true;
+    for family in [rooms::flag_family(), rooms::takedown::notice_family()] {
+        none &= ciris_persist::ask::rows::rows_by_family(dir.as_ref(), &family).await.is_ok_and(|held| held.is_empty());
+    }
+    if none {
+        return items.iter().map(|i| (*i, Hold::Shown)).collect();
     }
     let page = match items_view(dir.as_ref(), &gid, items, &viewer.to_owned(), now).await {
         Ok(p) => p,
@@ -511,6 +517,23 @@ struct AnswerBody {
     as_member: bool,
 }
 
+/// `POST /v1/chat/{id}/items/{item}/remove`.
+async fn remove(State(st): State<ChatState>, headers: HeaderMap, Path((id, item)): Path<(String, String)>, body: axum::body::Bytes) -> Response {
+    let (owner, pen) = match actor(&st, &headers).await {
+        Ok(x) => x,
+        Err(r) => return r,
+    };
+    let b = if body.is_empty() { Ok(ObjectBody::default()) } else { serde_json::from_slice::<ObjectBody>(&body) };
+    let Ok(b) = b else {
+        return malformed("the body is {\"why\"?: string}");
+    };
+    let (room, row) = match room_and_item(&st, &owner, &id, &item).await {
+        Ok(x) => x,
+        Err(r) => return r,
+    };
+    wrote(&room, st.rooms.take_down(&room, &pen, &row, b.why.as_deref()).await.map(|r| vec![r]))
+}
+
 /// What an act wrote.
 fn wrote(room: &RoomView, r: Result<Vec<RowId>, Refusal>) -> Response {
     match r {
@@ -588,8 +611,8 @@ pub(crate) fn spawn_count(st: ChatState) -> tokio::task::JoinHandle<()> {
                 () = crate::node_control::stopping() => break,
                 () = tokio::time::sleep(COUNT_EVERY) => {}
             }
-            if let Err(e) = st.engine.takedown_sweep().await {
-                tracing::debug!(error = %e, "reports: the takedowns are looked at again later");
+            if let Err(e) = st.rooms.settle_takedowns(chrono::Utc::now().timestamp_millis()).await {
+                tracing::debug!(reason = e.reason, detail = %e.detail, "moderation: what was removed is looked at again later");
             }
             let Ok(node) = crate::node_key::this_node_id(&st.engine).await else { continue };
             let Ok(Some(person)) = crate::auth::ownership::node_owner(&st.engine, &node).await else { continue };
@@ -642,6 +665,7 @@ pub(crate) fn routes() -> Router<ChatState> {
         .route("/v1/chat/{community_id}/answers/{row_id}/take-back", post(take_back))
         .route("/v1/chat/{community_id}/items/{item_id}/flag", post(flag))
         .route("/v1/chat/{community_id}/items/{item_id}/clear", post(clear))
+        .route("/v1/chat/{community_id}/items/{item_id}/remove", post(remove))
         .route("/v1/chat/{community_id}/items/{item_id}/reveal", post(reveal))
         .route("/v1/chat/{community_id}/items/{item_id}/hide", post(hide))
         .route("/v1/chat/{community_id}/items/{item_id}/moderation", get(read))

@@ -101,6 +101,7 @@ POST	/v1/chat/{community_id}/items/{item_id}/clear
 POST	/v1/chat/{community_id}/items/{item_id}/flag
 POST	/v1/chat/{community_id}/items/{item_id}/hide
 GET	/v1/chat/{community_id}/items/{item_id}/moderation
+POST	/v1/chat/{community_id}/items/{item_id}/remove
 POST	/v1/chat/{community_id}/items/{item_id}/reveal
 GET	/v1/chat/{community_id}/messages
 POST	/v1/chat/{community_id}/messages

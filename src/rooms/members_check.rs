@@ -61,6 +61,8 @@ pub struct RoomReports {
 pub struct ActView {
     /// The act's row, hex.
     pub act_id: String,
+    /// `withheld`, or `removed` for everybody.
+    pub what: &'static str,
     /// The moderator's key.
     pub by: String,
     /// The caller did it.
@@ -299,11 +301,18 @@ impl RoomsHost {
     pub async fn acts_on(&self, room: &RoomView, person: &str, item: &RowId) -> Result<Vec<ActView>, Refusal> {
         let me = self.speaker(room, person).await?.unwrap_or_default();
         let mut out = Vec::new();
-        for f in self.item_flags(room, item).await?.flags.iter().filter(|f| f.by_moderator && !f.cleared) {
-            let Some(id) = super::row_of_hex(&f.flag_attestation_id) else { continue };
+        let held = self.item_flags(room, item).await?.flags;
+        let held = held.iter().filter(|f| f.by_moderator && !f.cleared).filter_map(|f| super::row_of_hex(&f.flag_attestation_id)).map(|id| (id, "withheld"));
+        let removed = self.notices_on(item).await?;
+        for (id, what) in held.chain(removed.into_iter().map(|id| (id, "removed"))) {
             let s = self.act_standing(room, &id).await?;
+            // A notice of somebody who holds no such duty took nothing away.
+            if what == "removed" && !s.in_force && s.standing == Standing::Stands {
+                continue;
+            }
             out.push(ActView {
-                act_id: f.flag_attestation_id.clone(),
+                act_id: hex_id(&id),
+                what,
                 mine: s.author == me,
                 by: s.author,
                 standing: match s.standing {

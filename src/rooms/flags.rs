@@ -94,7 +94,7 @@ impl RoomsHost {
     /// The item's statement, when it is a message or a file of `room`
     /// (`community_id` names the room). Anything else is not found: a flag
     /// names a content row of the room it is raised in.
-    async fn room_item(&self, room: &RoomView, item: &RowId) -> Result<ciris_persist::federation::edition2::door::AdmittedRow, Refusal> {
+    pub(super) async fn room_item(&self, room: &RoomView, item: &RowId) -> Result<ciris_persist::federation::edition2::door::AdmittedRow, Refusal> {
         let nf = || Refusal::new(404, "moderation.item_not_found", format!("no message or file {} in room {}", hex_id(item), room.group));
         let st = first_statement(&self.engine, item).await?.ok_or_else(nf)?;
         let r = rows::decode_statement(&st).map_err(store)?;

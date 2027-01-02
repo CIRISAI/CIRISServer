@@ -14,6 +14,8 @@
 //!   member ([`RoomsHost::offer_duty`]) and the member accepts
 //!   ([`RoomsHost::accept_duty`]). With two moderators or more, more than half of
 //!   them have to agree to a further one; each says so with the same offer.
+//! - **With the duty goes the one to remove something for everybody** (`takedown`, a
+//!   duty of its own: [`super::takedown`]), in a second row that is accepted with the first.
 //! - **A moderator is an adult, and says so** (CIRISServer#1184): the acceptance is a
 //!   row of their own that states `adult`. Who accepted without it
 //!   holds the duty until the kernel asks for it, and is asked before that
@@ -95,7 +97,7 @@ impl RoomsHost {
 
     /// Persist's reading, kept until a statement changes: the list asks it of
     /// every group.
-    async fn duties(&self, group: &str) -> Result<Duties, seats::AskError> {
+    pub(super) async fn duties(&self, group: &str) -> Result<Duties, seats::AskError> {
         let dir = self.engine.federation_directory();
         self.duties.get(dir.as_ref(), group, ciris_persist::ask::in_force::duty_holders(dir.as_ref(), group)).await
     }
@@ -114,7 +116,7 @@ impl RoomsHost {
         let now = held.get(FOUNDING_DUTY).cloned().unwrap_or_default();
         let mut offers = Vec::new();
         for member in room.roster.iter().filter(|m| !now.contains(*m)) {
-            for (row, mut by) in self.offered_to(&room.group, member).await? {
+            for (row, mut by) in self.offered_to(&room.group, member, FOUNDING_DUTY).await? {
                 let accepted = by.remove(member);
                 offers.push(DutyOffer { row, to: member.clone(), by, accepted });
             }
@@ -123,9 +125,9 @@ impl RoomsHost {
         Ok(Moderators { now, locked, offers })
     }
 
-    /// The rows that give `member` the duty of `group` and were not taken back, each
+    /// The rows that give `member` the `duty` in `group` and were not taken back, each
     /// with who signed it.
-    async fn offered_to(&self, group: &str, member: &str) -> Result<BTreeMap<RowId, BTreeSet<String>>, Refusal> {
+    async fn offered_to(&self, group: &str, member: &str, duty: &str) -> Result<BTreeMap<RowId, BTreeSet<String>>, Refusal> {
         let undecided = |e: String| said(503, "community.undecided", "The room has no member list yet.", e);
         let Some(family) = family_of_dimension(ciris_persist::federation::self_at_login::DIMENSION_DELEGATES_TO) else {
             return Err(undecided("the family of a conferral is not registered".to_owned()));
@@ -141,7 +143,7 @@ impl RoomsHost {
             }
             if r.row_type == "withdraws" {
                 ended.extend(r.names.iter().filter(|n| n.role == "target").map(|n| n.row));
-            } else if r.row_type == "delegates_to" && offers_moderating(&r.payload) {
+            } else if r.row_type == "delegates_to" && offers(&r.payload, duty) {
                 of_them.entry(r.row_id).or_default().insert(r.iss);
             }
         }
@@ -170,7 +172,7 @@ impl RoomsHost {
             return Ok(None);
         }
         let mut owed = None;
-        for (row, by) in self.offered_to(&room.group, me).await? {
+        for (row, by) in self.offered_to(&room.group, me, FOUNDING_DUTY).await? {
             if self.said_adult(&row, me).await? {
                 return Ok(None);
             }
@@ -216,11 +218,23 @@ impl RoomsHost {
         if there.now.contains(member) {
             return Err(said(409, "community.moderates_already", "That person already moderates this group.", member));
         }
-        if let Some(open) = there.offers.iter().find(|o| o.to == member) {
-            if open.by.contains(w.iss()) {
-                return Err(said(409, "community.offered_already", "You have already asked that person to moderate this group.", row_hex(&open.row)));
-            }
-            return self.voice_an_offer(room, &w, &open.row).await;
+        if let Some(open) = there.offers.iter().find(|o| o.to == member && o.by.contains(w.iss())) {
+            return Err(said(409, "community.offered_already", "You have already asked that person to moderate this group.", row_hex(&open.row)));
+        }
+        // Both while the caller is still the only one: two give a duty together.
+        let removes = self.give_self_takedown(room, &w).await?;
+        let id = self.give_duty(room, &w, member, FOUNDING_DUTY).await?;
+        if removes {
+            self.give_duty(room, &w, member, super::takedown::TAKEDOWN).await?;
+        }
+        Ok(id)
+    }
+
+    /// `w` gives `member` the `duty` in `room`, with their own voice in the row another
+    /// moderator began, where there is one.
+    pub(super) async fn give_duty(&self, room: &RoomView, w: &Writer, member: &str, duty: &str) -> Result<RowId, Refusal> {
+        if let Some((open, by)) = self.offered_to(&room.group, member, duty).await?.pop_first() {
+            return if by.contains(w.iss()) { Ok(open) } else { self.voice_an_offer(room, w, &open).await };
         }
         let (head, further) = self.heads(&room.group).await?;
         let mut heads = vec![head];
@@ -230,7 +244,7 @@ impl RoomsHost {
             &w.pen,
             &DutyConferral {
                 delegate: member,
-                duty: FOUNDING_DUTY,
+                duty,
                 valid_until_ms: None,
                 room: &room.group,
                 head: &head,
@@ -239,8 +253,8 @@ impl RoomsHost {
             },
         )
         .map_err(|e| write_failed("duty_conferral", e))?;
-        let (id, _) = self.sign_put(&w, &d, "duty_conferral").await?;
-        self.take_round(room, &w, &id).await?;
+        let (id, _) = self.sign_put(w, &d, "duty_conferral").await?;
+        self.take_round(room, w, &id).await?;
         Ok(id)
     }
 
@@ -262,6 +276,7 @@ impl RoomsHost {
             if adult && self.statement_owed(room, w.iss()).await? == Some(*row) {
                 self.say_adult(room, &w, voice.as_ref(), row).await?;
             }
+            self.accept_removing(room, &w, voice.as_ref(), adult).await?;
             return Ok(true);
         }
         let Some(offer) = there.offers.iter().find(|o| o.row == *row && o.to == w.iss()) else {
@@ -274,7 +289,21 @@ impl RoomsHost {
         if !offer.accepted {
             self.voice_an_offer(room, &w, row).await?;
         }
+        self.accept_removing(room, &w, voice.as_ref(), adult).await?;
         Ok(self.moderators(room).await?.now.contains(w.iss()))
+    }
+
+    /// With the offer to moderate goes the one to remove something for everybody.
+    async fn accept_removing(&self, room: &RoomView, w: &Writer, voice: Option<&super::Voice>, adult: bool) -> Result<(), Refusal> {
+        for (row, by) in self.offered_to(&room.group, w.iss(), super::takedown::TAKEDOWN).await? {
+            if adult && !self.said_adult(&row, w.iss()).await? {
+                self.say_adult(room, w, voice, &row).await?;
+            }
+            if !by.contains(w.iss()) {
+                self.voice_an_offer(room, w, &row).await?;
+            }
+        }
+        Ok(())
     }
 
     async fn voice_an_offer(&self, room: &RoomView, w: &Writer, row: &RowId) -> Result<RowId, Refusal> {
@@ -286,7 +315,7 @@ impl RoomsHost {
     }
 
     /// Every voice of `row` to the others now, and not with the next round.
-    async fn take_round(&self, room: &RoomView, w: &Writer, row: &RowId) -> Result<(), Refusal> {
+    pub(super) async fn take_round(&self, room: &RoomView, w: &Writer, row: &RowId) -> Result<(), Refusal> {
         if room.private {
             let to: Vec<String> = room.roster.iter().filter(|k| k.as_str() != w.iss()).cloned().collect();
             let sts = self.voices_of_row(row).await?;
@@ -323,6 +352,6 @@ fn states_adult(pen: &pr::Pen, draft: &super::Draft) -> Result<super::Draft, Str
     .map_err(|e| e.to_string())
 }
 
-fn offers_moderating(p: &ciris_verify_core::cde::Value) -> bool {
-    p.get_text("scope").and_then(|v| v.as_array()).is_some_and(|s| s.len() == 1 && s[0].as_text() == Some(FOUNDING_DUTY))
+fn offers(p: &Value, duty: &str) -> bool {
+    p.get_text("scope").and_then(|v| v.as_array()).is_some_and(|s| s.len() == 1 && s[0].as_text() == Some(duty))
 }

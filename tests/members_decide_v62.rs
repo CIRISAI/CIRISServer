@@ -1,6 +1,7 @@
 //! What the members of a private room decide about what is in it (CC 4.5.13;
 //! CIRISServer#665, #873), on two nodes: a report and its votes, a moderator's keep,
-//! what becomes of a report nobody answers, and an objection.
+//! what becomes of a report nobody answers, what a moderator removes for everybody, and
+//! an objection.
 //!
 //! `timeout 1500 cargo test --test members_decide_v62 -- --nocapture --test-threads=1`
 
@@ -133,6 +134,81 @@ async fn what_nobody_answers_for_is_taken_away() {
         let e = dir.purge_execution(&rooms::hex_of(&report)).await.expect("read").expect("still written down");
         assert!(e.finalized_at.is_some(), "{e:?}");
     }
+    for n in [&a, &b] {
+        let _ = std::fs::remove_dir_all(&n.home);
+    }
+}
+
+/// A moderator removes a message and its edit for everybody: gone on both devices at
+/// once, deleted after 30 days, and what is beside it stays. A member can't.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_moderator_removes_an_item_for_everybody() {
+    let (a, b, on_a, on_b) = pair().await;
+    let m = b.rooms.send(&on_b, &b.pen, &rooms::text_inner("first words"), None).await.expect("send").id;
+    b.rooms.edit(&on_b, &b.pen, &m, &rooms::text_inner("second words")).await.expect("edit");
+    let other = b.rooms.send(&on_b, &b.pen, &rooms::text_inner("and this is fine"), None).await.expect("send").id;
+    assert!(text_on(&a, &on_a, &m).await && text_on(&a, &on_a, &other).await, "A never had the messages");
+    let words = |n: &Node, room: &RoomView| {
+        let (rooms, room, me) = (n.rooms.clone(), room.clone(), n.pen.iss().to_owned());
+        async move { format!("{:?}", rooms.messages(&room, &me).await.expect("read")) }
+    };
+    let edited = rooms_support::until(120, || async {
+        let _ = a.rooms.read_mail(&a.pen).await;
+        words(&a, &on_a).await.contains("second words").then_some(())
+    })
+    .await;
+    assert!(edited.is_some(), "A never had the edit");
+
+    let no = b.rooms.take_down(&on_b, &b.pen, &other, None).await.expect_err("B moderates nothing");
+    assert_eq!((no.status, no.reason), (403, "community.not_a_moderator"), "{no:?}");
+    let act = a.rooms.take_down(&on_a, &a.pen, &m, Some("insults somebody")).await.expect("A removes it");
+    assert_eq!(a.rooms.take_down(&on_a, &a.pen, &m, None).await.expect("again"), act, "one removal of one item");
+    let gone = rooms_support::until(120, || async {
+        let _ = b.rooms.read_mail(&b.pen).await;
+        b.rooms.acts_on(&on_b, b.pen.iss(), &m).await.ok().filter(|a| a.len() == 1)
+    })
+    .await
+    .expect("B never heard of the removal");
+    assert_eq!((gone[0].what, gone[0].standing, gone[0].mine, gone[0].can_be_lifted), ("removed", "stands", false, false), "{gone:?}");
+
+    let now = chrono::Utc::now().timestamp_millis();
+    for (n, room) in [(&a, &on_a), (&b, &on_b)] {
+        n.rooms.settle_takedowns(now).await.expect("carried out");
+        let me = n.rooms.speaker(room, n.pen.iss()).await.unwrap().expect("a key");
+        let held = held_for_viewer(&n.rooms, room, &[m, other], &me).await;
+        assert_eq!(held.get(&m), Some(&Hold::Held { flags: Vec::new(), classes: Vec::new() }), "removed, and nobody can look behind it");
+        assert_eq!(held.get(&other), Some(&Hold::Shown));
+        let text = words(n, room).await;
+        assert!(!text.contains("first words") && !text.contains("second words"), "{text}");
+        assert!(text.contains("and this is fine"), "{text}");
+        let dir = n.engine.federation_directory();
+        let id = rooms::hex_of(&act);
+        assert!(dir.purge_execution(&id).await.expect("read").expect("carried out here").finalized_at.is_none());
+        assert_eq!(n.rooms.settle_takedowns(now + 20 * DAY_MS).await.expect("too early"), 0);
+        assert_eq!(n.rooms.settle_takedowns(now + 40 * DAY_MS).await.expect("after 30 days"), 2, "the message and its edit");
+        assert!(dir.purge_execution(&id).await.expect("read").expect("still written down").finalized_at.is_some());
+        assert!(words(n, room).await.contains("and this is fine"));
+    }
+
+    // B moderates as well, and then B can.
+    let bob = b.rooms.speaker(&on_b, b.pen.iss()).await.unwrap().expect("B's key");
+    let offer = a.rooms.offer_duty(&on_a, &a.pen, &bob).await.expect("A asks B to moderate");
+    let accepted = rooms_support::until(120, || async {
+        let _ = b.rooms.read_mail(&b.pen).await;
+        b.rooms.accept_duty(&on_b, &b.pen, &offer, true).await.ok().filter(|now| *now)
+    })
+    .await;
+    assert!(accepted.is_some(), "B never moderated");
+    let theirs = a.rooms.send(&on_a, &a.pen, &rooms::text_inner("A's own"), None).await.expect("send").id;
+    assert!(text_on(&b, &on_b, &theirs).await, "B never had it");
+    let took = rooms_support::until(60, || async {
+        let _ = b.rooms.read_mail(&b.pen).await;
+        // The second row comes by itself and may be a moment later.
+        let _ = b.rooms.accept_duty(&on_b, &b.pen, &offer, true).await;
+        b.rooms.take_down(&on_b, &b.pen, &theirs, None).await.ok()
+    })
+    .await;
+    assert!(took.is_some(), "B can't remove: {:?}", b.rooms.take_down(&on_b, &b.pen, &theirs, None).await);
     for n in [&a, &b] {
         let _ = std::fs::remove_dir_all(&n.home);
     }
