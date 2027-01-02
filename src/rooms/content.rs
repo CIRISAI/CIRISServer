@@ -18,6 +18,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use super::{family_of_dimension, first_statement, ref_of, rows, store, text_of, Refusal, RoomsHost, RowId};
 use super::{CHAT_DIMENSION, FILE_DIMENSION};
 use crate::shared_read::KeptReadings;
+use ciris_persist::ask::seats::room_content::WhyOut;
 
 /// What a content row says about itself, as far as a reading picks by it.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -112,6 +113,39 @@ pub(super) struct Content {
     remembered: Mutex<Remembered>,
     /// By family, while no statement of the store changes.
     of_rooms: KeptReadings<Arc<ByRoom>>,
+    /// How many rows were last left out as written after their author had gone.
+    left_out: std::sync::atomic::AtomicUsize,
+}
+
+/// How a member's stay in a room ended, as the newest row that ended it says.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct End {
+    at_ms: u64,
+    /// How many of the member's rows it names as theirs until then.
+    names: usize,
+}
+
+/// The most rows an end can name: with so many named there may be older ones.
+const NAMED_MAX: usize = ciris_persist::federation::edition2::produce::TRUSTED_THROUGH_MAX;
+
+/// **Whether a row that is out of its room's content was written after its author had
+/// gone** (CC 3.1.3.2; CIRISServer#1134), and is shown to nobody.
+///
+/// Persist says what is out of the content. That alone hides too much: an end holds 64
+/// rows good at most, what would hold more is not read yet, and an end signed by a
+/// server before 0.7.14 names none. So a row goes only where it can't be one of before:
+/// - it stands on the end of the stay, or on a later list of members;
+/// - it came here after the end, and says itself that it is younger;
+/// - it came here after the end, and the end names everything its signer had of the
+///   author (fewer than it could name), and not this.
+fn written_after(why: WhyOut, came_after_end: Option<bool>, at_ms: u64, end: Option<End>) -> bool {
+    match why {
+        WhyOut::AfterEnd => true,
+        WhyOut::NotHeldGood => {
+            came_after_end == Some(true) && end.is_some_and(|e| at_ms > e.at_ms || (1..NAMED_MAX).contains(&e.names))
+        }
+        _ => false,
+    }
 }
 
 impl Content {
@@ -171,7 +205,62 @@ impl RoomsHost {
                 out.entry(room).or_default().push((id, facts));
             }
         }
+        let gone = self.written_after_going(&out).await;
+        if !gone.is_empty() {
+            out.values_mut().for_each(|rows| rows.retain(|(id, _)| !gone.contains(id)));
+        }
         Ok(Arc::new(out))
+    }
+
+    /// The rows of `held` that somebody wrote after they had left their room or were
+    /// removed from it. Nothing is left out where that can't be read.
+    async fn written_after_going(&self, held: &ByRoom) -> HashSet<RowId> {
+        let out = match self.engine.rooms_content_out().await {
+            Ok(o) => o,
+            Err(e) => {
+                tracing::warn!(error = %e, "rooms: what was written after somebody had gone is not told apart now");
+                return HashSet::new();
+            }
+        };
+        let mut gone = HashSet::new();
+        for (room, r) in &out {
+            let Some(rows) = held.get(room.as_str()) else { continue };
+            let at: HashMap<&RowId, u64> = rows.iter().map(|(id, f)| (id, f.at_ms)).collect();
+            let mut ends: HashMap<&str, Option<End>> = HashMap::new();
+            for o in &r.out {
+                let Some(at_ms) = at.get(&o.row) else { continue };
+                let end = match ends.get(o.author.as_str()) {
+                    Some(e) => *e,
+                    None => {
+                        let e = self.end_of_stay(room, &o.author).await;
+                        ends.insert(&o.author, e);
+                        e
+                    }
+                };
+                if written_after(o.why, o.came_after_end, *at_ms, end) {
+                    gone.insert(o.row);
+                }
+            }
+        }
+        if self.content.left_out.swap(gone.len(), std::sync::atomic::Ordering::Relaxed) != gone.len() {
+            tracing::info!(rows = gone.len(), "rooms: written after their author had gone, and shown to nobody");
+        }
+        gone
+    }
+
+    /// The newest removal or resignation of `member` in `room` that is held here.
+    async fn end_of_stay(&self, room: &str, member: &str) -> Option<End> {
+        let family = family_of_dimension(super::REMOVAL_DIMENSION)?;
+        let held = self.engine.federation_directory().edition2_statements_about(&family, member).await.ok()?;
+        held.iter()
+            .filter_map(|st| rows::decode_statement(st).ok())
+            .filter(|r| text_of(&r.payload, "community_id").as_deref() == Some(room))
+            .filter(|r| {
+                let d = text_of(&r.payload, ciris_persist::federation::envelope::paths::DIMENSION);
+                matches!(d.as_deref(), Some(super::REMOVAL_DIMENSION | super::RESIGNATION_DIMENSION))
+            })
+            .map(|r| End { at_ms: r.asserted_at_ms, names: r.names.iter().filter(|n| n.role == "trusted_through").count() })
+            .max_by_key(|e| e.at_ms)
     }
 }
 
@@ -212,6 +301,28 @@ mod tests {
         rows.push(row(8, 9_999, said("scores", Some(CHAT_DIMENSION), None)));
         assert_eq!(newest(&rows, 1_000), Some(1_000), "a date to come counts as now");
         assert_eq!(newest(&[], 1_000), None);
+    }
+
+    /// What was written before somebody went stays, also where it is out of the content
+    /// by the letter; what was written after is shown to nobody.
+    #[test]
+    fn only_what_was_written_after_somebody_had_gone_is_left_out() {
+        let end = |names| Some(End { at_ms: 100, names });
+        // On a list of members later than the end: nothing else is asked.
+        assert!(written_after(WhyOut::AfterEnd, None, 1, None));
+        // By the list of before, from a device that had not heard of the removal.
+        assert!(written_after(WhyOut::NotHeldGood, Some(true), 150, end(0)), "an older server's end");
+        assert!(written_after(WhyOut::NotHeldGood, Some(true), 150, end(3)));
+        // Dated back: the end names all there was, and not this.
+        assert!(written_after(WhyOut::NotHeldGood, Some(true), 50, end(3)));
+        // Older ones behind the 64 that an end can name, and those of an end that names none.
+        assert!(!written_after(WhyOut::NotHeldGood, Some(true), 50, end(NAMED_MAX)));
+        assert!(!written_after(WhyOut::NotHeldGood, Some(true), 50, end(0)));
+        // It was here before the end was.
+        assert!(!written_after(WhyOut::NotHeldGood, Some(false), 150, end(3)));
+        assert!(!written_after(WhyOut::NotHeldGood, None, 150, end(3)));
+        // Taken back by its author: the list says so at its place.
+        assert!(!written_after(WhyOut::Retracted, Some(true), 150, end(3)));
     }
 
     #[test]

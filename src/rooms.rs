@@ -2188,6 +2188,18 @@ impl RoomsHost {
         }
     }
 
+    /// The newest messages and files of `member` in `group`, for the row that ends their
+    /// stay: it holds these good, 64 at most. None where they do not read now.
+    async fn wrote_here(&self, group: &str, member: &str) -> Vec<Digest32> {
+        match self.engine.room_tips_of(group, &member.to_owned()).await {
+            Ok(t) => t.to_name().into_iter().map(|r| r.0).collect(),
+            Err(e) => {
+                self.note(format!("what {member} wrote in {group} does not read now; the end of their stay names none of it: {e}"));
+                Vec::new()
+            }
+        }
+    }
+
     /// This device is in a call, or about to be.
     pub(crate) fn in_a_call(&self) -> bool {
         self.calls.get().is_some_and(|c| c.in_a_call())
@@ -9809,7 +9821,9 @@ impl RoomsHost {
             voice: speaks.room_voice(),
             voice_entries: voice_entries(&cites),
         };
-        let d = pr::counted_removal(&w.pen, &change, at, &[], None)
+        // What they wrote until now stays (CC 3.1.3.2, #1134).
+        let wrote = self.wrote_here(&room.group, member).await;
+        let d = pr::counted_removal(&w.pen, &change, at, &wrote, None)
             .map_err(|e| write_failed("counted_removal", e))?;
         let (id, _) = self.sign_put(&w, &d, "counted_removal").await?;
         // Kernel 0.6 (c252875, seat.rs `policy_in_force`, `removal_floor_met`):
@@ -9860,15 +9874,8 @@ impl RoomsHost {
     /// person's room key `voice` in a private one): the row and its statement.
     async fn resign_as(&self, room: &RoomView, w: &Writer, voice: Option<&Voice>) -> Result<(RowId, Vec<u8>), Refusal> {
         let head = self.head(&room.group).await?;
-        // `refs.trusted_through` (persist 62.0.5, CC M10.6): the leaver's
-        // newest rows this node holds good, at most 64. Unread names none.
-        let trusted: Vec<[u8; 32]> = match self.engine.trusted_through_of(&w.pen.iss).await {
-            Ok(rows) => rows.into_iter().map(|r| r.0).collect(),
-            Err(e) => {
-                self.note(format!("resign: trusted_through of {} unread ({e}); the row names none", w.pen.iss));
-                Vec::new()
-            }
-        };
+        // What they wrote until now stays (CC 3.1.3.2, #1134).
+        let trusted = self.wrote_here(&room.group, &w.pen.iss).await;
         let vh = match voice {
             Some(v) => Some(v.head().map_err(store)?),
             None => None,
