@@ -22,9 +22,13 @@
 //!   (not counted from the press: [`STRANDED_AFTER_JOIN`]); `stranded_over`: a link to someone
 //!   in the call came up after a `stranded`, which no longer holds. A client
 //!   that knows neither skips them.
-//! - `POST /v1/chat/{room}/call/layers` `{member, policy}`: what THIS device
-//!   receives from `member` (`CallWire::subscribe_track` with a cap: edge 47
-//!   asks the publisher's side, not only a filter on arrival).
+//! - `POST /v1/chat/{room}/call/layers`: what THIS device's app gets of the others'
+//!   pictures, which the others' nodes obey (an older node still sends everything, and it
+//!   is left out here). `{member, policy}` for one person: `member` is the person, their
+//!   room key or one of their devices; `policy` is a size, or `"audio_only"`.
+//!   `{members: [{member, policy}], others: policy}` for all the app shows, in one
+//!   request: it replaces what was said before, and holds for who comes later. In a call
+//!   of more than 16 whose app said nothing, the smallest picture of each is asked for.
 //! - `POST|DELETE /v1/chat/{room}/call/share`, `WS …/call/share/frames`: a
 //!   second own stream of kind `share`.
 //! - `POST /v1/chat/{room}/call/decline`, `GET /v1/calls/ringing`,
@@ -59,6 +63,7 @@ use ciris_verify_core::cde::Value;
 use crate::auth::refusal::refuse_with;
 use crate::call_frames::{self, Incoming};
 use crate::call_ring::{Alert, From, RingState};
+use crate::call_wanted::{Streams, Wanted, Wishes};
 use crate::contacts_chat::ChatState;
 use crate::rooms::{RoomsHost, Writer};
 use crate::video_limits::Show;
@@ -303,9 +308,10 @@ pub struct Joined {
     share: StdMutex<Option<StreamId>>,
     events: EventBox,
     socket_open: AtomicBool,
-    caps: StdMutex<HashMap<String, LayerPolicy>>,
+    /// What the app wants of the others.
+    wishes: StdMutex<Wishes>,
     /// stream → (publisher node, kind).
-    streams: StdMutex<HashMap<[u8; 32], (String, StreamKind)>>,
+    streams: StdMutex<Streams>,
     /// The members this node has a link to now (edge `Reach`).
     linked: StdMutex<Vec<String>>,
     /// The members' devices edge was last told for this call.
@@ -659,6 +665,18 @@ impl Joined {
     #[must_use]
     pub fn attendees(&self) -> Vec<String> {
         lock(&self.attendees).iter().cloned().collect()
+    }
+
+    /// Ask edge for what the app wants of each stream, where that changed.
+    fn ask_for_streams(&self, wire: &CallWire) {
+        let (streams, people) = (lock(&self.streams).clone(), lock(&self.attendees).len());
+        lock(&self.wishes).ask(&streams, people, |s, cap| match wire.subscribe_track(s, cap) {
+            Ok(()) => true,
+            Err(e) => {
+                tracing::info!(room = %self.room, error = %e, "call: a stream is not asked for as the app wants it");
+                false
+            }
+        });
     }
 }
 
@@ -1601,6 +1619,8 @@ impl Calls {
         if let Err(e) = wire.set_call_attendees(att) {
             tracing::info!(room, error = %e, "call: attendees not taken");
         }
+        // A call that became large, or small again, is taken another way.
+        j.ask_for_streams(wire);
         // Somebody came or went: what everybody can show may be another now,
         // and one who came hears what this device can. One who left and comes
         // back hears it again.
@@ -2261,7 +2281,7 @@ impl Calls {
             share: StdMutex::new(None),
             events: EventBox::default(),
             socket_open: AtomicBool::new(false),
-            caps: StdMutex::new(HashMap::new()),
+            wishes: StdMutex::default(),
             streams: StdMutex::new(HashMap::new()),
             linked: StdMutex::new(Vec::new()),
             told: StdMutex::default(),
@@ -2570,11 +2590,8 @@ impl Calls {
                 let p = publisher.0.to_string();
                 lock(&j.streams).insert(stream.0, (p.clone(), kind));
                 lock(&j.unproven).bound(&p, std::time::Instant::now());
-                let cap = lock(&j.caps).get(&p).copied();
-                if let Some(cap) = cap {
-                    if let Some(w) = self.wire().await {
-                        let _ = w.subscribe_track(stream, Some(cap));
-                    }
+                if let Some(w) = self.wire().await {
+                    j.ask_for_streams(&w);
                 }
                 // `member_joined` adds them and tells the wire; adding them here
                 // first made it see nobody new, so the wire was never told.
@@ -3672,21 +3689,32 @@ async fn set_relay(
 }
 
 #[derive(Deserialize)]
-struct LayersBody {
+struct LayersOf {
     member: String,
     policy: serde_json::Value,
 }
 
-fn policy_of(v: &serde_json::Value) -> Option<LayerPolicy> {
-    if v.as_str() == Some("audio_only") {
-        return Some(LayerPolicy::BLINKING_DOT);
-    }
-    let n = |k: &str| v.get(k).and_then(serde_json::Value::as_u64).and_then(|x| u8::try_from(x).ok());
-    Some(LayerPolicy {
-        max_spatial: n("max_spatial")?,
-        max_temporal: n("max_temporal")?,
-        max_quality: n("max_quality")?,
-    })
+/// One person, or the whole of what the app shows.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum LayersBody {
+    One(LayersOf),
+    All {
+        members: Vec<LayersOf>,
+        #[serde(default)]
+        others: Option<serde_json::Value>,
+    },
+}
+
+/// The devices `member` names in a room of `(device, room key)` seats: a device
+/// itself, a person's room key, or the person as the app knows them
+/// (`person_of`, where this node has read whose key it is).
+fn devices_named(seats: &[(String, String)], member: &str, person_of: &dyn Fn(&str) -> Option<String>) -> Vec<String> {
+    seats
+        .iter()
+        .filter(|(node, voice)| node == member || voice == member || person_of(voice).as_deref() == Some(member))
+        .map(|(node, _)| node.clone())
+        .collect()
 }
 
 #[derive(Deserialize)]
@@ -3731,44 +3759,62 @@ async fn layers(
     let Some(j) = calls.current(&room) else {
         return refuse_with(StatusCode::CONFLICT, "call.not_joined", "Join the call first.", json!({}));
     };
-    let Some(policy) = policy_of(&b.policy) else {
-        return refuse_with(
+    let bad = || {
+        refuse_with(
             StatusCode::BAD_REQUEST,
             "call.bad_layer_policy",
             "That quality setting isn't one this device understands.",
             json!({ "expected": "{max_spatial,max_temporal,max_quality} or \"audio_only\"" }),
-        );
+        )
     };
-    // `member` is a voice (or a node): every stream of each of that member's
-    // devices.
-    let mut nodes = calls.book().map(|bk| bk.nodes_of(&room, &b.member)).unwrap_or_default();
-    if nodes.is_empty() {
-        nodes.push(b.member.clone());
-    }
-    for n in &nodes {
-        lock(&j.caps).insert(n.clone(), policy);
-    }
-    let streams: Vec<StreamId> = lock(&j.streams)
-        .iter()
-        .filter(|(_, (p, _))| nodes.contains(p))
-        .map(|(s, _)| StreamId(*s))
-        .collect();
-    if let Some(w) = calls.wire().await {
-        for s in streams {
-            let _ = w.subscribe_track(s, Some(policy));
+    let seats = calls.book().map(|bk| bk.seats_of(&room)).unwrap_or_default();
+    let devices = |member: &str| devices_named(&seats, member, &|k| st.rooms.person_behind(&room, k));
+    let mut said = match b {
+        LayersBody::One(o) => {
+            let Some(policy) = Wanted::of(&o.policy) else { return bad() };
+            // Every one of that person's devices.
+            let nodes = devices(&o.member);
+            if nodes.is_empty() {
+                return refuse_with(
+                    StatusCode::NOT_FOUND,
+                    "call.no_such_member",
+                    "That person isn't in this room.",
+                    json!({ "expected": "a person, their room key, or one of their devices" }),
+                );
+            }
+            lock(&j.wishes).of_some(&nodes, policy);
+            json!({ "member": o.member, "devices": nodes.len(), "policy": policy.said() })
         }
+        LayersBody::All { members, others } => {
+            let others = match others.filter(|o| !o.is_null()) {
+                Some(o) => match Wanted::of(&o) {
+                    Some(w) => Some(w),
+                    None => return bad(),
+                },
+                None => None,
+            };
+            let mut by_device = HashMap::new();
+            // Somebody who left while the app was writing this stops nobody else's.
+            let mut not_here = Vec::new();
+            for m in members {
+                let Some(policy) = Wanted::of(&m.policy) else { return bad() };
+                let nodes = devices(&m.member);
+                if nodes.is_empty() {
+                    not_here.push(m.member);
+                }
+                by_device.extend(nodes.into_iter().map(|n| (n, policy)));
+            }
+            let out = json!({ "devices": by_device.len(), "others": others.map(Wanted::said), "not_in_this_room": not_here });
+            lock(&j.wishes).of_all(by_device, others);
+            out
+        }
+    };
+    if let Some(w) = calls.wire().await {
+        j.ask_for_streams(&w);
     }
-    (
-        StatusCode::OK,
-        Json(json!({
-            "member": b.member,
-            "policy": {"max_spatial": policy.max_spatial, "max_temporal": policy.max_temporal,
-                       "max_quality": policy.max_quality},
-            "applied": "subscribe_cap",
-            "saves": "network, decode and render on this device",
-        })),
-    )
-        .into_response()
+    said["applied"] = json!("subscribe_cap");
+    said["saves"] = json!("network, decode and render on this device");
+    (StatusCode::OK, Json(said)).into_response()
 }
 
 #[derive(Deserialize, Default)]
@@ -3845,13 +3891,17 @@ async fn pump(socket: WebSocket, calls: Arc<Calls>, room: String, j: Arc<Joined>
                 tokio::time::sleep(std::time::Duration::from_millis(50)).await;
                 continue;
             };
-            let cap = lock(&jf.caps).get(&f.publisher).copied();
+            let wanted = {
+                let kind = lock(&jf.streams).get(&f.stream_id).map_or(StreamKind::Media, |(_, k)| *k);
+                let people = lock(&jf.attendees).len();
+                lock(&jf.wishes).of(&f.publisher, kind, people)
+            };
             let layer = Layer {
                 spatial: f.layer.0,
                 temporal: f.layer.1,
                 quality: f.layer.2,
             };
-            if cap.is_some_and(|c| f.codec_id != call_frames::CODEC_OPAQUE && !c.admits(layer)) {
+            if wanted.is_some_and(|w| !w.admits(f.codec_id, layer)) {
                 continue;
             }
             if let Ok(bytes) = call_frames::encode_incoming(&f) {
@@ -4534,11 +4584,17 @@ mod tests {
         assert_eq!(leave_reason(Some("lost")), None);
     }
 
+    /// The app knows a person by their own name; the route knew only room keys and
+    /// devices, and said yes to a name it had not understood.
     #[test]
-    fn audio_only_is_the_base_cell() {
-        let p = policy_of(&json!("audio_only")).unwrap();
-        assert!(p.admits(Layer::BASE));
-        assert!(!p.admits(Layer { spatial: 1, temporal: 0, quality: 0 }));
+    fn a_member_is_named_as_a_person_a_room_key_or_a_device() {
+        let seats = [("n1", "rk-alice"), ("n2", "rk-alice"), ("n3", "rk-bob")].map(|(n, v)| (n.to_owned(), v.to_owned()));
+        let who = |k: &str| (k == "rk-alice").then(|| "alice".to_owned());
+        assert_eq!(devices_named(&seats, "alice", &who), ["n1", "n2"]);
+        assert_eq!(devices_named(&seats, "rk-alice", &who), ["n1", "n2"]);
+        assert_eq!(devices_named(&seats, "n2", &who), ["n2"]);
+        assert_eq!(devices_named(&seats, "rk-bob", &who), ["n3"]);
+        assert!(devices_named(&seats, "bob", &who).is_empty(), "nobody here has read whose key that is");
     }
 
     #[test]

@@ -304,6 +304,7 @@ pub mod call_frames;
 pub mod call_wire;
 mod call_older;
 mod call_present;
+mod call_wanted;
 /// Ringing (0.5.255, restored at 0.6 rev 7): sealed RoomBody envelopes.
 pub mod call_ring;
 /// The member call routes (0.5.246-0.5.255, restored at 0.6 rev 7).
