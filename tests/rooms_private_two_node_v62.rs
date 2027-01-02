@@ -19,6 +19,8 @@
 //!
 //! `timeout 1500 cargo test --test rooms_private_two_node_v62 -- --nocapture`
 
+#![recursion_limit = "256"]
+
 mod rooms_support;
 
 use std::net::{SocketAddr, TcpListener};
