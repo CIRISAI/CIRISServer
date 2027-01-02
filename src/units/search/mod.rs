@@ -236,7 +236,7 @@ impl Unit for Search {
         let unreadable = |text: &str| Refusal::new(Whose::Node, super::ARGUMENTS_UNREADABLE, text);
         let asked: Asked = serde_json::from_value(Value::Object(given.arguments.clone()))
             .map_err(|_| unreadable("What is looked for? Say it in 'query'."))?;
-        let words: String = folded(&asked.query).chars().take(300).collect();
+        let words: String = folded(&without_ids(&asked.query)).chars().take(300).collect();
         if words.trim().is_empty() {
             return Err(unreadable("What is looked for? Say it in 'query'."));
         }
@@ -300,6 +300,19 @@ fn its_address(address: &str, language: &str) -> Option<Url> {
 fn two_letters(said: &str) -> Option<String> {
     let code: String = said.trim().chars().take(2).collect::<String>().to_lowercase();
     (code.len() == 2 && code.bytes().all(|b| b.is_ascii_lowercase())).then_some(code)
+}
+
+/// An agent sees a key that somebody wrote to it as `{SECRET:<id>:<what it is>}`,
+/// and what it looks for can hold one. Outside it is told what it is, and no id.
+fn without_ids(text: &str) -> String {
+    let (mut told, mut rest) = (String::with_capacity(text.len()), text);
+    while let Some((before, behind)) = rest.split_once("{SECRET:") {
+        let (named, after) = behind.split_once('}').unwrap_or((behind, ""));
+        let what = named.split_once(':').map_or("", |(_, what)| what.trim());
+        told.push_str(&format!("{before}[{}, hidden]", if what.is_empty() { "key" } else { what }));
+        rest = after;
+    }
+    told + rest
 }
 
 /// With one space between its words.

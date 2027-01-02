@@ -47,6 +47,20 @@ fn each_service_is_asked_in_its_own_words() {
 }
 
 #[test]
+fn a_hidden_key_is_called_what_it_is_and_its_id_stays_here() {
+    let id = "0b6e7a52-7d6c-4f2e-9a55-3f0c2b1d4e5f";
+    for (said, told) in [
+        (format!("who takes {{SECRET:{id}:an API key}} now"), "who takes [an API key, hidden] now"),
+        (format!("{{SECRET:{id}}} and {{SECRET:{id}: }}"), "[key, hidden] and [key, hidden]"),
+        (format!("cut off {{SECRET:{id}:an A"), "cut off [an A, hidden]"),
+        (format!("cut off {{SECRET:{}", &id[..8]), "cut off [key, hidden]"),
+        ("{SECRET} {secret:x} }{".to_owned(), "{SECRET} {secret:x} }{"),
+    ] {
+        assert_eq!(without_ids(&said), told);
+    }
+}
+
+#[test]
 fn a_page_is_told_once_and_only_if_it_is_one() {
     let long = "word ".repeat(80);
     let said = json!({ "results": [
