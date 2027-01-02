@@ -16,8 +16,8 @@ use ciris_persist::federation::self_at_login::DIMENSION_DELEGATES_TO;
 pub struct Waits {
     /// Its row, hex: the same on each of the person's devices.
     pub id: String,
-    /// `report`, `moderator_offer`, `moderator_statement`, `moderator_vote`, `moderator_won`
-    /// or `moderator_recall`; the accord's kinds keep their names
+    /// `report`, `moderator_offer`, `moderator_statement`, `moderator_vote`, `moderator_won`,
+    /// `moderator_recall` or `appeal`; the accord's kinds keep their names
     /// (`crate::accord_waiting`).
     pub what: String,
     /// The room it is about.
@@ -37,6 +37,7 @@ pub(super) fn may_ask(family: &str) -> bool {
         || family == ciris_persist::present::root::GRANT_FAMILY
         || family.starts_with("accord:")
         || super::election::may_change_one(family)
+        || family.starts_with("reconsideration:")
         || Some(family) == family_of_dimension(DIMENSION_DELEGATES_TO).as_deref()
 }
 
@@ -82,7 +83,8 @@ impl RoomsHost {
             .collect())
     }
 
-    /// The vote of a group without a moderator, and the moderators others want to stop.
+    /// The vote of a group without a moderator, the moderators others want to stop, and the
+    /// appeals this person decides.
     async fn votes_for(&self, room: &RoomView, person: &str) -> Result<Vec<Waits>, Refusal> {
         // A chat of two has no vote: it goes on in a new room.
         if self.pair_with(&room.group).await.is_some() {
@@ -101,6 +103,7 @@ impl RoomsHost {
                 out.push(waits(e.election_id, "moderator_vote", e.ends_at_ms));
             }
         }
+        out.extend(self.appeals_to_decide(room, &me).await?);
         out.extend(self.recalls(room, &me).await?.into_iter().filter(|r| r.key_id != me && !r.i_agreed).map(|r| waits(r.attestation_id, "moderator_recall", None)));
         Ok(out)
     }

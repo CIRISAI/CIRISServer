@@ -248,8 +248,7 @@ impl RoomsHost {
         let dir = self.engine.federation_directory();
         let mut out = Vec::new();
         for id in dir.edition2_rows_authored_in_family(&family, me).await.map_err(store)? {
-            let Some(st) = first_statement(&self.engine, &id).await? else { continue };
-            let Ok(r) = rows::decode_statement(&st) else { continue };
+            let Some(r) = self.row_here(&id).await? else { continue };
             if text_of(&r.payload, "dimension").as_deref() != Some(BALLOT) || names_election(&r.payload) != Some(*election) || self.took_back(&id, me).await? {
                 continue;
             }
@@ -261,8 +260,7 @@ impl RoomsHost {
 
     /// The key that signed the row `id`, and when it says it did.
     async fn held_by(&self, id: &RowId) -> Result<Option<(Digest32, i64)>, Refusal> {
-        let Some(st) = first_statement(&self.engine, id).await? else { return Ok(None) };
-        Ok(rows::decode_statement(&st).ok().map(|r| (r.kid, i64::try_from(r.asserted_at_ms).unwrap_or(i64::MAX))))
+        Ok(self.row_here(id).await?.map(|r| (r.kid, i64::try_from(r.asserted_at_ms).unwrap_or(i64::MAX))))
     }
 
     /// **What this device owes the votes** in the groups of `person`: it begins a day where
@@ -384,8 +382,7 @@ impl RoomsHost {
         if let Some(family) = family_of_dimension(ACCEPTANCE).filter(|_| duty == FOUNDING_DUTY) {
             let mut won = Vec::new();
             for id in self.engine.federation_directory().edition2_rows_authored_in_family(&family, me).await.map_err(store)? {
-                let Some(st) = first_statement(&self.engine, &id).await? else { continue };
-                let Ok(r) = rows::decode_statement(&st) else { continue };
+                let Some(r) = self.row_here(&id).await? else { continue };
                 if text_of(&r.payload, "dimension").as_deref() == Some(ACCEPTANCE) && text_of(&r.payload, "community_id").as_deref() == Some(room.group.as_str()) {
                     won.push((r.asserted_at_ms, id));
                 }

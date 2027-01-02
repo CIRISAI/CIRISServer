@@ -1308,6 +1308,45 @@ async fn a_group_goes_on_with_its_second_moderator_and_is_locked_without_one() {
     }
     assert_eq!(moderating(&a, &id).await["locks_when_i_leave"], json!(false));
 
+    // A removes what C wrote, C appeals, and B, the other moderator, brings it back.
+    let (st, v) = c.post(&format!("/v1/chat/{id}/messages"), json!({ "body": "not as it sounds" })).await;
+    assert_eq!(st.as_u16(), 200, "{v}");
+    let item = v["attestation_id"].as_str().expect("its id").to_owned();
+    let on_item = |rest: &str| format!("/v1/chat/{id}/items/{item}/{rest}");
+    let all_read = |what: &'static str, there: bool| {
+        let (nodes, id) = ([&a, &b, &c], id.clone());
+        async move {
+            for n in nodes {
+                let so = rooms_support::until(120, || async {
+                    let _ = n.rooms.read_mail(&n.pen).await;
+                    (reads(n, &id, "not as it sounds", 0).await == there).then_some(())
+                })
+                .await;
+                assert!(so.is_some(), "{}: {what}; notes {:?}", n.name, n.rooms.notes());
+            }
+        }
+    };
+    all_read("C's message is there", true).await;
+    let (st, v) = a.post(&on_item("remove"), json!({ "why": "insulting" })).await;
+    assert_eq!(st.as_u16(), 200, "{v}");
+    all_read("it is removed", false).await;
+    let (st, v) = c.post(&on_item("appeal"), json!({})).await;
+    assert_eq!(st.as_u16(), 200, "{v}");
+    let waits = rooms_support::until(120, || async {
+        let _ = b.rooms.read_mail(&b.pen).await;
+        b.rooms.waits_for_word(b.pen.iss()).await.ok()?.into_iter().find(|w| w.what == "appeal")
+    })
+    .await
+    .expect("B is asked");
+    assert_eq!(waits.item.as_ref(), Some(&item), "{waits:?}");
+    let (st, v) = a.post(&on_item("appeal/decide"), json!({ "bring_back": false })).await;
+    assert_eq!((st.as_u16(), &v["reason_id"]), (403, &json!("moderation.not_yours_to_decide")), "who removed it doesn't decide: {v}");
+    let (st, v) = b.post(&on_item("appeal/decide"), json!({ "bring_back": true })).await;
+    assert_eq!(st.as_u16(), 200, "{v}");
+    all_read("B brought it back", true).await;
+    let (_, v) = c.get(&on_item("moderation")).await;
+    assert_eq!(v["acts"][0]["appeal"]["outcome"], json!("reversed"), "{v}");
+
     // The founder leaves, and the group goes on.
     let (st, l) = a.post(&format!("/v1/communities/{id}/leave"), json!({})).await;
     assert_eq!(st.as_u16(), 200, "{l}");

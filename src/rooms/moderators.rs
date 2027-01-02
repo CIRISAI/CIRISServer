@@ -15,8 +15,9 @@
 //!   member ([`RoomsHost::offer_duty`]) and the member accepts
 //!   ([`RoomsHost::accept_duty`]). With two moderators or more, more than half of
 //!   them have to agree to a further one; each says so with the same offer.
-//! - **With the duty goes the one to remove something for everybody** (`takedown`, a
-//!   duty of its own: [`super::takedown`]), in a second row that is accepted with the first.
+//! - **With the duty go two others**: to remove something for everybody (`takedown`,
+//!   [`super::takedown`]) and to decide an appeal against that (`review`,
+//!   [`super::appeal`]), each in a row of its own that is accepted with the first.
 //! - **A moderator is an adult, and says so** (CIRISServer#1184): the acceptance is a
 //!   row of their own that states `adult`. Who accepted without it
 //!   holds the duty until the kernel asks for it, and is asked before that
@@ -239,11 +240,16 @@ impl RoomsHost {
         if let Some(open) = there.offers.iter().find(|o| o.to == member && o.by.contains(w.iss())) {
             return Err(said(409, "community.offered_already", "You have already asked that person to moderate this group.", row_hex(&open.row)));
         }
-        // Both while the caller is still the only one: two give a duty together.
-        let removes = self.give_self_takedown(room, &w).await?;
+        // All of it while the caller is still the only one: two give a duty together.
+        let mut along = Vec::new();
+        for duty in super::takedown::ALONG {
+            if self.give_self(room, &w, duty).await? {
+                along.push(duty);
+            }
+        }
         let id = self.give_duty(room, &w, member, FOUNDING_DUTY).await?;
-        if removes {
-            self.give_duty(room, &w, member, super::takedown::TAKEDOWN).await?;
+        for duty in along {
+            self.give_duty(room, &w, member, duty).await?;
         }
         Ok(id)
     }
@@ -294,7 +300,7 @@ impl RoomsHost {
             if adult && self.statement_owed(room, w.iss()).await? == Some(*row) {
                 self.say_adult(room, &w, voice.as_ref(), row).await?;
             }
-            self.accept_removing(room, &w, voice.as_ref(), adult).await?;
+            self.accept_along(room, &w, voice.as_ref(), adult).await?;
             return Ok(true);
         }
         let Some(offer) = there.offers.iter().find(|o| o.row == *row && o.to == w.iss()) else {
@@ -307,18 +313,20 @@ impl RoomsHost {
         if !offer.accepted {
             self.voice_an_offer(room, &w, row).await?;
         }
-        self.accept_removing(room, &w, voice.as_ref(), adult).await?;
+        self.accept_along(room, &w, voice.as_ref(), adult).await?;
         Ok(self.moderators(room).await?.now.contains(w.iss()))
     }
 
-    /// With the offer to moderate goes the one to remove something for everybody.
-    async fn accept_removing(&self, room: &RoomView, w: &Writer, voice: Option<&super::Voice>, adult: bool) -> Result<(), Refusal> {
-        for (row, by) in self.offered_to(&room.group, w.iss(), super::takedown::TAKEDOWN).await? {
-            if adult && !self.said_adult(&row, w.iss()).await? {
-                self.say_adult(room, w, voice, &row).await?;
-            }
-            if !by.contains(w.iss()) {
-                self.voice_an_offer(room, w, &row).await?;
+    /// The duties that go along with the offer to moderate.
+    async fn accept_along(&self, room: &RoomView, w: &Writer, voice: Option<&super::Voice>, adult: bool) -> Result<(), Refusal> {
+        for duty in super::takedown::ALONG {
+            for (row, by) in self.offered_to(&room.group, w.iss(), duty).await? {
+                if adult && !self.said_adult(&row, w.iss()).await? {
+                    self.say_adult(room, w, voice, &row).await?;
+                }
+                if !by.contains(w.iss()) {
+                    self.voice_an_offer(room, w, &row).await?;
+                }
             }
         }
         Ok(())

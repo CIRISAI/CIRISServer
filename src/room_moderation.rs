@@ -15,6 +15,8 @@
 //! | `POST /v1/chat/{id}/items/{item}/reveal` | a member | the member's own `view_consent:{class}` for each class flagged on the item |
 //! | `POST /v1/chat/{id}/items/{item}/hide` | a member | a withdrawal of the member's own standing consents on the item: held again (CC 4.5.13) |
 //! | `POST /v1/chat/{id}/items/{item}/remove` `{"why"}` | a moderator | the item is gone for everybody, deleted after 30 days (`crate::rooms::takedown`) |
+//! | `POST /v1/chat/{id}/items/{item}/appeal` `{"grounds"?}` | who wrote it | another moderator looks at the removal again (`crate::rooms::appeal`) |
+//! | `POST /v1/chat/{id}/items/{item}/appeal/decide` `{"bring_back"}` | another moderator | it is there again for everybody, or stays removed |
 //! | `GET /v1/chat/{id}/items/{item}/moderation` | a member, or a delegate with `chat_read` | the flags on the item as persist reads them |
 //! | `GET /v1/chat/{id}/reports` | a member, or a delegate with `chat_read` | the open reports: about what, by whom, until when, the caller's own vote |
 //! | `POST /v1/chat/{id}/reports/{report}/answer` `{"answer", "as_member"}` | a member | `keep` or `remove`: a vote, or a moderator's word that settles it |
@@ -59,6 +61,9 @@ pub const FEATURE_MEMBERS: &str = "room:members-decide";
 
 /// `features` word: a moderator removes an item for everybody.
 pub const FEATURE_REMOVE: &str = "room:remove-for-everybody";
+
+/// `features` word: who wrote what was removed asks another moderator to look again.
+pub const FEATURE_APPEAL: &str = "room:appeal";
 
 /// `features` word: a group without a moderator chooses one, and takes the duty from one.
 pub const FEATURE_ELECTION: &str = "room:elects-a-moderator";
@@ -537,6 +542,49 @@ async fn remove(State(st): State<ChatState>, headers: HeaderMap, Path((id, item)
     wrote(&room, st.rooms.take_down(&room, &pen, &row, b.why.as_deref()).await.map(|r| vec![r]))
 }
 
+/// `POST /v1/chat/{id}/items/{item}/appeal`.
+async fn appeal(State(st): State<ChatState>, headers: HeaderMap, Path((id, item)): Path<(String, String)>, body: axum::body::Bytes) -> Response {
+    #[derive(Deserialize, Default)]
+    struct Appeal {
+        grounds: Option<String>,
+    }
+    let (owner, pen) = match actor(&st, &headers).await {
+        Ok(x) => x,
+        Err(r) => return r,
+    };
+    let b = if body.is_empty() { Ok(Appeal::default()) } else { serde_json::from_slice::<Appeal>(&body) };
+    let known = ciris_persist::ask::produce::RECONSIDERATION_GROUNDS;
+    let grounds = b.ok().map(|b| b.grounds.unwrap_or_else(|| "procedural_error".to_owned())).filter(|g| known.contains(&g.as_str()));
+    let Some(grounds) = grounds else {
+        return malformed(format!("the body is {{\"grounds\"?: one of {known:?}}}"));
+    };
+    let (room, row) = match room_and_item(&st, &owner, &id, &item).await {
+        Ok(x) => x,
+        Err(r) => return r,
+    };
+    wrote(&room, st.rooms.appeal(&room, &pen, &row, &grounds).await)
+}
+
+/// `POST /v1/chat/{id}/items/{item}/appeal/decide`.
+async fn decide_appeal(State(st): State<ChatState>, headers: HeaderMap, Path((id, item)): Path<(String, String)>, body: axum::body::Bytes) -> Response {
+    #[derive(Deserialize)]
+    struct Decision {
+        bring_back: bool,
+    }
+    let (owner, pen) = match actor(&st, &headers).await {
+        Ok(x) => x,
+        Err(r) => return r,
+    };
+    let Ok(b) = serde_json::from_slice::<Decision>(&body) else {
+        return malformed("the body is {\"bring_back\": bool}");
+    };
+    let (room, row) = match room_and_item(&st, &owner, &id, &item).await {
+        Ok(x) => x,
+        Err(r) => return r,
+    };
+    wrote(&room, st.rooms.decide_appeal(&room, &pen, &row, b.bring_back).await)
+}
+
 /// What an act wrote.
 fn wrote(room: &RoomView, r: Result<Vec<RowId>, Refusal>) -> Response {
     match r {
@@ -673,6 +721,8 @@ pub(crate) fn routes() -> Router<ChatState> {
         .route("/v1/chat/{community_id}/items/{item_id}/flag", post(flag))
         .route("/v1/chat/{community_id}/items/{item_id}/clear", post(clear))
         .route("/v1/chat/{community_id}/items/{item_id}/remove", post(remove))
+        .route("/v1/chat/{community_id}/items/{item_id}/appeal", post(appeal))
+        .route("/v1/chat/{community_id}/items/{item_id}/appeal/decide", post(decide_appeal))
         .route("/v1/chat/{community_id}/items/{item_id}/reveal", post(reveal))
         .route("/v1/chat/{community_id}/items/{item_id}/hide", post(hide))
         .route("/v1/chat/{community_id}/items/{item_id}/moderation", get(read))

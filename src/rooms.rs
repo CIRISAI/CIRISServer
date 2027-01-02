@@ -295,6 +295,8 @@ pub use group_seats::CallSeat;
 // 0.7.7: a moderator's flag, its clear, a member's reveal (CIRISServer#911).
 mod flags;
 pub mod members_check;
+/// 0.7.14: the author of what was removed asks another moderator to look again (#1183).
+pub mod appeal;
 /// 0.7.14: a moderator removes an item for everybody (#910).
 pub mod takedown;
 /// 0.7.14: what waits for a person's own word (#1183, #1184).

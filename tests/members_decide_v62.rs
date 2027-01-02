@@ -211,6 +211,21 @@ async fn a_moderator_removes_an_item_for_everybody() {
     })
     .await;
     assert!(took.is_some(), "B can't remove: {:?}", b.rooms.take_down(&on_b, &b.pen, &theirs, None).await);
+    // A wrote it and appeals; B removed it and can't decide that.
+    let asked = a.rooms.appeal(&on_a, &a.pen, &theirs, "procedural_error").await.expect("A appeals");
+    assert_eq!(a.rooms.appeal(&on_a, &a.pen, &theirs, "new_evidence").await.expect("again"), asked, "one appeal");
+    let no = b.rooms.appeal(&on_b, &b.pen, &theirs, "procedural_error").await.expect_err("B did not write it");
+    assert_eq!((no.status, no.reason), (403, "moderation.not_your_item"), "{no:?}");
+    let heard = rooms_support::until(120, || async {
+        let _ = b.rooms.read_mail(&b.pen).await;
+        b.rooms.appeal_of(&on_b, &theirs, &bob).await.ok().flatten().filter(|v| v.asked)
+    })
+    .await
+    .expect("B never heard of the appeal");
+    assert!(!heard.i_can_decide && heard.outcome.is_none(), "{heard:?}");
+    let no = b.rooms.decide_appeal(&on_b, &b.pen, &theirs, true).await.expect_err("B removed it");
+    assert_eq!((no.status, no.reason), (403, "moderation.not_yours_to_decide"), "{no:?}");
+    assert!(!b.rooms.waits_for_word(b.pen.iss()).await.expect("B's list").iter().any(|w| w.what == "appeal"));
     for n in [&a, &b] {
         let _ = std::fs::remove_dir_all(&n.home);
     }

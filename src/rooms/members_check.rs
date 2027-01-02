@@ -80,6 +80,9 @@ pub struct ActView {
     pub can_be_lifted: bool,
     /// The caller objected.
     pub i_objected: bool,
+    /// For a removal: the author's appeal.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub appeal: Option<super::appeal::AppealView>,
 }
 
 /// How a member answers a report.
@@ -332,6 +335,7 @@ impl RoomsHost {
                 still_needed: s.missing.needed,
                 can_be_lifted: s.standing == Standing::Stands && s.missing.needed <= s.missing.unheard.len(),
                 i_objected: s.objections.iter().any(|o| o.signer == me),
+                appeal: if what == "removed" { self.appeal_of(room, item, &me).await? } else { None },
             });
         }
         Ok(out)

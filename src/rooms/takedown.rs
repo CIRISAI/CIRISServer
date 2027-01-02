@@ -12,6 +12,7 @@
 
 use ciris_persist::ask::produce::{self as pr, GroupKind, TakedownNotice};
 use ciris_persist::ask::takedown;
+use ciris_persist::federation::edition2::door::AdmittedRow;
 use ciris_persist::federation::edition2::names::RowId;
 use ciris_verify_core::cde::Value;
 use ciris_verify_core::namespace_match::family_id;
@@ -20,6 +21,9 @@ use super::{first_statement, now_ms, row_hex, rows, said, store, write_failed, R
 
 /// The duty a removal is done under.
 pub const TAKEDOWN: &str = "takedown";
+
+/// The duties that go along with moderating: removing, and deciding an appeal.
+pub(super) const ALONG: [&str; 2] = [TAKEDOWN, super::appeal::REVIEW];
 
 /// A room's own standards, the only basis a moderator states here: 30 days, and not the
 /// laws' bases, some of which delete at once.
@@ -62,7 +66,7 @@ impl RoomsHost {
         if let Some(there) = takedown::taken_down(dir.as_ref(), item).await.map_err(store)?.first() {
             return Ok(*there);
         }
-        if !self.give_self_takedown(room, &w).await? {
+        if !self.give_self(room, &w, TAKEDOWN).await? {
             return Err(said(
                 409,
                 "moderation.removal_needs_the_others",
@@ -73,8 +77,7 @@ impl RoomsHost {
         let why = why.map(str::trim).filter(|w| !w.is_empty()).unwrap_or("against the rules of this group");
         let mut first = None;
         for row in self.with_edits(item).await? {
-            let Some(st) = first_statement(&self.engine, &row).await? else { continue };
-            let r = rows::decode_statement(&st).map_err(store)?;
+            let Some(r) = self.row_here(&row).await? else { continue };
             let Some(digest) = digest_of(&r.payload) else { continue };
             let (head, speaks) = self.act_facts(room, &w, voice.as_ref()).await?;
             let d = pr::takedown_notice(
@@ -108,15 +111,19 @@ impl RoomsHost {
         first.ok_or_else(|| said(409, "moderation.nothing_to_remove", "There is nothing left in this message to remove.", row_hex(item)))
     }
 
+    /// The row `id` as the store holds it.
+    pub(super) async fn row_here(&self, id: &RowId) -> Result<Option<AdmittedRow>, Refusal> {
+        Ok(first_statement(&self.engine, id).await?.and_then(|st| rows::decode_statement(&st).ok()))
+    }
+
     /// `item` and every edit of it: an edit is a row with words of its own.
-    async fn with_edits(&self, item: &RowId) -> Result<Vec<RowId>, Refusal> {
+    pub(super) async fn with_edits(&self, item: &RowId) -> Result<Vec<RowId>, Refusal> {
         let dir = self.engine.federation_directory();
         let mut all = vec![*item];
         let mut at = 0;
         while at < all.len() && all.len() < MOST_EDITS {
             for id in dir.edition2_rows_naming(&all[at], "target").await.map_err(store)? {
-                let Some(st) = first_statement(&self.engine, &id).await? else { continue };
-                if rows::decode_statement(&st).is_ok_and(|r| r.row_type == "supersedes") && !all.contains(&id) {
+                if self.row_here(&id).await?.is_some_and(|r| r.row_type == "supersedes") && !all.contains(&id) {
                     all.push(id);
                 }
             }
@@ -131,18 +138,18 @@ impl RoomsHost {
         Ok(held.into_iter().filter(|(_, k)| k.contains(key)).map(|(d, _)| d).collect())
     }
 
-    /// Whether `w` holds `takedown` in `room`. The only moderator of a room gives it to
+    /// Whether `w` holds `duty` in `room`. The only moderator of a room gives it to
     /// themselves here: a lone holder gives a duty alone (CC 4.5.4).
-    pub(super) async fn give_self_takedown(&self, room: &RoomView, w: &Writer) -> Result<bool, Refusal> {
-        if self.duties_held(room, w.iss()).await?.iter().any(|d| d == TAKEDOWN) {
+    pub(super) async fn give_self(&self, room: &RoomView, w: &Writer, duty: &str) -> Result<bool, Refusal> {
+        if self.duties_held(room, w.iss()).await?.iter().any(|d| d == duty) {
             return Ok(true);
         }
         let now = self.moderators(room).await?.now;
         if now.len() != 1 || !now.contains(w.iss()) {
             return Ok(false);
         }
-        self.give_duty(room, w, w.iss(), TAKEDOWN).await?;
-        Ok(self.duties_held(room, w.iss()).await?.iter().any(|d| d == TAKEDOWN))
+        self.give_duty(room, w, w.iss(), duty).await?;
+        Ok(self.duties_held(room, w.iss()).await?.iter().any(|d| d == duty))
     }
 
     /// **The notices of what was removed from `item` and its edits**, in force or not.
@@ -151,8 +158,7 @@ impl RoomsHost {
         let family = notice_family();
         let mut out = Vec::new();
         for id in dir.edition2_rows_naming(item, "target").await.map_err(store)? {
-            let Some(st) = first_statement(&self.engine, &id).await? else { continue };
-            if rows::decode_statement(&st).is_ok_and(|r| r.family == family) {
+            if self.row_here(&id).await?.is_some_and(|r| r.family == family) {
                 out.push(id);
             }
         }
