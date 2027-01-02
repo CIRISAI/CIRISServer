@@ -1,0 +1,221 @@
+//! A question to a model, and its answer.
+//!
+//! What is here is what a caller means: the messages, the form the answer must
+//! have, the limits. Which service answers, at which address, with which key,
+//! and how that service wants a form to be asked for, is the node's.
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+
+use crate::call::Call;
+
+/// The tool under which a model is asked.
+pub const MODEL_TOOL: &str = "model.ask";
+
+/// The arguments of [`MODEL_TOOL`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ModelAsk {
+    /// Which of the owner's models, by the name they gave it. Left out: theirs
+    /// in their order, the next where one does not answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// What is said to it.
+    pub messages: Vec<Message>,
+    /// The form of its answer.
+    #[serde(default)]
+    pub form: Form,
+    /// The longest answer, in tokens.
+    pub most_tokens: u32,
+    /// How freely it chooses its words.
+    pub temperature: f64,
+}
+
+impl ModelAsk {
+    /// The call this is. Its channel is empty: a model answers the caller and
+    /// no channel.
+    #[must_use]
+    pub fn call(&self) -> Call {
+        let arguments = match serde_json::to_value(self) {
+            Ok(Value::Object(m)) => m,
+            // Strings, a number and the caller's own JSON: it always is one.
+            _ => Map::new(),
+        };
+        Call::tool(MODEL_TOOL, arguments, "")
+    }
+}
+
+/// Who says a [`Message`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Role {
+    /// The standing instructions.
+    System,
+    /// What is asked.
+    User,
+    /// The model's own earlier words.
+    Assistant,
+}
+
+/// One message.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Message {
+    /// Who says it.
+    pub role: Role,
+    /// What is said.
+    pub content: Content,
+}
+
+impl Message {
+    /// Plain text.
+    #[must_use]
+    pub fn new(role: Role, text: impl Into<String>) -> Self {
+        Self { role, content: Content::Text(text.into()) }
+    }
+
+    /// The text of it, pictures left out.
+    #[must_use]
+    pub fn text(&self) -> String {
+        match &self.content {
+            Content::Text(t) => t.clone(),
+            Content::Parts(parts) => parts
+                .iter()
+                .filter_map(|p| match p {
+                    Part::Text { text } => Some(text.as_str()),
+                    Part::Picture { .. } => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n"),
+        }
+    }
+}
+
+/// What a message holds: a text, or a text and pictures.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Content {
+    /// A text.
+    Text(String),
+    /// Several parts.
+    Parts(Vec<Part>),
+}
+
+/// A part of a message.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "part", rename_all = "snake_case")]
+pub enum Part {
+    /// Text.
+    Text {
+        /// The text.
+        text: String,
+    },
+    /// A picture.
+    Picture {
+        /// Its bytes as a `data:` address.
+        data: String,
+    },
+}
+
+/// The form an answer must have.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Form {
+    /// Words.
+    #[default]
+    Text,
+    /// A JSON object.
+    Object {
+        /// The name of the form.
+        name: String,
+        /// Its JSON Schema.
+        schema: Value,
+    },
+}
+
+/// What a model said.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ModelAnswer {
+    /// Its words; for a form, the JSON text as it wrote it.
+    pub text: String,
+    /// The object, where a form was asked for and the text holds one. Whether
+    /// it has the form is for the caller to check.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub object: Option<Value>,
+    /// Why it stopped, in the service's word (`stop`, `length`, …).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finish: Option<String>,
+    /// The name under which the owner keeps the model that answered.
+    pub model: String,
+    /// The service's own name for it.
+    pub served_as: String,
+    /// What it used.
+    pub usage: Usage,
+}
+
+/// Tokens, as the service counted them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct Usage {
+    /// In what was asked.
+    pub asked: u64,
+    /// In what was answered.
+    pub answered: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn ask() -> ModelAsk {
+        ModelAsk {
+            model: None,
+            messages: vec![Message::new(Role::System, "Answer shortly."), Message::new(Role::User, "1+1?")],
+            form: Form::Object { name: "Sum".into(), schema: json!({ "type": "object" }) },
+            most_tokens: 64,
+            temperature: 0.0,
+        }
+    }
+
+    #[test]
+    fn a_question_is_a_call_with_one_fingerprint() {
+        let call = ask().call();
+        assert_eq!((call.verb.as_str(), call.tool.as_str(), call.channel.as_str()), ("tool", "model.ask", ""));
+        assert_eq!(
+            Value::Object(call.arguments.clone()),
+            json!({
+                "messages": [
+                    { "role": "system", "content": "Answer shortly." },
+                    { "role": "user", "content": "1+1?" },
+                ],
+                "form": { "object": { "name": "Sum", "schema": { "type": "object" } } },
+                "most_tokens": 64,
+                "temperature": 0.0,
+            })
+        );
+        let same = ask().call().fingerprint().expect("a fingerprint");
+        assert_eq!(call.fingerprint(), Ok(same));
+        let warmer = ModelAsk { temperature: 0.7, ..ask() };
+        assert_ne!(warmer.call().fingerprint(), Ok(same));
+        // The float of a setting is fingerprinted as the decimal it is written as.
+        let written = Call { arguments: serde_json::from_str(&serde_json::to_string(&warmer).unwrap()).unwrap(), ..warmer.call() };
+        assert_eq!(written.fingerprint(), warmer.call().fingerprint());
+    }
+
+    #[test]
+    fn a_question_reads_back_from_its_call() {
+        let warm = ModelAsk { temperature: 0.25, ..ask() };
+        let back: ModelAsk = serde_json::from_value(Value::Object(warm.call().arguments)).expect("an ask");
+        assert_eq!(back, warm);
+        let plain: ModelAsk = serde_json::from_value(json!({ "messages": [], "most_tokens": 1, "temperature": 0 })).expect("an ask");
+        assert_eq!((plain.form, plain.model), (Form::Text, None));
+    }
+
+    #[test]
+    fn pictures_are_parts_and_the_text_is_the_text() {
+        let m: Message = serde_json::from_value(json!({
+            "role": "user",
+            "content": [{ "part": "text", "text": "What is this?" }, { "part": "picture", "data": "data:image/png;base64,AA==" }],
+        }))
+        .expect("a message");
+        assert_eq!(m.text(), "What is this?");
+    }
+}

@@ -27,7 +27,9 @@ publish = false
 #   - [[bin]]       → the headless fabric node deployment.
 # The composition lives in src/lib.rs; src/main.rs is a thin entry point.
 [workspace]
-members = []
+# `ciris-units`: the plain data of a call to a service outside the mesh, shared by
+# the node and by whoever asks it (an agent's brain). `cargo test -p ciris-units`.
+members = ["crates/ciris-units"]
 resolver = "2"
 
 [lib]

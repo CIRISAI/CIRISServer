@@ -340,6 +340,12 @@ jobs:
       - name: test (genesis-ceremony's own tests)
         if: runner.os == 'Linux'
         run: cargo test --manifest-path tools/genesis-ceremony/Cargo.toml
+      # A workspace member, which the step above does not build (#373): what a
+      # call to a service outside is, and its fingerprint against the
+      # Constitution's own vectors.
+      - name: test (ciris-units)
+        if: runner.os == 'Linux'
+        run: cargo test -p ciris-units
       # The gate on a part pinned by commit is the job's last step: while a
       # branch adopts an unreleased part it is red by design, and here it would
       # stop every step below.

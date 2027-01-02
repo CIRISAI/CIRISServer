@@ -1,0 +1,172 @@
+//! What comes back: an answer with its captures, or a refusal.
+
+use std::fmt;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::call::Digest;
+
+/// What the service gave back, as the adapter read it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Answer {
+    /// What was said. Prose that another party wrote stands as
+    /// `{"untrusted_text": "…"}`, wherever it is.
+    pub said: Value,
+    /// One for each time a service was asked and something came back.
+    #[serde(default)]
+    pub captures: Vec<Capture>,
+}
+
+/// `{kind}` of `observation:result:{kind}` (CC 3.1.9.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Kind {
+    /// A model.
+    Llm,
+    /// A search service.
+    Search,
+    /// Anything else that is asked over HTTP.
+    Http,
+}
+
+impl Kind {
+    /// The word on the wire.
+    #[must_use]
+    pub fn word(self) -> &'static str {
+        match self {
+            Self::Llm => "llm",
+            Self::Search => "search",
+            Self::Http => "http",
+        }
+    }
+}
+
+/// How a call ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Status {
+    /// The service answered.
+    Answered,
+    /// The service said no.
+    Refused,
+    /// It broke, or what came back was no answer.
+    Failed,
+}
+
+impl Status {
+    /// The word on the wire.
+    #[must_use]
+    pub fn word(self) -> &'static str {
+        match self {
+            Self::Answered => "answered",
+            Self::Refused => "refused",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+/// `{digest, size}` of some bytes (CC 5.3.2.11).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BytesOf {
+    /// Their SHA-256.
+    pub digest: Digest,
+    /// How many.
+    pub size: u64,
+}
+
+impl BytesOf {
+    /// Of `bytes`.
+    #[must_use]
+    pub fn of(bytes: &[u8]) -> Self {
+        Self { digest: Digest::of(bytes), size: bytes.len() as u64 }
+    }
+}
+
+/// What a service was asked and what it answered: the facts of the signed row
+/// `observation:result:{kind}`, and the row's id where there is one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Capture {
+    /// The kind of service.
+    pub kind: Kind,
+    /// The fingerprint of the call.
+    pub call: Digest,
+    /// The digest of the adapter that made it.
+    pub unit: Digest,
+    /// Whom it asked: host and path, never the query.
+    pub endpoint: String,
+    /// What it asked, each secret still a reference.
+    pub request: BytesOf,
+    /// What came back, its codings undone and its headers left out.
+    pub response: BytesOf,
+    /// How it ended.
+    pub status: Status,
+    /// The instant of the answer, POSIX milliseconds.
+    pub at_ms: u64,
+    /// The signed row.
+    pub row: Row,
+}
+
+/// The node's signed word for a [`Capture`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Row {
+    /// Signed with the node's key, put and read back: the row's id (hex).
+    Signed(String),
+    /// There is none.
+    Unsigned(Unsigned),
+}
+
+/// Why a capture has no signed row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Unsigned {
+    /// The owner's setting for this kind says not to sign.
+    SwitchedOff,
+    /// The store refused the row, or it did not read back.
+    Refused,
+}
+
+/// Who would not, or could not.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Whose {
+    /// The node: nothing was asked. Asking again changes nothing until what it
+    /// names has changed.
+    Node,
+    /// The service said no to this call. The same call gets the same no.
+    Service,
+    /// Nobody answered, or not in time, or the service has a fault or wants
+    /// quiet. Later it may.
+    Unreachable,
+}
+
+/// No answer, and why.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Refusal {
+    /// Who would not.
+    pub whose: Whose,
+    /// The reason's id: the Constitution's token where it names one
+    /// (`action_not_reviewed`, `admission_halted`), else the node's.
+    pub reason: String,
+    /// For a person.
+    pub text: String,
+    /// For a log. It repeats neither the question nor a secret.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    /// When it may be asked again, where that is known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_after_ms: Option<u64>,
+}
+
+impl fmt::Display for Refusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: {}", self.reason, self.text)?;
+        match &self.detail {
+            Some(d) => write!(f, " ({d})"),
+            None => Ok(()),
+        }
+    }
+}
+
+impl std::error::Error for Refusal {}

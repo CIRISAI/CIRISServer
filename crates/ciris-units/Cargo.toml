@@ -1,0 +1,24 @@
+[package]
+name = "ciris-units"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.92"
+license = "AGPL-3.0-or-later"
+repository = "https://github.com/CIRISAI/CIRISServer"
+publish = false
+description = "What a caller and a CIRIS node say to each other about a call to a service outside the mesh: the call, its fingerprint, the answer and its capture. Plain data and one trait; no node in it."
+
+# No node, no store, no network here: a brain is built and tested against this
+# crate in seconds, and the node implements its one trait.
+[dependencies]
+async-trait = "0.1"
+# The one deterministic encoding (`cde`). Without `host` the keyring, TLS and
+# sqlite stay out; without `pqc` v27.4.1 does not build. The tag is the node's
+# own pin.
+ciris-verify-core = { git = "https://github.com/CIRISAI/CIRISVerify", tag = "v27.4.1", default-features = false, features = ["std", "pqc"] }
+hex = "0.4"
+serde = { version = "1", features = ["derive"] }
+# A number in a call's arguments is fingerprinted by its exact decimal value, so
+# the text it was written in has to survive the parser.
+serde_json = { version = "1", features = ["arbitrary_precision"] }
+sha2 = "0.10"

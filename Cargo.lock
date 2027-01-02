@@ -966,6 +966,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "ciris-units"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "ciris-verify-core",
+ "hex",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+]
+
+[[package]]
 name = "ciris-verify-core"
 version = "27.4.1"
 source = "git+https://github.com/CIRISAI/CIRISVerify?tag=v27.4.1#6f30946882a14d326061d44d8bdebf8428284b21"

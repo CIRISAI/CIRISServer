@@ -1,0 +1,85 @@
+//! What an adapter is, as the node lists it.
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::answer::Kind;
+use crate::call::Digest;
+
+/// What a unit may do (CC 2.7.11). The set is closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Capability {
+    /// Compute.
+    Compute,
+    /// Read what the node holds.
+    Read,
+    /// Send something out.
+    NetSend,
+    /// Hand a unit to another host.
+    Submit,
+    /// Have something signed.
+    Sign,
+    /// Write to the store.
+    StoreWrite,
+    /// Move something in the world.
+    Actuate,
+}
+
+impl Capability {
+    /// An effect: what a halt stops, and what one person's word admits on that
+    /// person's own host alone.
+    #[must_use]
+    pub fn is_effect(self) -> bool {
+        !matches!(self, Self::Compute | Self::Read)
+    }
+}
+
+/// What lets a unit run here.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Admitted {
+    /// It is part of the node's own build.
+    ByTheBuild,
+    /// A live `admission:unit` row names its digest: the row's id (hex).
+    ByRow(String),
+}
+
+/// One adapter.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UnitInfo {
+    /// Its name.
+    pub id: String,
+    /// What it does, for a person.
+    pub what: String,
+    /// What leaves this device when it is used, for a person.
+    pub sends: String,
+    /// The kind of service it asks.
+    pub kind: Kind,
+    /// The digest that names it.
+    pub digest: Digest,
+    /// What lets it run here.
+    pub admitted: Admitted,
+    /// What it may do.
+    pub capabilities: Vec<Capability>,
+    /// Whether it is switched on.
+    pub on: bool,
+    /// The tools it offers.
+    pub tools: Vec<ToolInfo>,
+}
+
+/// A tool, as whoever chooses among them reads it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ToolInfo {
+    /// The name it is called by.
+    pub name: String,
+    /// What it does.
+    pub what: String,
+    /// When to use it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub when: Option<String>,
+    /// JSON Schema of its arguments.
+    pub arguments: Value,
+    /// Whether using it changes something outside this device.
+    pub acts: bool,
+}
