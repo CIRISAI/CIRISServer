@@ -23,6 +23,11 @@ on:
   # test-<version>-<sha>, nothing on PyPI): the agent pairs an untagged server
   # with an untagged client before either is tagged (owner, 2026-12-21).
   workflow_dispatch:
+    inputs:
+      new_store:
+        description: Persist's own store (feature `ceg`), for a trial on a phone. Never for a release.
+        type: boolean
+        default: false
   workflow_call:
     outputs:
       artifact:
@@ -65,7 +70,7 @@ jobs:
       # ciris-verify-ffi + the persist/edge/lens pyo3 surfaces), and cargo's
       # default features stay ON (`default = ["pkcs11"]`), which is precisely
       # what `maturin build` compiles for the published wheel.
-      IOS_PYO3_FEATURES: extension-module
+      IOS_PYO3_FEATURES: extension-module${{ inputs.new_store && ',ceg' || '' }}
       # ── THE TAG HAS TO BE TRUE (CIRISServer#532) ──────────────────────────
       #
       # Unset, the two slices pick DIFFERENT floors from the same commit in the
