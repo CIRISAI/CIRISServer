@@ -544,7 +544,7 @@ async fn remove(State(st): State<ChatState>, headers: HeaderMap, Path((id, item)
 
 /// `POST /v1/chat/{id}/items/{item}/appeal`.
 async fn appeal(State(st): State<ChatState>, headers: HeaderMap, Path((id, item)): Path<(String, String)>, body: axum::body::Bytes) -> Response {
-    #[derive(Deserialize, Default)]
+    #[derive(serde::Deserialize, Default)]
     struct Appeal {
         grounds: Option<String>,
     }
@@ -567,7 +567,7 @@ async fn appeal(State(st): State<ChatState>, headers: HeaderMap, Path((id, item)
 
 /// `POST /v1/chat/{id}/items/{item}/appeal/decide`.
 async fn decide_appeal(State(st): State<ChatState>, headers: HeaderMap, Path((id, item)): Path<(String, String)>, body: axum::body::Bytes) -> Response {
-    #[derive(Deserialize)]
+    #[derive(serde::Deserialize)]
     struct Decision {
         bring_back: bool,
     }
