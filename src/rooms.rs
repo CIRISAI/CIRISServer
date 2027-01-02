@@ -326,6 +326,7 @@ mod pass_steps;
 // 0.7.14: what a pass need not do twice.
 mod carried;
 mod reached;
+mod brought_in;
 pub use carried::CarriedCounts;
 // 0.7.14: the device a person began with speaks with their first key alone.
 mod one_key;
@@ -8586,6 +8587,7 @@ impl RoomsHost {
             // (2026-12-27): the joiner had said yes and could not call.
             records.push(wst);
             self.carry_to(&room.group, std::slice::from_ref(&joiner), &records).await;
+            self.brings_in(&room.group, &joiner, &wrow).await;
         }
         pass_steps::mark("answer:carry");
         self.note(format!(
@@ -8851,6 +8853,9 @@ impl RoomsHost {
     ///   resignation concluded on another node closes keys here too (rev 14
     ///   S1).
     ///
+    /// - any other such row may be the yes that lets a newcomer in: the one who let
+    ///   them in tells them ([`brought_in`]).
+    ///
     /// - a file's withdrawal wakes the file receipts
     ///   ([`Self::sign_owed_receipts`]).
     ///
@@ -8864,6 +8869,7 @@ impl RoomsHost {
             &mut *self.grants_waiting.lock().unwrap_or_else(std::sync::PoisonError::into_inner),
         );
         let mut ends: Vec<(RowId, String, String)> = Vec::new();
+        let mut somebody_moves = false;
         let mut came = Vec::new();
         if items.iter().any(|it| it.family.starts_with("ownership:") || it.family == "identity:occurrence_revocation" || to_sign::may_ask(&it.family)) {
             self.tell_asked();
@@ -8927,7 +8933,12 @@ impl RoomsHost {
                 if !ends.iter().any(|(row, ..)| *row == it.row) {
                     ends.push((it.row, end.0, end.1));
                 }
+            } else {
+                somebody_moves = true;
             }
+        }
+        if somebody_moves {
+            self.bring_decisions().await;
         }
         self.no_longer_waiting(&came).await;
         self.tell_messages(came).await;

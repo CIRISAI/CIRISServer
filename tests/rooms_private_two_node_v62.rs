@@ -733,6 +733,10 @@ async fn seated([a, b, c]: [rooms_support::Node; 3]) -> ([rooms_support::Node; 3
             b.rooms.notes().into_iter().filter(|x| x.contains("carry") || x.contains("further voice")).collect::<Vec<_>>()
         );
     }
+    // A let C in and B's yes decided: A brings it to C, for B may be away by then.
+    let told = rooms_support::until(60, || async { (a.rooms.carried_counts().brought == 1).then_some(()) }).await;
+    assert!(told.is_some(), "step 6: A never told C that they are in: {:?}", a.rooms.carried_counts());
+    assert_eq!(b.rooms.carried_counts().brought, 0, "step 6: B let nobody in");
     println!("step 6: C is seated on A, B and C");
     ([a, b, c], id, [a_voice, b_voice, c_voice])
 }
