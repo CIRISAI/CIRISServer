@@ -598,6 +598,25 @@ fn clear_now(cfg: &ServerConfig, kind: &str, items: &[Item]) -> Cleared {
     }
 }
 
+/// Everything went, and the store is open until this process ends, 800 ms after the
+/// answer. Persist's own store makes its folder again for a file it begins in that time
+/// (`files/system.rs`, `make_folder`), and the next start would open what is in it. So
+/// the record stays and names the store's folder alone: the next start clears it once
+/// more, before anything opens it, and nothing that belongs to that start. Where the
+/// shorter record can't be written the whole one stands, and clears what it names.
+fn the_store_once_more(home: &Path, kind: &str) {
+    let record = Pending {
+        kind: kind.to_owned(),
+        at: chrono::Utc::now().timestamp(),
+        items: vec![Item::Data.name().to_owned()],
+        could_not_clear: Vec::new(),
+        ends: Vec::new(),
+    };
+    if let Err(e) = write_pending(home, &record) {
+        tracing::warn!(error = %e, "the next start goes over everything that was erased once more, not over the store alone");
+    }
+}
+
 /// The record at `home`, if one is there. `Ok(None)` only when the home
 /// plainly holds no such file. A record that reads and does not parse is
 /// treated as a RESET of everything a reset removes: the data goes (both
@@ -1046,9 +1065,9 @@ async fn end_ownership_then_clear(
     }
     let mut cleared = clear_now(&st.cfg, kind, items);
     // The record written above is ours: with nothing left, and the ends in
-    // their file, it finishes nothing.
+    // their file, it has only the store's last moments to finish.
     if !had_record && committed.is_ok() && ends_kept && cleared.not_removed.is_empty() {
-        let _ = std::fs::remove_file(st.cfg.home.join(PENDING));
+        the_store_once_more(&st.cfg.home, kind);
         cleared.finishes_on_restart = false;
     }
     Ok((cleared, ownership, not_connected))
@@ -1709,6 +1728,28 @@ mod tests {
             assert!(!h.join("data").exists() && !h.join(PENDING).exists(), "something of the store is left");
             let _ = std::fs::remove_dir_all(&h);
         }
+    }
+
+    /// CIRISServer#1189: everything went, and the store, open until the process ends,
+    /// made its folder again for one more file. The next start clears that, leaves what
+    /// was put into the home for it, and the start after that clears nothing.
+    #[test]
+    fn what_the_open_store_wrote_after_it_was_erased_goes_at_the_next_start() {
+        let h = home("stop-late");
+        fill(&h);
+        assert!(clear_now(&cfg_at(&h), "reset", Item::RESET).not_removed.is_empty());
+        the_store_once_more(&h, "reset");
+        let late = h.join("data/ciris_engine.db.ceg/log");
+        std::fs::create_dir_all(&late).expect("the folder, made again");
+        std::fs::write(late.join("7"), b"marker-word").expect("one more file");
+        std::fs::write(h.join(".env"), b"new").expect("the next start's own");
+        assert!(finish_pending(&cfg_at(&h), Start::BeforeAnythingOpens).expect("finish"));
+        assert!(!h.join("data").exists(), "the next start would have opened it");
+        assert!(h.join(".env").exists() && h.join("identity/ed25519.sealed").exists());
+        fill(&h);
+        assert!(!finish_pending(&cfg_at(&h), Start::NodeStart).expect("finish"));
+        assert!(h.join("data/ciris_engine.db").exists(), "the new node's data went at the start after");
+        let _ = std::fs::remove_dir_all(&h);
     }
 
     /// The same for Erase everything: the key goes, the ends stay.
