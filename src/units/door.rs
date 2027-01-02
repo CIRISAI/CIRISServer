@@ -245,7 +245,14 @@ impl Door for NodeDoor {
                 Asker::Person | Asker::Node => Some(&one_call),
             },
         };
-        let said = unit.run(&given, &out).await;
+        // One that breaks off answers too. Whoever asked takes silence for "there
+        // is no node here", and would do by itself what may be done already.
+        let run = std::panic::AssertUnwindSafe(unit.run(&given, &out));
+        let said = futures_util::FutureExt::catch_unwind(run).await.unwrap_or_else(|_| {
+            tracing::error!(unit = about.id, "units: an adapter broke off in the middle of a call");
+            let text = "The adapter broke off. What it had asked for until then may have been done.";
+            Err(Refusal::new(Whose::Unreachable, reason::FAULT, text).detail("a fault in the adapter"))
+        });
         let seen = out.seen.into_inner().unwrap_or_else(PoisonError::into_inner);
         let captures = self.signed(seen, &settings).await;
         match said {
@@ -419,5 +426,71 @@ fn nobody(no: NoReply) -> Refusal {
         NoReply::Unreachable | NoReply::NotAllowed => {
             Refusal::new(Whose::Unreachable, reason::UNREACHABLE, "The service could not be reached.")
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    use super::*;
+
+    /// An adapter that asks the service at its address once, and then breaks off.
+    struct Breaks(About, reqwest::Url);
+
+    #[async_trait::async_trait]
+    impl Unit for Breaks {
+        fn about(&self) -> &About {
+            &self.0
+        }
+        fn setting(&self, _: &str, _: &Value) -> Result<Option<reqwest::Url>, String> {
+            Err("nothing".to_owned())
+        }
+        async fn run(&self, _: &Given<'_>, out: &Outside<'_>) -> Result<Value, Refusal> {
+            let mut r = Request::get(self.1.clone());
+            r.owners_own = true;
+            out.ask(&r, |_| Ok(())).await?;
+            panic!("broken")
+        }
+    }
+
+    #[tokio::test]
+    async fn an_adapter_that_breaks_off_answers_and_what_it_asked_is_told() {
+        let service = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("a port");
+        let at = reqwest::Url::parse(&format!("http://{}/", service.local_addr().expect("its address"))).expect("address");
+        tokio::spawn(async move {
+            let (mut asker, _) = service.accept().await.expect("asked");
+            let _ = asker.read(&mut [0; 4096]).await;
+            let _ = asker.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n{}").await;
+        });
+        let signer = ciris_persist::prelude::LocalSigner::from_parts(
+            ed25519_dalek::SigningKey::from_bytes(&[0x52; 32]),
+            "unit-door-test".to_owned(),
+            None,
+            None,
+        );
+        let engine = Arc::new(Engine::with_signer(Arc::new(signer), "sqlite::memory:").await.expect("engine"));
+        let tool = ToolInfo { name: "test:break".to_owned(), what: String::new(), when: None, arguments: Value::Null, context: None };
+        let about = About {
+            id: "breaks",
+            what: "",
+            sends: "",
+            kind: ciris_units::Kind::Http,
+            digest: Digest::of(b""),
+            tools: vec![tool],
+            patience: Duration::from_secs(20),
+        };
+        let door = NodeDoor {
+            units: vec![Box::new(Breaks(about, at))],
+            client: Client::new().expect("a client"),
+            secrets: Secrets::of(Arc::clone(&engine), &std::env::temp_dir()),
+            engine,
+            build: OnceLock::new(),
+        };
+        let call = Call::tool("test:break", serde_json::Map::new(), "");
+        let no = door.ask(Ask { call, asker: Asker::Person, patience_ms: None }).await.expect_err("it broke");
+        assert_eq!((no.whose, no.reason.as_str()), (Whose::Unreachable, reason::FAULT), "{no:?}");
+        assert_eq!(no.captures.len(), 1, "{no:?}");
+        assert!(no.captures[0].response.is_some());
     }
 }
