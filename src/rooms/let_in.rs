@@ -40,7 +40,7 @@ use super::{
 use crate::connect_requests::{self as requests, short};
 
 const PROPOSAL_DIMENSION: &str = "membership:proposal:v1";
-const WIDENING_DIMENSION: &str = "membership:widening:v1";
+pub(super) const WIDENING_DIMENSION: &str = "membership:widening:v1";
 /// The most answers kept waiting; past that the oldest goes.
 const ANSWERS_WAITING: usize = 64;
 /// How long one waits: as long as the envelope it came in could have.

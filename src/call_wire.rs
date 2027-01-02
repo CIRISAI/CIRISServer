@@ -138,6 +138,12 @@ impl CallBook {
         })
     }
 
+    /// Every seated device of `room` with the room key it speaks for.
+    #[must_use]
+    pub fn seats_of(&self, room: &str) -> Vec<(String, String)> {
+        lock(&self.rooms).get(room).map_or_else(Vec::new, |r| r.seats.iter().map(|(n, s)| (n.clone(), s.voice.clone())).collect())
+    }
+
     /// The node that holds the room key `key` of `voice` in `room`. Both are
     /// asked: a message names them, and a key that is not that voice's names
     /// no node.

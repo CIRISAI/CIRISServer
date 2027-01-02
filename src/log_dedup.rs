@@ -334,6 +334,14 @@ fn peers_note(e: &Entry) -> String {
 #[derive(Clone, Debug, Default)]
 pub struct DedupLayer {
     state: DedupState,
+    /// Every line is printed, so that a run can be counted from its log.
+    every_line: bool,
+}
+
+/// `CIRIS_TEST_LOG_EVERY_LINE=1` in a build for tests turns the collapsing off: three
+/// lines of a kind in five minutes say that something happened, never how often.
+fn every_line_wanted() -> bool {
+    cfg!(feature = "test-anchor") && std::env::var("CIRIS_TEST_LOG_EVERY_LINE").is_ok_and(|v| v == "1")
 }
 
 impl DedupLayer {
@@ -344,6 +352,7 @@ impl DedupLayer {
         (
             Self {
                 state: state.clone(),
+                every_line: every_line_wanted(),
             },
             state,
         )
@@ -417,7 +426,7 @@ const NEVER_COLLAPSED: &[&str] = &[
 impl<S: Subscriber> Layer<S> for DedupLayer {
     fn event_enabled(&self, event: &Event<'_>, _ctx: Context<'_, S>) -> bool {
         let meta = event.metadata();
-        if NEVER_COLLAPSED.contains(&meta.target()) {
+        if self.every_line || NEVER_COLLAPSED.contains(&meta.target()) {
             return true;
         }
         let mut v = MessageVisitor::default();

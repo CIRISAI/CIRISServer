@@ -7464,13 +7464,16 @@ impl RoomsHost {
     }
 
     async fn mail_pass_held(&self, person: &Writer, lock_wait: std::time::Duration) -> Result<MailPass, Refusal> {
-        pass_steps::of_pass(self.mail_pass_timed(person, lock_wait)).await
+        // On the heap, as each large step below: what they hold while they wait is
+        // hundreds of kilobytes, and it was copied onto the stack of every caller. An
+        // unoptimised build overflowed 8 MiB in the middle of an answer.
+        pass_steps::of_pass(Box::pin(self.mail_pass_timed(person, lock_wait))).await
     }
 
     async fn mail_pass_timed(&self, person: &Writer, lock_wait: std::time::Duration) -> Result<MailPass, Refusal> {
         let t0 = std::time::Instant::now();
         let before = self.carried.counts();
-        let read = self.read_mail_locked(person).await?;
+        let read = Box::pin(self.read_mail_locked(person)).await?;
         let t_mail = t0.elapsed();
         if read > 0 {
             // Rows that just arrived may carry a member's or a contact's
@@ -7487,7 +7490,7 @@ impl RoomsHost {
         let t1 = std::time::Instant::now();
         // Rev 14: the admitted-row hook rides the mail pass (persist's
         // statements-since cursor) until edge names an admission event.
-        let admitted = match self.admitted_pass().await {
+        let admitted = match Box::pin(self.admitted_pass()).await {
             Ok(n) => n,
             Err(r) => {
                 self.note(format!("admitted-row pass refused: {r}"));
@@ -7639,7 +7642,7 @@ impl RoomsHost {
                 Some("invite") => {
                     // One that could not be saved said so in the log; the
                     // rest of the mail is still read (0.7.7: it was lost).
-                    let _ = self.hold_invitation(person.iss(), &v, &pt, "mail").await;
+                    let _ = Box::pin(self.hold_invitation(person.iss(), &v, &pt, "mail")).await;
                     pass_steps::mark("invite");
                 }
                 Some("rows") => {
@@ -7652,18 +7655,18 @@ impl RoomsHost {
                     pass_steps::mark("rows");
                 }
                 Some("binding") => {
-                    if let Err(e) = self.on_binding(person, &v).await {
+                    if let Err(e) = Box::pin(self.on_binding(person, &v)).await {
                         self.note(format!("binding flow not acted on: {e}"));
                     }
                 }
-                Some("propose") => match self.on_propose(&v).await {
+                Some("propose") => match Box::pin(self.on_propose(&v)).await {
                     Ok(()) => self.note(format!(
                         "proposal for {} accepted by its room key",
                         text_of(&v, "room").unwrap_or_default()
                     )),
                     Err(e) => self.note(format!("proposal not accepted: {e}")),
                 },
-                Some("answer") => match self.on_answer(person, &v).await {
+                Some("answer") => match Box::pin(self.on_answer(person, &v)).await {
                     Ok(()) => {
                         self.connect_answered(&v).await;
                         self.note(format!("answer for {} acted on", text_of(&v, "room").unwrap_or_default()));
@@ -8421,7 +8424,7 @@ impl RoomsHost {
         pass_steps::mark("answer:view");
         let acceptance = bytes_of(v, "acceptance").unwrap_or_default();
         if acceptance.is_empty() && room.private && matches!(v.get_text("keyed"), Some(Value::Bool(true))) {
-            return self.on_key_offer(person, &room, &joiner, v).await;
+            return Box::pin(self.on_key_offer(person, &room, &joiner, v)).await;
         }
         if acceptance.is_empty() {
             return Err(Refusal::new(
@@ -8939,6 +8942,7 @@ impl RoomsHost {
         }
         if somebody_moves {
             self.bring_decisions().await;
+            self.seats_waited_for().await;
         }
         self.no_longer_waiting(&came).await;
         self.tell_messages(came).await;
