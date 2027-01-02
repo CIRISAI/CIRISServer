@@ -209,17 +209,29 @@ async fn read(asked: reqwest::RequestBuilder, most: usize) -> Result<Reply, NoRe
     Ok(Reply { status, body: unfold(coding, body, most)?, retry_after: retry_after(&h) })
 }
 
-/// Whether `address` is this machine or one in the owner's own network.
+/// Whether `address` is this machine or one in the owner's own network: what
+/// the internet has no way to. The same as the agent's own rule for a model
+/// that runs at its owner's (`llm_budget.py` there).
 pub(super) fn near(address: &Url) -> bool {
     let Some(host) = address.host_str() else { return false };
     let host = host.trim_end_matches('.').to_ascii_lowercase();
     match host.trim_start_matches('[').trim_end_matches(']').parse::<IpAddr>() {
         Ok(ip) => match ip.to_canonical() {
-            IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
-            IpAddr::V6(v6) => v6.is_loopback() || (v6.segments()[0] & 0xfe00) == 0xfc00 || (v6.segments()[0] & 0xffc0) == 0xfe80,
+            // 100.64.0.0/10: between machines joined over the internet, as by
+            // Tailscale (RFC 6598). 0.0.0.0, which is often written for it, is
+            // this machine.
+            IpAddr::V4(v4) => {
+                let joined = v4.octets()[0] == 100 && v4.octets()[1] & 0xc0 == 64;
+                v4.is_loopback() || v4.is_private() || v4.is_link_local() || v4.is_unspecified() || joined
+            }
+            IpAddr::V6(v6) => {
+                let [first, ..] = v6.segments();
+                v6.is_loopback() || v6.is_unspecified() || first & 0xfe00 == 0xfc00 || first & 0xffc0 == 0xfe80
+            }
         },
-        // A name without a dot and these endings are names of a home's network.
-        Err(_) => !host.contains('.') || [".localhost", ".local", ".lan", ".home.arpa"].iter().any(|end| host.ends_with(end)),
+        // A name without a dot, and the endings nobody can register: `.internal`
+        // is kept for private use, and a container finds its host there.
+        Err(_) => !host.contains('.') || [".localhost", ".local", ".lan", ".home.arpa", ".internal"].iter().any(|end| host.ends_with(end)),
     }
 }
 
@@ -295,10 +307,36 @@ mod tests {
 
     #[test]
     fn plain_http_goes_to_the_owners_own_machines_alone() {
-        for a in ["http://127.0.0.1:8080/", "http://localhost/", "http://192.168.1.4/", "http://jetson.local:8080/", "http://jetson/", "http://[::1]/", "http://[fd00::1]/", "http://[::ffff:10.0.0.1]/"] {
+        for a in [
+            "http://127.0.0.1:8080/",
+            "http://0.0.0.0:11434/",
+            "http://localhost/",
+            "http://192.168.1.4/",
+            "http://100.64.0.1/",
+            "http://100.127.255.254:11434/",
+            "http://jetson.local:8080/",
+            "http://jetson/",
+            "http://host.docker.internal:8080/",
+            "http://[::1]/",
+            "http://[::]/",
+            "http://[fd00::1]/",
+            "http://[::ffff:10.0.0.1]/",
+        ] {
             assert!(near(&url(a)) && allowed(&url(a), true) && !allowed(&url(a), false), "{a}");
         }
-        for a in ["http://example.com/", "http://8.8.8.8/", "http://127.0.0.1.example.com/", "ftp://localhost/", "http://[2001:db8::1]/", "http://[::ffff:8.8.8.8]/", "http://local.example.com/"] {
+        for a in [
+            "http://example.com/",
+            "http://8.8.8.8/",
+            "http://100.63.255.255/",
+            "http://100.128.0.1/",
+            "http://127.0.0.1.example.com/",
+            "http://internal.example.com/",
+            "http://docker-internal.example/",
+            "ftp://localhost/",
+            "http://[2001:db8::1]/",
+            "http://[::ffff:8.8.8.8]/",
+            "http://local.example.com/",
+        ] {
             assert!(!allowed(&url(a), true), "{a}");
         }
         assert!(allowed(&url("https://example.com/"), false) && !allowed(&url("https://me:pw@example.com/"), true));
