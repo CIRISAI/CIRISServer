@@ -162,6 +162,8 @@ pub mod reason {
     pub const KEY_REFUSED: &str = "units.key_refused";
     /// The service has no such model.
     pub const NO_SUCH_MODEL: &str = "units.no_such_model";
+    /// The service could ask only those its owner's rules for it leave out.
+    pub const POLICY_BLOCKED: &str = "units.policy_blocked";
     /// The question, or the answer asked for, is longer than the model takes.
     pub const TOO_LONG: &str = "units.too_long";
     /// The service will not answer a question like this one.

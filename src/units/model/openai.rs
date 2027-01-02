@@ -192,9 +192,12 @@ fn besides(address: &Url, model: &str, must_reason: bool, work: Option<&str>) ->
             json!({})
         }
     } else if is_at(address, "openai.com") {
-        if model.starts_with("gpt-5") {
+        // One of its owner's own training is named `ft:gpt-5-mini:…`.
+        let family = model.strip_prefix("ft:").unwrap_or(&model);
+        // The last takes no temperature and no function unless it is quiet.
+        if family.starts_with("gpt-5") || family == "gpt-6-luna" {
             effort("none")
-        } else if ["o1", "o3", "o4"].iter().any(|o| model.starts_with(o)) {
+        } else if ["o1", "o3", "o4"].iter().any(|o| family.starts_with(o)) {
             effort("low")
         } else {
             json!({})
@@ -253,9 +256,6 @@ pub(super) fn said(reply: &Reply, a: &Asked<'_>, m: &OwnersModel, sent: Sent) ->
     }
     let called = message["tool_calls"][0]["function"]["arguments"].as_str();
     let text = called.map_or_else(|| words(&message["content"]), str::to_owned);
-    if text.trim().is_empty() {
-        return Err(broken("an empty answer"));
-    }
     let object = match a.ask.form {
         Form::Text => None,
         Form::Object { .. } => object_in(&text, finish == Some("length")),

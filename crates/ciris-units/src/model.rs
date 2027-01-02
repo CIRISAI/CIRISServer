@@ -175,6 +175,11 @@ pub struct OwnersModel {
     /// Whether it wants a key. One on a machine of the owner's may want none.
     #[serde(default = "yes")]
     pub wants_key: bool,
+    /// How many seconds its service may send nothing before it is given up. One
+    /// that sends a sign of life now and then gets all the time its asker has.
+    /// Left out: what the node found services of its kind to need.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub silence_s: Option<u64>,
 }
 
 fn yes() -> bool {

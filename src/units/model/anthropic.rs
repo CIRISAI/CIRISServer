@@ -287,9 +287,6 @@ pub(super) fn said(reply: &Reply, a: &Asked<'_>, m: &OwnersModel, sent: Sent) ->
     };
     let texts: Vec<&str> = blocks.iter().filter(|b| b["type"] == "text").filter_map(|b| b["text"].as_str()).collect();
     let text = used.clone().unwrap_or_else(|| texts.concat());
-    if text.trim().is_empty() {
-        return Err(broken("an empty answer"));
-    }
     let object = match a.ask.form {
         Form::Text => None,
         // The answer that is held to the schema is the last text.

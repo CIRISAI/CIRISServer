@@ -780,6 +780,7 @@ KNOWN_UNLOCALIZED: Tuple[str, ...] = (
     "units.no_such_unit",
     "units.no_task",
     "units.owner_key_elsewhere",
+    "units.policy_blocked",
     "units.rate_limited",
     "units.refused",
     "units.row_not_kept",

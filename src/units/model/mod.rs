@@ -56,6 +56,15 @@ struct Past {
     must_reason: HashSet<String>,
 }
 
+/// How long a service may take.
+#[derive(Clone, Copy)]
+struct Limits {
+    /// To send anything at all.
+    silence: Duration,
+    /// In all, where that is less than what the call has left.
+    within: Option<Duration>,
+}
+
 /// One question to one of the owner's models.
 struct Asked<'a> {
     /// The owner's name for the model.
@@ -106,11 +115,11 @@ impl Model {
     }
 
     /// Ask one model once.
-    async fn ask_one(&self, m: &OwnersModel, address: &Url, a: &Asked<'_>, within: Option<Duration>, out: &Outside<'_>) -> Result<ModelAnswer, Refusal> {
+    async fn ask_one(&self, m: &OwnersModel, address: &Url, a: &Asked<'_>, limits: Limits, out: &Outside<'_>) -> Result<ModelAnswer, Refusal> {
         let secret = |header, before| m.wants_key.then(|| Secret { header, before, name: format!("{}.{}", self.about.id, a.name) });
         let request = |path: &str, body: &json::Json, secret: Option<Secret>| {
             let mut r = Request::post_json(below(address, path), body.to_string());
-            (r.within, r.owners_own) = (within, true);
+            (r.within, r.silence, r.owners_own) = (limits.within, Some(limits.silence), true);
             match secret {
                 Some(s) => r.secret(s),
                 None => r,
@@ -190,10 +199,17 @@ impl Unit for Model {
         let models = self.to_ask(given, ask.model.as_deref());
         let mut told: Option<Refusal> = None;
         for (i, (name, m, address)) in models.iter().enumerate() {
+            let another = i + 1 < models.len();
+            let silence = m.silence_s.map_or_else(|| patience_with(address), Duration::from_secs);
             // Where another can be asked after it, one may not use up the time.
-            let within = (i + 1 < models.len()).then(|| patience_with(address));
+            let limits = Limits { silence, within: another.then_some(silence) };
             let asked = Asked { name, ask: &ask, work: given.work };
-            let said = self.ask_one(m, address, &asked, within, out).await;
+            let said = match self.ask_one(m, address, &asked, limits, out).await {
+                // Nor does one help that has nothing to say. Of the last, its
+                // asker learns it, and can ask once more in other words.
+                Ok(answer) if another && answer.text.trim().is_empty() => Err(broken("an empty answer")),
+                said => said,
+            };
             // Under a halt nothing was asked, and nothing else may be.
             if matches!(&said, Err(r) if [reason::HALTED, super::HALT_UNKNOWN].contains(&r.reason.as_str())) {
                 return said.map(|_| Value::Null);
@@ -218,8 +234,7 @@ impl Unit for Model {
     }
 }
 
-/// How long a service gets to answer a question while another could be asked:
-/// what the Python agent found it needs.
+/// How long a service may say nothing: what the Python agent found it needs.
 fn patience_with(address: &Url) -> Duration {
     Duration::from_secs(match () {
         () if near(address) => 240,
@@ -235,6 +250,9 @@ fn read(setting: &Value) -> Result<(OwnersModel, Url), &'static str> {
     let address = address.ok_or("the address is no https address, and no http address of this device or the network it is in")?;
     if m.model.trim().is_empty() || m.model.len() > 200 || m.model.chars().any(char::is_control) {
         return Err("the service's name for the model is missing or is none");
+    }
+    if m.silence_s == Some(0) {
+        return Err("`silence_s` is at least one second");
     }
     // An answer in pieces would not be read.
     if ["messages", "stream"].iter().any(|member| m.more.contains_key(*member)) {

@@ -29,6 +29,9 @@ pub(super) struct Request {
     pub most: usize,
     /// The time it may take, where that is less than what its call has left.
     pub within: Option<Duration>,
+    /// How long nothing may come from the service, where that is less than the
+    /// time it may take. One that sends a sign of life now and then is at work.
+    pub silence: Option<Duration>,
     /// The address is the owner's own choice, so it may be a machine on their
     /// network that has no certificate.
     pub owners_own: bool,
@@ -45,7 +48,7 @@ pub(super) struct Secret {
 impl Request {
     fn new(method: Method, address: Url, body: Vec<u8>) -> Self {
         let accept = ("accept", "application/json".to_owned());
-        Self { method, address, headers: vec![accept], secret: None, body, most: 4 << 20, within: None, owners_own: false }
+        Self { method, address, headers: vec![accept], secret: None, body, most: 4 << 20, within: None, silence: None, owners_own: false }
     }
 
     /// A `GET`.
@@ -140,15 +143,17 @@ impl Client {
     /// # Errors
     /// The TLS set-up's.
     pub(super) fn new() -> reqwest::Result<Self> {
+        let own = own_authorities(std::env::var_os("SSL_CERT_FILE").as_deref());
         let usual = || {
-            reqwest::Client::builder()
+            let client = reqwest::Client::builder()
                 // Without this the system's TLS, which Persist's model loader
                 // brings into the build, is taken.
                 .use_rustls_tls()
                 .user_agent(USER_AGENT)
                 .connect_timeout(Duration::from_secs(10))
                 .pool_idle_timeout(Duration::from_secs(60))
-                .redirect(reqwest::redirect::Policy::none())
+                .redirect(reqwest::redirect::Policy::none());
+            own.iter().cloned().fold(client, reqwest::ClientBuilder::add_root_certificate)
         };
         Ok(Self { far: usual().build()?, near: usual().no_proxy().build()? })
     }
@@ -175,11 +180,32 @@ impl Client {
         headers.insert(reqwest::header::ACCEPT_ENCODING, HeaderValue::from_static("gzip"));
         let client = if near(&r.address) { &self.near } else { &self.far };
         let asked = client.request(r.method.clone(), r.address.clone()).headers(headers).body(r.body.clone());
-        tokio::time::timeout(within, read(asked, r.most)).await.unwrap_or(Err(NoReply::Late))
+        tokio::time::timeout(within, read(asked, r.most, r.silence.unwrap_or(within))).await.unwrap_or(Err(NoReply::Late))
     }
 }
 
-async fn read(asked: reqwest::RequestBuilder, most: usize) -> Result<Reply, NoReply> {
+/// The authorities whose certificates are taken besides the public ones: those
+/// in the file that `SSL_CERT_FILE` names, as most programs read it. Without
+/// them a model server with a certificate of one's own could not be asked, nor
+/// anybody at all from a network that opens what leaves it.
+fn own_authorities(file: Option<&std::ffi::OsStr>) -> Vec<reqwest::Certificate> {
+    let Some(file) = file.filter(|f| !f.is_empty()) else { return Vec::new() };
+    let pem = std::fs::read(file).map_err(|e| e.to_string());
+    let read = pem.and_then(|pem| reqwest::Certificate::from_pem_bundle(&pem).map_err(|e| e.to_string()));
+    let mut all = read.unwrap_or_else(|why| {
+        tracing::warn!(why, "units: the certificates in SSL_CERT_FILE do not read, so only the public authorities are taken");
+        Vec::new()
+    });
+    // One that TLS has no form for would cost the client, and with it all the
+    // others. A system's file can hold such a one.
+    all.retain(|one| {
+        let alone = reqwest::Client::builder().use_rustls_tls().tls_built_in_root_certs(false);
+        alone.add_root_certificate(one.clone()).build().is_ok()
+    });
+    all
+}
+
+async fn read(asked: reqwest::RequestBuilder, most: usize, silence: Duration) -> Result<Reply, NoReply> {
     let broken = |e: reqwest::Error| {
         let late = e.is_timeout();
         tracing::info!(error = %e.without_url(), "units: a service could not be asked");
@@ -189,11 +215,12 @@ async fn read(asked: reqwest::RequestBuilder, most: usize) -> Result<Reply, NoRe
             NoReply::Unreachable
         }
     };
-    let answer = asked.send().await.map_err(broken)?;
+    let silent = |_| NoReply::Late;
+    let answer = tokio::time::timeout(silence, asked.send()).await.map_err(silent)?.map_err(broken)?;
     let (status, h) = (answer.status().as_u16(), answer.headers().clone());
     let mut body = Vec::new();
     let mut parts = answer.bytes_stream();
-    while let Some(part) = parts.next().await {
+    while let Some(part) = tokio::time::timeout(silence, parts.next()).await.map_err(silent)? {
         let part = part.map_err(broken)?;
         if body.len() + part.len() > most {
             return Err(NoReply::TooLong);
@@ -340,6 +367,59 @@ mod tests {
             assert!(!allowed(&url(a), true), "{a}");
         }
         assert!(allowed(&url("https://example.com/"), false) && !allowed(&url("https://me:pw@example.com/"), true));
+    }
+
+    /// A service that sends `parts`, `pause` before each of them.
+    async fn a_service(parts: &'static [&'static str], pause: Duration) -> Url {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("a port");
+        let at = url(&format!("http://{}/", listener.local_addr().expect("its address")));
+        tokio::spawn(async move {
+            let (mut asker, _) = listener.accept().await.expect("an asker");
+            asker.read(&mut [0; 4096]).await.expect("a request");
+            for part in parts {
+                tokio::time::sleep(pause).await;
+                asker.write_all(part.as_bytes()).await.expect("sent");
+            }
+        });
+        at
+    }
+
+    #[tokio::test]
+    async fn a_service_that_gives_signs_of_life_gets_its_time_and_a_silent_one_does_not() {
+        const SLOW: &[&str] = &["HTTP/1.1 200 OK\r\ncontent-length: 6\r\n\r\n", "\n", "\n", "\n", "ja!"];
+        let client = Client::new().expect("a client");
+        let ms = Duration::from_millis;
+        let ask = |at: Url, silence: Option<Duration>, within: Duration| {
+            let r = Request { silence, owners_own: true, ..Request::get(at) };
+            let client = client.clone();
+            async move { client.send(&r, None, within).await.map(|reply| reply.body) }
+        };
+        // 1.5 seconds in all, 0.3 between two signs.
+        assert_eq!(ask(a_service(SLOW, ms(300)).await, Some(ms(1000)), ms(20_000)).await, Ok(b"\n\n\nja!".to_vec()));
+        let before = std::time::Instant::now();
+        assert_eq!(ask(a_service(SLOW, ms(5000)).await, Some(ms(300)), ms(20_000)).await, Err(NoReply::Late), "before the headers");
+        const STUCK: &[&str] = &["HTTP/1.1 200 OK\r\ncontent-length: 6\r\n\r\n"];
+        assert_eq!(ask(a_service(STUCK, ms(1)).await, Some(ms(300)), ms(20_000)).await, Err(NoReply::Unreachable), "gone in the middle");
+        assert_eq!(ask(a_service(SLOW, ms(300)).await, None, ms(700)).await, Err(NoReply::Late), "the whole has its end too");
+        assert!(before.elapsed() < ms(4000), "{:?}", before.elapsed());
+    }
+
+    #[test]
+    fn the_machines_own_authorities_are_taken_and_a_broken_one_costs_no_other() {
+        const OWN: &str = include_str!("../yubico_attestation_ca.pem");
+        let folder = std::env::temp_dir().join(format!("units-authorities-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).expect("a folder");
+        let held = |name: &str, text: &str| {
+            let file = folder.join(name);
+            std::fs::write(&file, text).expect("written");
+            own_authorities(Some(file.as_os_str())).len()
+        };
+        let (broken, all) = ("-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n", OWN.matches("BEGIN CERTIFICATE").count());
+        assert!(all > 1);
+        assert_eq!((held("own", OWN), held("both", &format!("{broken}{OWN}")), held("none", "no certificate")), (all, all, 0));
+        assert_eq!((own_authorities(None).len(), own_authorities(Some(folder.join("gone").as_os_str())).len()), (0, 0));
+        std::fs::remove_dir_all(&folder).expect("cleared");
     }
 
     #[test]

@@ -411,6 +411,17 @@ async fn when_a_model_does_not_answer_the_next_one_is_asked() {
     let no = ask(&here.door, named, Asker::Person).await.expect_err("refused");
     assert_eq!((no.whose, no.reason.as_str(), no.captures[0].status), (Whose::Service, "units.key_refused", Status::Refused));
     assert!(matches!(no.captures[0].row, Row::Signed(_)) && !serde_json::to_string(&no).unwrap().contains("sk-KEY"), "{no:?}");
+
+    // One that has nothing to say does not help while another can be asked. Of
+    // the only one, whoever asked learns it.
+    first.says(&[(200, r#"{"choices":[{"message":{"content":" "},"finish_reason":"length"}]}"#)]);
+    second.says(&[(200, ANSWER)]);
+    let answer = ask(&here.door, the_call(), Asker::Person).await.expect("the second answers");
+    assert_eq!((answer.said["model"].as_str(), answer.captures.len()), (Some("second"), 2));
+    let mut named = the_call();
+    named.arguments.insert("model".into(), json!("first"));
+    let empty = ask(&here.door, named, Asker::Person).await.expect("an answer");
+    assert_eq!((empty.said["text"].as_str(), empty.said["finish"].as_str()), (Some(" "), Some("length")));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -432,6 +443,13 @@ async fn where_nobody_answers_there_is_nothing_to_sign() {
     let no = here.door.ask(Ask { call: the_call(), asker: Asker::Person, patience_ms: Some(700) }).await.expect_err("late");
     assert_eq!((no.whose, no.reason.as_str()), (Whose::Unreachable, "units.late"));
     assert!((700..5000).contains(&before.elapsed().as_millis()), "{:?}", before.elapsed());
+    // Its owner can say how long it may be silent, however long the asker waits.
+    let setting = json!({ "address": format!("http://{}/v1", silent.local_addr().unwrap()), "model": "m", "wants_key": false, "silence_s": 1 });
+    here.door.keep("model", "main", setting, None).await.expect("kept");
+    let before = Instant::now();
+    let no = ask(&here.door, the_call(), Asker::Person).await.expect_err("late");
+    assert_eq!(no.reason, "units.late");
+    assert!((1000..5000).contains(&before.elapsed().as_millis()), "{:?}", before.elapsed());
     assert!(here.rows().await.is_empty());
     let (st, no) = here.owner("POST", "/v1/units/ask", Some(json!({ "tool": "model.ask", "arguments": question(), "patience_ms": 300 }))).await;
     assert_eq!((st, no["reason_id"].as_str()), (StatusCode::BAD_GATEWAY, Some("units.late")), "{no}");

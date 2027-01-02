@@ -43,12 +43,20 @@ pub(super) fn of(status: u16, body: &Value, retry_after: Option<Duration>) -> Re
         _ if limit == "openrouter_credits" && says(&["weight_exceeds_budget"]) => {
             (Whose::Service, reason::SPENDING_LIMIT, "This one request costs more than the account may spend at once.")
         }
+        // Before the model: its sentence names that as well.
+        400..=499 if says(&["data policy", "guardrail restrictions", "no allowed providers"]) => (
+            Whose::Service,
+            reason::POLICY_BLOCKED,
+            "Nobody who serves this model keeps to your data policy or your rules there. Change them, or choose another model.",
+        ),
         402 => spent(),
         _ if limit == "openrouter_key_limit" || limit.starts_with("openrouter_") && limit.ends_with("_budget") => spent(),
         // OpenAI says 429 to an empty account, and Claude's API 400.
         400..=499 if says(&["insufficient_quota", "billing_hard_limit", "credit balance is too low"]) => spent(),
         403 if says(&["flagged_input", "moderation"]) => filtered(),
-        401 | 403 => (Whose::Service, reason::KEY_REFUSED, "The service does not accept the key. Check it."),
+        401 | 403 => no_key(),
+        // Google says 400 to it.
+        400 if says(&["api key not valid", "pass a valid api key"]) => no_key(),
         408 => (Whose::Unreachable, reason::LATE, "The service did not answer in time."),
         425 | 429 => (Whose::Unreachable, reason::RATE_LIMITED, "The service asks for a pause."),
         400..=499 if no_such_model(status, &all) => {
@@ -60,13 +68,17 @@ pub(super) fn of(status: u16, body: &Value, retry_after: Option<Duration>) -> Re
         400..=499 => (Whose::Service, reason::REFUSED, "The service refused the request. Check the address and the model."),
         _ => (Whose::Unreachable, reason::FAULT, "The service has a fault."),
     };
-    let words: Vec<_> = [error.get("code"), error.get("type"), error.get("status"), error.pointer("/metadata/limit_source")]
+    let limits = ["/metadata/limit_source", "/metadata/reason"].map(|at| error.pointer(at));
+    let words: Vec<_> = ["code", "type", "status"]
+        .map(|name| error.get(name))
         .into_iter()
+        .chain(limits)
         .flatten()
         .filter_map(Value::as_str)
         .filter(|w| is_code_word(w))
         .collect();
     let detail = format!("HTTP {status} {}", words.join(" "));
+    let retry_after = retry_after.or_else(|| (reason == reason::RATE_LIMITED).then(|| pause_in(&all)).flatten());
     Refusal {
         retry_after_ms: retry_after.and_then(|d| u64::try_from(d.as_millis()).ok()),
         ..Refusal::new(whose, reason, text).detail(detail.trim_end())
@@ -76,6 +88,10 @@ pub(super) fn of(status: u16, body: &Value, retry_after: Option<Duration>) -> Re
 /// A service will not answer a question like this one.
 pub(super) fn filtered() -> (Whose, &'static str, &'static str) {
     (Whose::Service, reason::FILTERED, "The service will not answer this.")
+}
+
+fn no_key() -> (Whose, &'static str, &'static str) {
+    (Whose::Service, reason::KEY_REFUSED, "The service does not accept the key. Check it.")
 }
 
 fn spent() -> (Whose, &'static str, &'static str) {
@@ -95,8 +111,31 @@ fn is_too_long(all: &str) -> bool {
 
 /// A 404 that names no model is a wrong address.
 fn no_such_model(status: u16, all: &str) -> bool {
-    ["model_not_available", "model_not_found", "model not found", "unable to access model"].iter().any(|w| all.contains(w))
+    let named = [
+        "model_not_available",
+        "model_not_found",
+        "model not found",
+        "unable to access model",
+        "not a valid model id",
+        "unexpected model name format",
+    ];
+    named.iter().any(|w| all.contains(w))
         || all.contains("model") && (status == 404 || all.contains("not_found") || all.contains("does not exist"))
+}
+
+/// The pause a service asks for in its words alone: "Please try again in 1m2.5s".
+fn pause_in(all: &str) -> Option<Duration> {
+    const UNITS: [(&str, f64); 4] = [("ms", 0.001), ("s", 1.0), ("m", 60.0), ("h", 3600.0)];
+    let mut rest = all.split_once("try again in ")?.1;
+    let mut seconds = None;
+    while let Some(end) = rest.find(|c: char| !c.is_ascii_digit() && c != '.') {
+        let after = rest[end..].trim_start();
+        let unit = UNITS.into_iter().find(|(unit, _)| after.starts_with(unit));
+        let (Ok(number), Some((unit, worth))) = (rest[..end].parse::<f64>(), unit) else { break };
+        *seconds.get_or_insert(0.0) += number * worth;
+        rest = &after[unit.len()..];
+    }
+    Duration::try_from_secs_f64(seconds?).ok()
 }
 
 /// Whether `w` is a service's own word for an error and cannot be a key or a

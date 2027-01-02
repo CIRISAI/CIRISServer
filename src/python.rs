@@ -1392,12 +1392,28 @@ fn as_json(v: &impl serde::Serialize) -> PyResult<String> {
     serde_json::to_string(v).map_err(|e| PyRuntimeError::new_err(e.to_string()))
 }
 
-/// `{"<name>": …}` for what was answered, `{"refusal": …}` for a no.
-fn said<T: serde::Serialize>(name: &str, r: Result<T, ciris_units::Refusal>) -> PyResult<String> {
-    match r {
-        Ok(v) => as_json(&serde_json::json!({ name: v })),
-        Err(refusal) => as_json(&serde_json::json!({ "refusal": refusal })),
-    }
+/// Ask the door: `{"<name>": …}` for what was answered, `{"refusal": …}` for a
+/// no.
+///
+/// A fault of the node's own is a no as well. The agent takes an error for "no
+/// node is running in this process" and asks the service itself then, which a
+/// halt or an owner may have forbidden, or which may have been done already.
+fn at_the_door<T, F>(py: Python<'_>, name: &str, asked: F) -> PyResult<String>
+where
+    T: serde::Serialize + Send,
+    F: std::future::Future<Output = Result<T, ciris_units::Refusal>> + Send,
+{
+    use ciris_units::{reason, Refusal, Whose};
+    block(py, async move {
+        let said = futures_util::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(asked)).await.unwrap_or_else(|_| {
+            tracing::error!(name, "units: the node broke off in the middle of a call");
+            Err(Refusal::new(Whose::Unreachable, reason::FAULT, "The node broke off. What it had asked for until then may have been done."))
+        });
+        match said {
+            Ok(v) => as_json(&serde_json::json!({ name: v })),
+            Err(refusal) => as_json(&serde_json::json!({ "refusal": refusal })),
+        }
+    })
 }
 
 /// `units() -> str`: the adapters this node runs, as JSON: `{"units": [...]}`,
@@ -1405,7 +1421,7 @@ fn said<T: serde::Serialize>(name: &str, r: Result<T, ciris_units::Refusal>) -> 
 #[pyfunction]
 fn units(py: Python<'_>) -> PyResult<String> {
     let door = units_door()?;
-    block(py, async move { said("units", ciris_units::Door::units(door.as_ref()).await) })
+    at_the_door(py, "units", ciris_units::Door::units(door.as_ref()))
 }
 
 /// `unit_ask(ask) -> str`: have the node make one call to a service outside the
@@ -1419,7 +1435,7 @@ fn unit_ask(py: Python<'_>, ask: &str) -> PyResult<String> {
     // serde's words for what is wrong can hold what was said.
     let ask = serde_json::from_str(ask).map_err(|e| PyValueError::new_err(format!("no call: line {}, column {}", e.line(), e.column())))?;
     let door = units_door()?;
-    block(py, async move { said("answer", ciris_units::Door::ask(door.as_ref(), ask).await) })
+    at_the_door(py, "answer", ciris_units::Door::ask(door.as_ref(), ask))
 }
 
 /// `unit_keep(unit, name, setting, secret=None) -> str`: keep `setting` (JSON) as
@@ -1433,7 +1449,7 @@ fn unit_keep(py: Python<'_>, unit: &str, name: &str, setting: &str, secret: Opti
     let secret = secret.map(ciris_units::Zeroizing::new);
     let setting = serde_json::from_str(setting).map_err(|_| PyValueError::new_err("the setting is no JSON"))?;
     let door = units_door()?;
-    block(py, async move { said("kept", ciris_units::Door::keep(door.as_ref(), unit, name, setting, secret).await) })
+    at_the_door(py, "kept", ciris_units::Door::keep(door.as_ref(), unit, name, setting, secret))
 }
 
 /// `unit_forget(unit, name) -> str`: forget a setting and its secret. As
@@ -1442,7 +1458,7 @@ fn unit_keep(py: Python<'_>, unit: &str, name: &str, setting: &str, secret: Opti
 #[pyfunction]
 fn unit_forget(py: Python<'_>, unit: &str, name: &str) -> PyResult<String> {
     let door = units_door()?;
-    block(py, async move { said("forgotten", ciris_units::Door::forget(door.as_ref(), unit, name).await) })
+    at_the_door(py, "forgotten", ciris_units::Door::forget(door.as_ref(), unit, name))
 }
 
 /// `admission_unit_rows(sub, owner_key_id=None) -> str`: the rows that admit the

@@ -81,6 +81,16 @@ fn each_service_is_told_to_be_quiet_in_its_own_words() {
         got.as_object_mut().expect("members").remove("metadata");
         assert_eq!(got, want, "{address} {model}");
     }
+    // Models that stand in no recording: two of an owner's own training, and the
+    // one that takes no temperature unless it is quiet.
+    for (model, want) in [
+        ("ft:gpt-5-mini-2025-08-07:me::AbC", json!({ "reasoning_effort": "none" })),
+        ("ft:o4-mini-2025-04-16:me::AbC", json!({ "reasoning_effort": "low" })),
+        ("ft:gpt-4.1-mini:me::AbC", json!({})),
+        ("gpt-6-luna", json!({ "reasoning_effort": "none" })),
+    ] {
+        assert_eq!(told("https://api.openai.com/v1", model, false), want, "{model}");
+    }
     let learned = told("https://openrouter.ai/api/v1", "anthropic/claude-sonnet-5.5", true);
     assert_eq!(learned["reasoning"], json!({ "effort": "minimal", "exclude": true }));
 }
@@ -221,6 +231,9 @@ fn an_answer_is_the_models_words_and_the_object_in_them() {
     assert_eq!(called.expect("an answer").object.as_deref(), Some(r#"{"zeta":"x"}"#));
     let in_parts = openai_said(json!({ "choices": [{ "message": { "content": [{ "type": "text", "text": "{\"zeta\":" }, { "type": "text", "text": "\"y\"}" }] } }] }));
     assert_eq!(in_parts.expect("an answer").object.as_deref(), Some(r#"{"zeta":"y"}"#));
+    // Nothing said is an answer too: its asker can say so and ask again.
+    let empty = openai_said(json!({ "choices": [{ "message": { "content": "" }, "finish_reason": "length" }] })).expect("an answer");
+    assert_eq!((empty.text.as_str(), empty.object, empty.finish.as_deref()), ("", None, Some("length")));
 }
 
 #[test]
@@ -228,7 +241,7 @@ fn an_answer_that_is_none_is_a_refusal() {
     let choice = |c: Value| json!({ "choices": [c] });
     for (body, whose, why) in [
         (json!({}), Whose::Unreachable, reason::FAULT),
-        (choice(json!({ "message": { "content": "" }, "finish_reason": "stop" })), Whose::Unreachable, reason::FAULT),
+        (choice(json!({ "finish_reason": "stop" })), Whose::Unreachable, reason::FAULT),
         (choice(json!({ "message": { "content": "a" }, "finish_reason": "content_filter" })), Whose::Service, reason::FILTERED),
         (choice(json!({ "message": { "content": null, "refusal": "No." }, "finish_reason": "stop" })), Whose::Service, reason::FILTERED),
         // An error in an answer of 200, and one in its only choice.
@@ -281,6 +294,11 @@ fn a_no_is_told_by_what_helps_against_it_and_never_in_the_services_words() {
         (429, says("slow down"), later, reason::RATE_LIMITED),
         (404, json!({ "error": { "message": "The model `m` does not exist", "code": "model_not_found" } }), never, reason::NO_SUCH_MODEL),
         (400, json!({ "error": { "message": "Unable to access model m.", "code": "model_not_available" } }), never, reason::NO_SUCH_MODEL),
+        (400, says("gpt-9 is not a valid model ID"), never, reason::NO_SUCH_MODEL),
+        (400, says("GenerateContentRequest.model: unexpected model name format"), never, reason::NO_SUCH_MODEL),
+        (400, json!([{ "error": { "code": 400, "message": "API key not valid. Please pass a valid API key.", "status": "INVALID_ARGUMENT" } }]), never, reason::KEY_REFUSED),
+        (404, says("No endpoints available matching your guardrail restrictions and data policy for this model"), never, reason::POLICY_BLOCKED),
+        (404, says("No allowed providers are available for the selected model."), never, reason::POLICY_BLOCKED),
         // Nothing there says "model": the address is wrong, not the model.
         (404, json!({ "detail": "Not Found" }), never, reason::REFUSED),
         (404, json!([{ "error": { "code": 404, "message": "models/x is not found", "status": "NOT_FOUND" } }]), never, reason::NO_SUCH_MODEL),
@@ -300,6 +318,23 @@ fn a_no_is_told_by_what_helps_against_it_and_never_in_the_services_words() {
         }
         assert!(no.detail.as_deref().is_some_and(|d| d.starts_with(&format!("HTTP {status}"))), "{no:?}");
     }
+    let large = refused::refusal(&reply(402, &limit("openrouter_credits", "weight_exceeds_budget")));
+    assert_eq!(large.detail.as_deref(), Some("HTTP 402 openrouter_credits weight_exceeds_budget"));
+    // A pause can stand in the sentence alone. A header goes before it.
+    for (sentence, pause) in [
+        ("Rate limit reached for m. Please try again in 7.66s. Need more?", Some(7660)),
+        ("Please try again in 120ms.", Some(120)),
+        ("Please try again in 1m2.5s", Some(62_500)),
+        ("try again in 20 minutes", Some(1_200_000)),
+        ("try again in a while", None),
+        ("try again in 2.", None),
+        ("slow down", None),
+    ] {
+        assert_eq!(refused::refusal(&reply(429, &says(sentence))).retry_after_ms, pause, "{sentence}");
+    }
+    let both = Reply { retry_after: Some(Duration::from_secs(3)), ..reply(429, &says("Please try again in 9s")) };
+    assert_eq!(refused::refusal(&both).retry_after_ms, Some(3000));
+    assert_eq!(refused::refusal(&reply(500, &says("Please try again in 9s"))).retry_after_ms, None);
     let html = Reply { status: 503, body: b"<html>busy</html>".to_vec(), retry_after: Some(Duration::from_millis(1500)) };
     let no = refused::refusal(&html);
     assert_eq!((no.reason.as_str(), no.retry_after_ms), (reason::FAULT, Some(1500)));
@@ -358,6 +393,7 @@ fn a_model_is_set_with_an_address_that_may_be_asked() {
         ("main", json!({ "model": " " })),
         ("main", json!({ "more": { "stream": true } })),
         ("main", json!({ "rank": "first" })),
+        ("main", json!({ "silence_s": 0 })),
         ("Main", json!({})),
         ("a.b", json!({})),
         ("", json!({})),
