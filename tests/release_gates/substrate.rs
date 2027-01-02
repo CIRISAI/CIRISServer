@@ -15,7 +15,7 @@ use crate::ladder::{
 /// target is a commit; `gate_no_substrate_rev_pin_at_release` keeps that off a tag.
 pub const TARGET_VERIFY: &str = "v27.6.0";
 pub const TARGET_PERSIST: &str = "v63.11.0";
-pub const TARGET_EDGE: &str = "e536867ef891510ad1deec1cb1e90f524f9c3b32"; // `next/48`
+pub const TARGET_EDGE: &str = "edd2b66b16bd6e37b84f5b3d6c25e07cce68da58"; // `next/48`
 
 /// Every substrate repo we pin by git tag, and the crate names that come out of
 /// it. All crates from one repo MUST carry ONE tag.
