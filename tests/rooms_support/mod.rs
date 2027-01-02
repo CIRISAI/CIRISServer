@@ -458,7 +458,7 @@ where
 /// A free port that no other test of this program gets and the system gives to nobody: it
 /// takes those of outgoing connections from 32768 up, and one that it named as free was
 /// given to a second test, or to a connection, before the node had it.
-fn free_port() -> u16 {
+pub fn free_port() -> u16 {
     use std::sync::atomic::{AtomicU32, Ordering};
     static NEXT: AtomicU32 = AtomicU32::new(0);
     for _ in 0..12_000 {
@@ -594,6 +594,41 @@ pub async fn acceptances(n: &Node, group: &str) -> String {
         said
     });
     said.push(format!("persist's: {:?}", elections::election_now(dir.as_ref(), &gid).await));
+    // Each change of the room, and whether the seats leave it out.
+    let (stale, rows) = cr.read(|st, c| {
+        let stale: std::collections::BTreeSet<usize> = st.stale().clone();
+        let rows: Vec<String> = (0..c.g.len())
+            .filter(|&i| {
+                let r = c.g.row(i);
+                stale.contains(&i) || (r.obj().as_ref() == Some(&obj) || r.target().is_some()) && !matches!(r.seat_kind(), SeatKind::Other)
+            })
+            .map(|i| {
+                let r = c.g.row(i);
+                format!(
+                    "{:?} {:?} scope {:?} conf {:?} policy {:?} by {} to {:?} heads {:?} of {:?} target {:?} concluded {} counts {} left out {}",
+                    r.id, r.seat_kind(), r.scope(), r.conf(), r.policy(), r.signer, r.to(), r.head(), r.of(), r.target(),
+                    c.concluded(i), st.cut().counts(i), stale.contains(&i),
+                )
+            })
+            .collect();
+        (stale, rows)
+    });
+    said.extend(rows);
+    said.extend(cr.ask(|c, spec, law| {
+        (0..c.g.len())
+            .filter(|&i| c.g.row(i).seat_kind() == SeatKind::Offer && c.g.row(i).election_id().is_some())
+            .map(|i| {
+                let past: Vec<usize> = c.cs().iter().copied().filter(|&q| c.g.in_past(q, i) && !stale.contains(&q)).collect();
+                format!(
+                    "{:?} without those left out: stopped by {:?}, stands {}, names the election {:?}",
+                    c.g.row(i).id,
+                    law_of::election_view_stop(c, law, spec, i, &past),
+                    law_of::election_stands(c, law, spec, &stale, &none).contains(&i),
+                    c.g.row(i).election_id(),
+                )
+            })
+            .collect::<Vec<_>>()
+    }));
     said.push(cr.read(|st, c| {
         let row = |i: &usize| (c.g.row(*i).seat_kind(), c.g.row(*i).id, c.g.row(*i).head().len());
         let of = |w: &str| format!("{w}: holders {:?}, fold {:?}", st.holders(w, &obj, None), st.tips_fold(w, &obj));

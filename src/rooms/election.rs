@@ -414,13 +414,21 @@ impl RoomsHost {
         let heads = self.heads_now(room).await?;
         let held = self.duties_held(room, holder).await?;
         let mut of: BTreeMap<RowId, Recall> = BTreeMap::new();
+        let mut on: BTreeMap<RowId, Vec<RowId>> = BTreeMap::new();
         for st in &about {
             let Ok(r) = rows::decode_statement(st) else { continue };
             let here = text_of(&r.payload, "community_id").as_deref() == Some(room.group.as_str());
-            let of_now = r.names.iter().any(|n| n.role == "head" && heads.contains(&n.row));
-            let Some(duty) = text_of(&r.payload, "duty").filter(|d| here && of_now && held.contains(d)) else { continue };
+            let Some(duty) = text_of(&r.payload, "duty").filter(|d| here && held.contains(d)) else { continue };
+            on.insert(r.row_id, r.names.iter().filter(|n| n.role == "head").map(|n| n.row).collect());
             of.entry(r.row_id).or_insert_with(|| Recall { row: r.row_id, duty, by: BTreeSet::new() }).by.insert(r.iss);
         }
+        // Of now is what names a head of the room, and what is built on such a one: with
+        // several duties each is built on the one before.
+        let mut of_now: BTreeSet<RowId> = BTreeSet::new();
+        while let Some(next) = on.iter().find(|(row, names)| !of_now.contains(row) && names.iter().any(|h| heads.contains(h) || of_now.contains(h))) {
+            of_now.insert(*next.0);
+        }
+        of.retain(|row, _| of_now.contains(row));
         for (row, recall) in &mut of {
             for v in dir.edition2_voices(row).await.map_err(store)? {
                 recall.by.extend(rows::decode_statement(&v).ok().map(|r| r.iss));
@@ -445,21 +453,28 @@ impl RoomsHost {
             return Err(said(409, "community.does_not_moderate", "That person doesn't moderate this group.", holder));
         }
         let open = self.recalls_of(room, holder).await?;
+        // Each is built on the one before, as with the duties that are given (`give_duty`).
+        let mut before: Option<RowId> = None;
         for duty in &held {
             let id = match open.iter().find(|r| r.duty == *duty) {
-                Some(r) if r.by.contains(w.iss()) => continue,
+                Some(r) if r.by.contains(w.iss()) => {
+                    before = Some(r.row);
+                    continue;
+                }
                 Some(r) => self.voice_an_offer(room, &w, &r.row).await?,
                 None => {
                     let stands = self.what_stays(room, holder, keep).await?;
                     let heads = self.heads_now(room).await?;
                     let cites = self.counted_cites(room, &heads.iter().map(|h| h.0).collect::<Vec<_>>()).await?;
                     let (_, speaks) = self.act_facts(room, &w, voice.as_ref()).await?;
-                    let seat = DutySeat { group: &room.group, holder, duty, heads: &heads, voice: speaks.room_voice(), voice_entries: voice_entries(&cites), stands: &stands, asserted_at_ms: now_ms() };
+                    let on = before.map_or(heads, |b| vec![b]);
+                    let seat = DutySeat { group: &room.group, holder, duty, heads: &on, voice: speaks.room_voice(), voice_entries: voice_entries(&cites), stands: &stands, asserted_at_ms: now_ms() };
                     let d = pe::duty_seat_end(&w.pen, &seat).map_err(|e| write_failed("duty_seat_end", e))?;
                     self.sign_put(&w, &d, "duty_seat_end").await?.0
                 }
             };
             self.take_round(room, &w, &id).await?;
+            before = Some(id);
         }
         Ok(self.duties_held(room, holder).await?.is_empty())
     }

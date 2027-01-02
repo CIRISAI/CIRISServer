@@ -247,16 +247,22 @@ impl RoomsHost {
                 along.push(duty);
             }
         }
-        let id = self.give_duty(room, &w, member, FOUNDING_DUTY).await?;
+        let id = self.give_duty(room, &w, member, FOUNDING_DUTY, None).await?;
+        let mut before = id;
         for duty in along {
-            self.give_duty(room, &w, member, duty).await?;
+            before = self.give_duty(room, &w, member, duty, Some(before)).await?;
         }
         Ok(id)
     }
 
     /// `w` gives `member` the `duty` in `room`, with their own voice in the row another
     /// moderator began, where there is one.
-    pub(super) async fn give_duty(&self, room: &RoomView, w: &Writer, member: &str, duty: &str) -> Result<RowId, Refusal> {
+    ///
+    /// `before`: the change `w` signed just before this one. This one is built on it, though
+    /// it still waits for a voice and is no head of the room yet. Two changes that one
+    /// person signs side by side over one head are not both taken: one is void with all
+    /// that is built on it, and which one is chance (CC 2.7.8).
+    pub(super) async fn give_duty(&self, room: &RoomView, w: &Writer, member: &str, duty: &str, before: Option<RowId>) -> Result<RowId, Refusal> {
         if let Some((open, by)) = self.offered_to(&room.group, member, duty).await?.pop_first() {
             return if by.contains(w.iss()) { Ok(open) } else { self.voice_an_offer(room, w, &open).await };
         }
@@ -271,7 +277,7 @@ impl RoomsHost {
                 duty,
                 valid_until_ms: None,
                 room: &room.group,
-                head: &head,
+                head: before.as_ref().map_or(&head, |b| &b.0),
                 asserted_at_ms: now_ms(),
                 voice_entries: voice_entries(&cites),
             },

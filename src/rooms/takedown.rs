@@ -148,7 +148,7 @@ impl RoomsHost {
         if now.len() != 1 || !now.contains(w.iss()) {
             return Ok(false);
         }
-        self.give_duty(room, w, w.iss(), duty).await?;
+        self.give_duty(room, w, w.iss(), duty, None).await?;
         Ok(self.duties_held(room, w.iss()).await?.iter().any(|d| d == duty))
     }
 

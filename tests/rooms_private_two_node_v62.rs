@@ -23,22 +23,11 @@
 
 mod rooms_support;
 
-use std::net::{SocketAddr, TcpListener};
+use std::net::SocketAddr;
 
 #[allow(unused_imports)]
 use ciris_persist::federation::FederationDirectory as _;
 use serde_json::{json, Value};
-
-fn free_port() -> u16 {
-    for _ in 0..200 {
-        let l = TcpListener::bind("127.0.0.1:0").expect("bind");
-        let p = l.local_addr().unwrap().port();
-        if (20000..60000).contains(&p) {
-            return p;
-        }
-    }
-    panic!("no free port");
-}
 
 fn body_of<'a>(t: &'a Value, text: &str) -> Option<&'a Value> {
     t["messages"]
@@ -49,10 +38,10 @@ fn body_of<'a>(t: &'a Value, text: &str) -> Option<&'a Value> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_private_room_across_two_nodes() {
-    let a_listen: SocketAddr = format!("127.0.0.1:{}", free_port()).parse().unwrap();
-    let mut pb = free_port();
+    let a_listen: SocketAddr = format!("127.0.0.1:{}", rooms_support::free_port()).parse().unwrap();
+    let mut pb = rooms_support::free_port();
     while pb == a_listen.port() {
-        pb = free_port();
+        pb = rooms_support::free_port();
     }
     let b_listen: SocketAddr = format!("127.0.0.1:{pb}").parse().unwrap();
     let a = rooms_support::node("a", 0x51, Some((a_listen, Vec::new()))).await;
@@ -232,10 +221,10 @@ async fn held_room_rows(n: &rooms_support::Node, room: &str) -> String {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_private_room_across_two_nodes_below_the_owner_gate() {
     use ciris_server::rooms;
-    let a_listen: SocketAddr = format!("127.0.0.1:{}", free_port()).parse().unwrap();
-    let mut pb = free_port();
+    let a_listen: SocketAddr = format!("127.0.0.1:{}", rooms_support::free_port()).parse().unwrap();
+    let mut pb = rooms_support::free_port();
     while pb == a_listen.port() {
-        pb = free_port();
+        pb = rooms_support::free_port();
     }
     let b_listen: SocketAddr = format!("127.0.0.1:{pb}").parse().unwrap();
     let a = rooms_support::node("la", 0x61, Some((a_listen, Vec::new()))).await;
@@ -381,7 +370,7 @@ async fn three_nodes_linked(tag: [&'static str; 3], seed: u8, all: bool) -> [roo
     let listen: Vec<SocketAddr> = {
         let mut ports: Vec<u16> = Vec::new();
         while ports.len() < 3 {
-            let p = free_port();
+            let p = rooms_support::free_port();
             if !ports.contains(&p) {
                 ports.push(p);
             }
@@ -1097,10 +1086,10 @@ async fn somebody_who_only_knows_the_room_is_not_let_in() {
 
 /// Two linked nodes (B bootstraps to A), each claimed.
 async fn two_nodes(tag: [&'static str; 2], seed: u8) -> [rooms_support::Node; 2] {
-    let pa = free_port();
-    let mut pb = free_port();
+    let pa = rooms_support::free_port();
+    let mut pb = rooms_support::free_port();
     while pb == pa {
-        pb = free_port();
+        pb = rooms_support::free_port();
     }
     let (la, lb): (SocketAddr, SocketAddr) = (format!("127.0.0.1:{pa}").parse().unwrap(), format!("127.0.0.1:{pb}").parse().unwrap());
     let a = rooms_support::node(tag[0], seed, Some((la, Vec::new()))).await;
@@ -1308,7 +1297,7 @@ async fn a_leaving_that_came_alone_counts_at_once() {
 
     // B is back, and the first thing B does is to write.
     let back = Instant::now();
-    let b = b.started_again(format!("127.0.0.1:{}", free_port()).parse().unwrap(), to_a).await;
+    let b = b.started_again(format!("127.0.0.1:{}", rooms_support::free_port()).parse().unwrap(), to_a).await;
     let (st, s) = b.post(&format!("/v1/chat/{id}/messages"), json!({"body": "after C left"})).await;
     assert_eq!(st.as_u16(), 200, "step 10 send: {s}");
     assert!(reads(&b, &id, "that was it", 60).await, "step 10: C's last message never came to B; notes {:?}", b.rooms.notes());
@@ -1553,6 +1542,27 @@ async fn a_group_chooses_its_moderator_and_takes_the_duty_back() {
     }
     let (st, v) = c.post(&format!("/v1/chat/{id}/messages"), json!({ "body": "here again" })).await;
     assert_eq!(st.as_u16(), 200, "{v}");
+    // B removes it, and holds a second duty with that.
+    let said = v["attestation_id"].as_str().expect("its id").to_owned();
+    for n in [&a, &b] {
+        let there = rooms_support::until(120, || async {
+            let _ = n.rooms.read_mail(&n.pen).await;
+            reads(n, &id, "here again", 0).await.then_some(())
+        })
+        .await;
+        assert!(there.is_some(), "{} never had it", n.name);
+    }
+    let (st, v) = b.post(&format!("/v1/chat/{id}/items/{said}/remove"), json!({ "why": "insulting" })).await;
+    assert_eq!(st.as_u16(), 200, "{v}");
+    for n in [&a, &b, &c] {
+        let two = rooms_support::until(120, || async {
+            let _ = n.rooms.read_mail(&n.pen).await;
+            let (_, row) = n.get(&format!("/v1/communities/{id}")).await;
+            (row["duty_holders"]["takedown"] == json!([b_voice])).then_some(())
+        })
+        .await;
+        assert!(two.is_some(), "{} never read B's second duty", n.name);
+    }
 
     // The others take the duty from B: one of them is not enough.
     let take = of(&format!("moderators/{b_voice}/recall"));
@@ -1575,6 +1585,15 @@ async fn a_group_chooses_its_moderator_and_takes_the_duty_back() {
     for n in [&a, &b, &c] {
         vote_on(n, &id, "there is a vote again", |e| e.is_object()).await;
     }
+    // Both duties are gone, and whom they choose now moderates.
+    for n in [&a, &b] {
+        voted(n, &id, &[&c_voice]).await;
+    }
+    vote_on(&c, &id, "two voted", |e| e["voted"].as_array().is_some_and(|v| v.len() == 2)).await;
+    let e = voted(&c, &id, &[&c_voice]).await;
+    assert_eq!(e["i_won"], json!(true), "{e}");
+    let (st, v) = c.post(&of("election/accept"), json!({ "adult": true })).await;
+    assert_eq!((st.as_u16(), &v["i_moderate"]), (200, &json!(true)), "{v}\n{}", rooms_support::acceptances(&c, &id).await);
     let _ = (std::fs::remove_dir_all(&a.home), std::fs::remove_dir_all(&b.home), std::fs::remove_dir_all(&c.home));
 }
 
