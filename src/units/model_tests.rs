@@ -112,6 +112,22 @@ fn the_bill_names_the_task_by_its_digest_alone() {
 }
 
 #[test]
+fn a_service_of_the_owners_is_told_the_task_where_it_wants_to_know() {
+    let ask = an_object();
+    let told = |names_work: bool, work: Option<&'static str>| {
+        let mut m = a_model("http://127.0.0.1:9000/v1", "mock");
+        m.names_work = names_work;
+        let (body, _) = openai::body(&m, &url(&m.address), &Asked { work, ..asked(&ask) }, false);
+        serde_json::from_str::<Value>(&body.to_string()).expect("JSON")
+    };
+    let all = told(true, Some("task-1"));
+    assert_eq!(all["metadata"]["interaction_id"], "7afaa346b4bf92bf9dc21e9ae8098874", "as CIRIS's own are");
+    assert_eq!(all["chat_template_kwargs"], json!({ "enable_thinking": false }), "beside what it is told anyway");
+    assert!(told(false, Some("task-1")).get("metadata").is_none(), "who did not ask for it learns nothing");
+    assert!(told(true, None).get("metadata").is_none(), "where there is no task there is none to name");
+}
+
+#[test]
 fn what_the_owner_says_goes_over_what_the_node_knows() {
     let mut m = a_model("https://openrouter.ai/api/v1", "qwen/qwen3-32b");
     m.more = json!({ "provider": { "data_collection": "allow", "order": ["Groq"] }, "temperature": null, "top_p": 0.9 }).as_object().cloned().expect("members");
@@ -394,6 +410,7 @@ fn a_model_is_set_with_an_address_that_may_be_asked() {
         ("main", json!({ "more": { "stream": true } })),
         ("main", json!({ "rank": "first" })),
         ("main", json!({ "silence_s": 0 })),
+        ("main", json!({ "names_work": true, "speaks": "anthropic" })),
         ("Main", json!({})),
         ("a.b", json!({})),
         ("", json!({})),

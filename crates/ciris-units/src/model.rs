@@ -180,6 +180,11 @@ pub struct OwnersModel {
     /// Left out: what the node found services of its kind to need.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub silence_s: Option<u64>,
+    /// Whether its service is told which piece of work a question belongs to, as
+    /// CIRIS's own always are: a digest of the task, in `metadata.interaction_id`.
+    /// For one of the owner's that counts by it. Only in OpenAI's form.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub names_work: bool,
 }
 
 fn yes() -> bool {

@@ -65,7 +65,10 @@ pub(super) fn body(m: &OwnersModel, address: &Url, a: &Asked<'_>, must_reason: b
         body.put("tool_choice", Json::object([("type", Json::of(&"function")), ("function", this)]));
         body.put("tools", Json::List(vec![as_a_function(name, schema)]));
     }
-    body.lay_over(&besides(address, &m.model, must_reason, a.work));
+    body.lay_over(&besides(address, &m.model, must_reason));
+    if let Some(work) = a.work.filter(|_| m.names_work || bills_by_work(address)) {
+        body.lay_over(&piece_of_work(work));
+    }
     body.lay_over(&m.more);
     let told = |name: &str| body.get(name).and_then(|j| serde_json::from_str::<Value>(&j.to_string()).ok());
     let sent = Sent {
@@ -161,7 +164,7 @@ fn as_a_function(name: &str, schema: &str) -> Json {
 /// known to all. One that is not known is refused, and OpenRouter takes a second
 /// one beside its own for "reason after all". A service that stands nowhere here
 /// is told nothing. Each was tried against its service by the Python agent.
-fn besides(address: &Url, model: &str, must_reason: bool, work: Option<&str>) -> Map<String, Value> {
+fn besides(address: &Url, model: &str, must_reason: bool) -> Map<String, Value> {
     let model = model.to_lowercase();
     let has = |any: &[&str]| any.iter().any(|w| model.contains(w));
     let effort = |word: &str| json!({ "reasoning_effort": word });
@@ -208,24 +211,30 @@ fn besides(address: &Url, model: &str, must_reason: bool, work: Option<&str>) ->
         } else {
             effort("none")
         }
-    } else if bills_by_work(address) {
-        // A digest of the task, so that all of its questions are one piece of
-        // work on the bill and nobody learns the task's id.
-        let work = hex::encode(Sha256::digest(work.unwrap_or_default()));
-        let request = uuid::Uuid::new_v4().simple().to_string();
-        json!({ "metadata": {
-            "interaction_id": work[..32],
-            "retry_count": null,
-            "previous_error": null,
-            "original_request_id": request[..12],
-        } })
     } else if near(address) {
         json!({ "chat_template_kwargs": quiet_template })
     } else {
         json!({})
     };
-    match told {
-        Value::Object(told) => told,
+    members(told)
+}
+
+/// Which piece of work a question belongs to. A digest of the task, so that all
+/// of its questions are one piece on the bill and nobody learns the task's id.
+fn piece_of_work(work: &str) -> Map<String, Value> {
+    let work = hex::encode(Sha256::digest(work));
+    let request = uuid::Uuid::new_v4().simple().to_string();
+    members(json!({ "metadata": {
+        "interaction_id": work[..32],
+        "retry_count": null,
+        "previous_error": null,
+        "original_request_id": request[..12],
+    } }))
+}
+
+fn members(of: Value) -> Map<String, Value> {
+    match of {
+        Value::Object(of) => of,
         _ => Map::new(),
     }
 }

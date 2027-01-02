@@ -254,6 +254,9 @@ fn read(setting: &Value) -> Result<(OwnersModel, Url), &'static str> {
     if m.silence_s == Some(0) {
         return Err("`silence_s` is at least one second");
     }
+    if m.names_work && m.speaks == Speaks::Anthropic {
+        return Err("`names_work` is for a service in OpenAI's form");
+    }
     // An answer in pieces would not be read.
     if ["messages", "stream"].iter().any(|member| m.more.contains_key(*member)) {
         return Err("`more` cannot set `messages` or `stream`");
