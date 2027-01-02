@@ -2276,6 +2276,8 @@ pub fn router(
     // 0.7.2: this device's open removal requests renew and land by themselves.
     if tokio::runtime::Handle::try_current().is_ok() {
         crate::device_removal::spawn_removals(state.clone());
+        // 0.7.14 (#1112): a block holds on all of a person's devices.
+        crate::block_everywhere::spawn(Arc::clone(&state.engine), state.rooms.clone(), state.user_seed_dir.clone());
     }
     Router::new()
         .route(

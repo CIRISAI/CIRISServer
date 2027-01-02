@@ -699,6 +699,8 @@ pub async fn declared(engine: &Arc<Engine>) -> DeclaredConformance {
                 // 0.7.9 (CIRISServer#1023): a block asked for with
                 // `"refuse": true` stops the person.
                 crate::peer_block::FEATURE.to_owned(),
+                // 0.7.14 (#1112): and it holds on all of the person's devices.
+                crate::block_everywhere::FEATURE.to_owned(),
                 // 0.7.9 (CIRISServer#1035, step 2): a moderator's flag on a
                 // message holds it back for the room.
                 crate::room_moderation::FEATURE.to_owned(),

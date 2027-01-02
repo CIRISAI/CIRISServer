@@ -34,11 +34,11 @@
 //! words stay the #261 label ([`crate::federation_peers`]).
 //!
 //! **Who signs.** CC 3.4: "The node or its live owner signs it", and the node,
-//! as the row's subject, may withdraw a refusal whoever signed it. The node
-//! signs here: its own row names no head and needs no person's key on the
-//! node. The leave is the person's own act, signed with the pen opened for
-//! this request; a delegate may do neither (`CapabilityVerb::ChatAuthor`, never
-//! delegatable).
+//! as the row's subject, may withdraw a refusal whoever signed it. The person
+//! signs, about each of their devices ([`crate::block_everywhere`], #1112); where
+//! that can't be written the node signs its own row. The leave is the person's
+//! act too, with the pen opened for this request; a delegate may do neither
+//! (`CapabilityVerb::ChatAuthor`, never delegatable).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -380,6 +380,18 @@ async fn withdraw_refusals(engine: &Arc<Engine>, peer: &str) -> Result<Vec<RowId
     Ok(out)
 }
 
+/// This device refuses `peer` as the person's other devices do, by a row the node
+/// signs ([`crate::block_everywhere`]). Answers the row.
+pub(crate) async fn copy_here(engine: &Arc<Engine>, peer: &str) -> Result<RowId, String> {
+    let (rows, _) = refuse_peer_here(engine, peer).await.map_err(|r| format!("refused with {}", r.status()))?;
+    rows.first().copied().ok_or_else(|| "no row was written".to_owned())
+}
+
+/// What stands against `peer` on this device ends, signed by the node.
+pub(crate) async fn lift_here(engine: &Arc<Engine>, peer: &str) -> Result<(), String> {
+    withdraw_refusals(engine, peer).await.map(drop).map_err(|r| format!("refused with {}", r.status()))
+}
+
 /// Whether `room` is a room of exactly two that the owner shares with
 /// `peer`: the two-person chat this node keeps with them, or a room whose
 /// roster is two keys, the other one the peer's (a public room's roster
@@ -590,7 +602,7 @@ async fn set_trust(
     if req.trust == BLOCKED && req.refuse.unwrap_or(BLOCK_REFUSES_BY_DEFAULT) {
         block(&st, &headers, &owner, rec, &key_id).await
     } else {
-        unblock_and_label(&st, &owner, rec, &key_id, &req.trust).await
+        unblock_and_label(&st, &headers, &owner, rec, &key_id, &req.trust).await
     }
 }
 
@@ -613,7 +625,17 @@ async fn block(
         Ok(p) => p,
         Err(r) => return r,
     };
-    let (rows, already) = match refuse_peer_here(&st.engine, peer).await {
+    let already = match standing_of(&st.engine, peer).await {
+        Ok((_, _, rows)) => !rows.is_empty(),
+        Err(r) => return r,
+    };
+    // On all of the person's devices. Where not even this one could be told that
+    // way, its node refuses by itself, and the pass over the devices goes on with it.
+    let told = crate::block_everywhere::press(&st.engine, &st.rooms, &pen, peer).await.unwrap_or_else(|e| {
+        tracing::warn!(error = %e, "peer block: held on this device first; the others follow");
+        crate::block_everywhere::Told::default()
+    });
+    let (rows, _) = match refuse_peer_here(&st.engine, peer).await {
         Ok(x) => x,
         Err(r) => return r,
     };
@@ -632,6 +654,9 @@ async fn block(
                 "refused": true,
                 "refusal_rows": hexes(&rows),
                 "already_refused": already,
+                // How many of the person's devices it is written for, this one among them.
+                "devices": told.devices,
+                "devices_not_yet": told.not_written,
                 "left_rooms": left,
                 "rooms_not_left": not_left,
                 "still_together": still_together,
@@ -646,6 +671,7 @@ async fn block(
 
 async fn unblock_and_label(
     st: &ChatState,
+    headers: &HeaderMap,
     owner: &Owner,
     rec: crate::gone::persist::federation::types::KeyRecord,
     peer: &str,
@@ -658,14 +684,24 @@ async fn unblock_and_label(
     let mut withdrawn: Vec<RowId> = Vec::new();
     // Any word but `blocked` lifts a standing refusal, whatever the body says;
     // a plain `blocked` (the label) leaves it standing.
-    if trust != BLOCKED && !standing.is_empty() {
-        if let Some(r) = require_verb(owner, CapabilityVerb::ChatAuthor, "peer.block_delegation_denied") {
+    if trust != BLOCKED {
+        let denied = require_verb(owner, CapabilityVerb::ChatAuthor, "peer.block_delegation_denied");
+        if let (Some(r), false) = (denied, standing.is_empty()) {
             return r;
         }
-        withdrawn = match withdraw_refusals(&st.engine, peer).await {
+        // On all of the person's devices, also where only another one holds it yet.
+        if owner.caller.actor.is_none() {
+            if let Ok(pen) = crate::communities::chat_pen_of(st, headers, owner).await {
+                match crate::block_everywhere::lift(&st.engine, &st.rooms, &pen, peer).await {
+                    Ok(w) => withdrawn = w,
+                    Err(e) => tracing::warn!(error = %e, "peer block: lifted on this device first; the others follow"),
+                }
+            }
+        }
+        withdrawn.extend(match withdraw_refusals(&st.engine, peer).await {
             Ok(w) => w,
             Err(r) => return r,
-        };
+        });
     }
     let label_kept =
         match crate::federation_peers::write_trust_label(&st.engine, peer, trust, &owner.caller.wa_id).await {

@@ -309,6 +309,9 @@ pub mod call_routes;
 mod caller_address;
 pub mod capacity_consent;
 pub mod emergency_compose;
+
+/// A block holds on every device of whoever made it (#1112).
+pub mod block_everywhere;
 /// The owner's own devices (`FSD/ROSTER_AND_DRIVE_CRUD.md` §2): release a node
 /// from its owner (a signed `withdraws` of the owner-binding) and relabel a
 /// device key.

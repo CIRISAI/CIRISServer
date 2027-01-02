@@ -18,6 +18,9 @@ use super::OwnFacts;
 
 /// The removals of own devices a press began.
 pub const DEVICE_REMOVALS: &str = "device_removals";
+/// The refusals this device wrote because another one of its person's has them
+/// ([`crate::block_everywhere`]), by row id.
+pub const BLOCK_COPIES: &str = "block_copies";
 /// The calls that are over.
 pub const CALLS_OVER: &str = "calls_over";
 /// The owner each node key was last confirmed to have.
@@ -33,7 +36,7 @@ pub const WAITING: &str = "waiting_message";
 /// The key of a kind that has one fact.
 pub const ALL: &str = "all";
 
-const KINDS: [&str; 7] = [DEVICE_REMOVALS, CALLS_OVER, LAST_OWNERS, ARRIVALS, PHONE, PROPOSAL, WAITING];
+const KINDS: [&str; 8] = [DEVICE_REMOVALS, BLOCK_COPIES, CALLS_OVER, LAST_OWNERS, ARRIVALS, PHONE, PROPOSAL, WAITING];
 /// A write that failed is tried again after this.
 const AGAIN: Duration = Duration::from_secs(5);
 
