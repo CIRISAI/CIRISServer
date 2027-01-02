@@ -72,6 +72,16 @@ impl RoomsHost {
         r.map(|r| r.iss).ok_or_else(|| said(404, "moderation.item_not_found", "That message or file isn't in this room.", row_hex(item)))
     }
 
+    /// Whether another moderator took the removal `notice` of `item` back on an appeal.
+    ///
+    /// # Errors
+    /// The store can't be read.
+    pub(super) async fn was_reversed(&self, room: &RoomView, item: &RowId, notice: &RowId) -> Result<bool, Refusal> {
+        let author = self.author_of(item).await?;
+        let all = self.removals_of(room, item, &author).await?;
+        Ok(all.iter().any(|r| r.notice == *notice && r.decided.as_deref() == Some("reversed")))
+    }
+
     /// The appeal against the removal of `item`, as the key `me` sees it. `None`: it was
     /// not removed.
     ///

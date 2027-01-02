@@ -45,6 +45,11 @@ pub struct ReportView {
     pub contested: bool,
 }
 
+/// The registered families of a vote on a report and of an objection: a family has no
+/// version, which only the dimension of a row has.
+const VOTES: &str = "ballot:moderation_action";
+const OBJECTIONS: &str = "objection:{state}";
+
 /// The open reports of one room.
 #[derive(Debug, Clone, Default, serde::Serialize)]
 pub struct RoomReports {
@@ -67,8 +72,9 @@ pub struct ActView {
     pub by: String,
     /// The caller did it.
     pub mine: bool,
-    /// `stands`, `lifted`, `for_good` (nobody can object any more), or `no_objection`
-    /// (this kind can't be objected to).
+    /// `stands`, `lifted`, `for_good` (nobody can object any more), `no_objection`
+    /// (this kind can't be objected to), or `reversed` (a removal that another moderator
+    /// took back on the author's appeal).
     pub standing: &'static str,
     /// Until when an objection counts on this device, ms.
     pub objections_until_ms: i64,
@@ -195,7 +201,7 @@ impl RoomsHost {
         let open = self.open_reports(room).await?;
         let mut reports = Vec::with_capacity(open.open.len());
         for o in open.open {
-            let mine = self.own_answers("ballot:moderation_action:v1", &o.report, &me).await?;
+            let mine = self.own_answers(VOTES, &o.report, &me).await?;
             let vote = mine.iter().find(|b| !b.by_duty).and_then(|b| b.choice.as_deref());
             reports.push(ReportView {
                 report_id: hex_id(&o.report),
@@ -236,7 +242,7 @@ impl RoomsHost {
             return Ok(vec![self.flag_item(room, person, item, super::flags::REPORTED).await?]);
         }
         let mut out = Vec::new();
-        for b in self.own_answers("ballot:moderation_action:v1", report, w.iss()).await?.into_iter().filter(|b| b.by_duty == duty) {
+        for b in self.own_answers(VOTES, report, w.iss()).await?.into_iter().filter(|b| b.by_duty == duty) {
             if b.choice.as_deref() == Some(answer.choice()) {
                 return Ok(vec![b.row]);
             }
@@ -260,7 +266,7 @@ impl RoomsHost {
         if s.author == w.iss() {
             return Err(Refusal::new(409, "moderation.own_act", "You did this yourself. You can take it back.".to_owned()));
         }
-        if let Some(mine) = self.own_answers("objection:{state}", act, w.iss()).await?.first() {
+        if let Some(mine) = self.own_answers(OBJECTIONS, act, w.iss()).await?.first() {
             return Ok(mine.row);
         }
         if s.standing != Standing::Stands || !s.in_force {
@@ -279,7 +285,7 @@ impl RoomsHost {
     pub async fn take_back(&self, room: &RoomView, person: &Writer, of: &RowId) -> Result<Vec<RowId>, Refusal> {
         let (w, _) = self.writer_in(room, person).await?;
         let mut out = Vec::new();
-        for family in ["ballot:moderation_action:v1", "objection:{state}"] {
+        for family in [VOTES, OBJECTIONS] {
             for own in self.own_answers(family, of, w.iss()).await? {
                 out.push(self.retract(room, person, &own.row, false).await?);
             }
@@ -315,8 +321,9 @@ impl RoomsHost {
         let removed = self.notices_on(item).await?;
         for (id, what) in held.chain(removed.into_iter().map(|id| (id, "removed"))) {
             let s = self.act_standing(room, &id).await?;
+            let reversed = what == "removed" && !s.in_force && self.was_reversed(room, item, &id).await?;
             // A notice of somebody who holds no such duty took nothing away.
-            if what == "removed" && !s.in_force && s.standing == Standing::Stands {
+            if what == "removed" && !s.in_force && s.standing == Standing::Stands && !reversed {
                 continue;
             }
             out.push(ActView {
@@ -325,6 +332,7 @@ impl RoomsHost {
                 mine: s.author == me,
                 by: s.author,
                 standing: match s.standing {
+                    _ if reversed => "reversed",
                     Standing::Stands => "stands",
                     Standing::Lifted => "lifted",
                     Standing::WindowClosed => "for_good",
@@ -333,7 +341,7 @@ impl RoomsHost {
                 objections_until_ms: s.act_held_ms.saturating_add(s.window_ms),
                 objections: s.objections.iter().filter(|o| o.counts).count(),
                 still_needed: s.missing.needed,
-                can_be_lifted: s.standing == Standing::Stands && s.missing.needed <= s.missing.unheard.len(),
+                can_be_lifted: !reversed && s.standing == Standing::Stands && s.missing.needed <= s.missing.unheard.len(),
                 i_objected: s.objections.iter().any(|o| o.signer == me),
                 appeal: if what == "removed" { self.appeal_of(room, item, &me).await? } else { None },
             });
@@ -433,4 +441,20 @@ impl RoomsHost {
 
 fn act_in<'a>(room: &'a RoomView, head: &'a Digest32, speaks: &'a super::SpeaksAs) -> RoomAct<'a> {
     RoomAct { kind: GroupKind::Community, group: &room.group, head, voice: speaks.room_voice(), asserted_at_ms: super::now_ms() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ciris_persist::federation::edition2::emit::family_of_dimension;
+    use ciris_verify_core::namespace_match::family_id;
+
+    /// What is looked for is what was written. Until 2027-01-02 a vote was looked for by
+    /// its dimension: nobody was told their own vote, and a changed one left the first.
+    #[test]
+    fn a_vote_and_an_objection_are_found_by_the_family_they_are_written_under() {
+        for (family, dimension) in [(VOTES, "ballot:moderation_action:v1"), (OBJECTIONS, "objection:raised:v1")] {
+            assert_eq!(Some(family_id(family)), family_of_dimension(dimension), "{dimension}");
+        }
+    }
 }

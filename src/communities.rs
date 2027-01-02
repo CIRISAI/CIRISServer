@@ -1148,13 +1148,13 @@ async fn vote_for_moderator(State(st): State<ChatState>, headers: HeaderMap, Pat
     struct Vote {
         ranks: Vec<String>,
     }
-    let vote: Vote = match serde_json::from_slice(&body) {
-        Ok(v) => v,
-        Err(e) => return malformed(format!("expected {{\"ranks\": [\"…\"]}}: {e}")),
-    };
     let (owner, pen, room) = match group_to_act_in(&st, &headers, &id).await {
         Ok(x) => x,
         Err(r) => return r,
+    };
+    let vote: Vote = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(e) => return malformed(format!("expected {{\"ranks\": [\"…\"]}}: {e}")),
     };
     match st.rooms.vote_for_moderator(&room, &pen, &vote.ranks).await {
         Ok(_) => the_vote(&st, &owner, &room).await,
@@ -1181,6 +1181,10 @@ async fn accept_election(State(st): State<ChatState>, headers: HeaderMap, Path(i
     struct Accept {
         adult: bool,
     }
+    let (_, pen, room) = match group_to_act_in(&st, &headers, &id).await {
+        Ok(x) => x,
+        Err(r) => return r,
+    };
     let said: Accept = match serde_json::from_slice(&body) {
         Ok(a) => a,
         Err(e) => return malformed(format!("expected {{\"adult\": true}}: {e}")),
@@ -1188,10 +1192,6 @@ async fn accept_election(State(st): State<ChatState>, headers: HeaderMap, Path(i
     if !said.adult {
         return answer(rooms::moderators::not_an_adult());
     }
-    let (_, pen, room) = match group_to_act_in(&st, &headers, &id).await {
-        Ok(x) => x,
-        Err(r) => return r,
-    };
     match st.rooms.accept_election(&room, &pen).await {
         Ok(now) => Json(serde_json::json!({ "community_id": room.group, "i_moderate": now })).into_response(),
         Err(r) => answer(r),
