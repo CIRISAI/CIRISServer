@@ -104,6 +104,88 @@ pub fn forwards_agent() -> bool {
     FORWARDS_AGENT.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+static BRAIN_IN_PROCESS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Say whether this serve's brain runs in this process
+/// ([`crate::adapter::LocalBrain`]). Its working directory is then this one's,
+/// which is what the data routes ask before they say which places a reset
+/// could not check.
+pub fn set_brain_in_process(on: bool) {
+    BRAIN_IN_PROCESS.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether this serve's brain runs in this process.
+#[must_use]
+pub fn brain_in_process() -> bool {
+    BRAIN_IN_PROCESS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// **The way to this serve's brain**: the address of a brain that listens for
+/// itself, or the router of a brain in this process
+/// ([`crate::adapter::LocalBrain::router`]). Everything the node passes to its
+/// brain goes through one of these (the fallback, the memory writes, the drawn
+/// graph), so a brain in this process is asked what a brain at an address is
+/// asked, and refused what it is refused.
+#[derive(Clone)]
+pub enum BrainDoor {
+    /// A brain at an address (the Python agent's own listener).
+    Upstream(BrainProxy),
+    /// A brain in this process.
+    Here(Router),
+}
+
+impl BrainDoor {
+    /// The door to a brain at `upstream` (e.g. `http://127.0.0.1:8080`).
+    #[must_use]
+    pub fn upstream(upstream: &str) -> Self {
+        Self::Upstream(BrainProxy::new(upstream))
+    }
+
+    /// The door to a brain in this process, whose whole surface is `router`.
+    #[must_use]
+    pub fn here(router: Router) -> Self {
+        Self::Here(router)
+    }
+
+    /// Pass one request to the brain.
+    ///
+    /// For a brain in this process the two refusals of [`proxy`] are kept. A
+    /// request that carries [`FORWARDED_BY`] reaches no brain: nothing in this
+    /// process puts the header on, so it is the caller's own, and
+    /// [`UntilOwned`] lets such a request through on the strength of it. A path
+    /// that hides a plain character behind a percent sign is answered the same
+    /// 404. The headers that name a signed-in person are removed.
+    pub async fn forward(self, mut req: Request) -> Response {
+        match self {
+            Self::Upstream(p) => p.forward(req).await,
+            Self::Here(router) => {
+                if req.headers().contains_key(FORWARDED_BY) || hides_plain_characters(req.uri().path()) {
+                    return (StatusCode::NOT_FOUND, "no such route on this node or its brain").into_response();
+                }
+                for name in CLAIMED_IDENTITY {
+                    req.headers_mut().remove(name);
+                }
+                use tower::ServiceExt as _;
+                match router.oneshot(req).await {
+                    Ok(r) => r,
+                    Err(e) => match e {},
+                }
+            }
+        }
+    }
+
+    /// Pass one request to the brain (the fallback's handler), unless `gate`
+    /// refuses it.
+    pub async fn forward_once_owned(self, gate: Option<UntilOwned>, req: Request) -> Response {
+        if let Some(g) = &gate {
+            if let Some(no) = g.refuses(&req).await {
+                return no;
+            }
+        }
+        self.forward(req).await
+    }
+}
+
 #[derive(Clone)]
 pub struct BrainProxy(ProxyState);
 

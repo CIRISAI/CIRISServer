@@ -179,7 +179,15 @@ fn node_health() -> serde_json::Value {
 struct BrainState {
     upstream: Option<String>,
     client: reqwest::Client,
+    /// The brain in this process, when there is one
+    /// ([`crate::adapter::LocalBrain`]): asked in place of the address.
+    here: Option<std::sync::Arc<dyn crate::adapter::LocalBrain>>,
 }
+
+/// How long the brain may take to answer for its half of health, at an address
+/// or in this process: health is a liveness probe and a client blocks on it
+/// during startup. A slow brain must not hang the node's own answer.
+const BRAIN_HEALTH_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// **`GET /v1/system/health` — the UNION of both meanings** (CIRISServer#390).
 ///
@@ -221,6 +229,19 @@ async fn folded_health(
     headers: axum::http::HeaderMap,
 ) -> Json<serde_json::Value> {
     let mut out = for_caller(node_health(), &extensions, &headers);
+    // A brain in this process is asked directly: the same document, under the
+    // same bound, folded in by the same rules below.
+    if let Some(here) = st.here.as_ref() {
+        let asked = here.health(headers.get(axum::http::header::AUTHORIZATION));
+        let brain = match tokio::time::timeout(BRAIN_HEALTH_WAIT, asked).await {
+            Ok(b) => b,
+            Err(_) => {
+                tracing::debug!("the brain in this process did not answer for its health in time");
+                None
+            }
+        };
+        return Json(fold_brain_health(out, brain.as_ref()));
+    }
     let Some(upstream) = st.upstream.as_deref() else {
         out["data"]["agent"] = serde_json::json!({ "folded": false, "reachable": false });
         return Json(out);
@@ -237,7 +258,7 @@ async fn folded_health(
     let mut req = st
         .client
         .get(format!("{upstream}/v1/system/health"))
-        .timeout(std::time::Duration::from_secs(3));
+        .timeout(BRAIN_HEALTH_WAIT);
     if let Some(auth) = headers.get(axum::http::header::AUTHORIZATION) {
         req = req.header(axum::http::header::AUTHORIZATION, auth.clone());
     }
@@ -253,9 +274,16 @@ async fn folded_health(
             None
         }
     };
+    Json(fold_brain_health(out, brain.as_ref()))
+}
+
+/// The node's health with the brain's half folded in: `brain` is what the
+/// brain answered (at its address, or in this process), `None` when it did not
+/// answer.
+fn fold_brain_health(mut out: serde_json::Value, brain: Option<&serde_json::Value>) -> serde_json::Value {
     let Some(brain) = brain else {
         out["data"]["agent"] = serde_json::json!({ "folded": true, "reachable": false });
-        return Json(out);
+        return out;
     };
     // The brain speaks the same `{"data":{…}}` envelope; tolerate a bare object
     // so a future/older brain shape still contributes what it has.
@@ -265,7 +293,7 @@ async fn folded_health(
     // trusts) and the substrate fields stay the node's own — a brain that
     // ships its own `node`/`key_id` must not be able to rename the port's
     // holder. Gate: tests/folded_health.rs.
-    let bd = brain.get("data").unwrap_or(&brain);
+    let bd = brain.get("data").unwrap_or(brain);
     for key in ["cognitive_state", "services", "cognitive", "agent_id"] {
         if let Some(v) = bd.get(key) {
             out["data"][key] = v.clone();
@@ -273,7 +301,7 @@ async fn folded_health(
     }
     fold_brain_degradation(&mut out, bd);
     out["data"]["agent"] = serde_json::json!({ "folded": true, "reachable": true });
-    Json(out)
+    out
 }
 
 /// **A folded pair is degraded if EITHER half is** (CIRISServer#446).
@@ -612,12 +640,23 @@ pub fn router() -> Router {
 /// SERVER health, and a caller that wants the node's own answer must keep having
 /// somewhere to get it. Enriching both would leave no path that means "the node".
 pub fn router_with_brain(brain_upstream: Option<String>) -> Router {
-    static WITNESS: std::sync::Once = std::sync::Once::new();
-    WITNESS.call_once(crate::conformance::assert_contract_hashes_pinned);
-    let brain = BrainState {
+    router_with(BrainState {
         upstream: brain_upstream.map(|u| u.trim_end_matches('/').to_string()),
         client: reqwest::Client::new(),
-    };
+        here: None,
+    })
+}
+
+/// [`router`], with a brain in this process ([`crate::adapter::LocalBrain`]):
+/// `/v1/system/health` asks it for its half and folds it in as it folds in
+/// what a brain at an address answers (CIRISServer#390, #446).
+pub fn router_with_local_brain(brain: std::sync::Arc<dyn crate::adapter::LocalBrain>) -> Router {
+    router_with(BrainState { upstream: None, client: reqwest::Client::new(), here: Some(brain) })
+}
+
+fn router_with(brain: BrainState) -> Router {
+    static WITNESS: std::sync::Once = std::sync::Once::new();
+    WITNESS.call_once(crate::conformance::assert_contract_hashes_pinned);
     Router::new()
         .route("/health", get(plain_health))
         .route("/v1/health", get(server_health))

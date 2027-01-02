@@ -155,6 +155,16 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
     // collision is a named boot error, never a route that silently answers
     // instead of the brain.
     crate::brain_fold::check_prefixes(&adapter.proxy_prefixes()).map_err(|e| anyhow::anyhow!(e))?;
+    // A brain in this process ([`crate::adapter::LocalBrain`]) is asked what a
+    // brain at an address is asked. One or the other: with both, two brains
+    // would answer for one agent.
+    let local_brain = adapter.local_brain();
+    if local_brain.is_some() && adapter.brain_upstream().is_some() {
+        anyhow::bail!(
+            "brain fold refused: the adapter names a brain in this process and a brain at an \
+             address; a serve has one brain or none"
+        );
+    }
     // A node its owner's roster released wipes itself here, before any key is
     // opened, and boots as a new node (crate::device_release).
     crate::device_release::wipe_if_released(&cfg)?;
@@ -475,7 +485,19 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
     // (differing row) is benign and logged at debug. This also LOGS A's own
     // self-signed SignedKeyRecord as JSON (info) so an operator can hand it to
     // peer B as CIRIS_PEER_B_KEY_RECORD (the symmetric cross-repo contract).
-    register_self_key(&engine, &cfg).await?;
+    // A serve with a brain in its process runs an AGENT on this home: the
+    // configured key is the agent's, as it is when the Python agent registers
+    // its engine key before it starts the node. The node then takes a key of
+    // its own below (`resolve_node_identity`). Without this a NEW home would
+    // be born a plain node, the brain would sign as the node, and the loop
+    // that keeps an agent's records in step with its other places would
+    // never run.
+    let configured_as = if local_brain.is_some() {
+        crate::gone::persist::federation::types::identity_type::AGENT
+    } else {
+        configured_key_identity_type()
+    };
+    register_self_key_as(&engine, &cfg, configured_as).await?;
     // CIRISServer#1092: the ends of the owner's bindings a reset signed are put
     // in the (cleared) store, and left out of the owner reading, before
     // anything below reads who owns this node.
@@ -1202,6 +1224,15 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
                 // closure (the seam: fold the adapter's routers in below).
                 let adapter = Arc::clone(&adapter);
                 let adapter_ctx = adapter_ctx.clone();
+                // The way to this serve's brain, when it has one: the address of
+                // a brain that listens for itself, or the router of a brain in
+                // this process. Built once; health, the data routes, the memory
+                // writes and the fallback below all ask the same one.
+                let brain_door: Option<crate::proxy::BrainDoor> = match (&local_brain, adapter.brain_upstream()) {
+                    (Some(b), _) => Some(crate::proxy::BrainDoor::here(b.router(&adapter_ctx))),
+                    (None, Some(up)) => Some(crate::proxy::BrainDoor::upstream(&up)),
+                    (None, None) => None,
+                };
                 // The accord peer base URLs the halt replicates to. Never back to
                 // self.
                 let accord_peers: Vec<String> = cfg
@@ -1218,7 +1249,10 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
                     // Server health — the node's OWN liveness (/health, /v1/health,
                     // /v1/system/health). Mandatory base; the agent enriches the
                     // /v1/system/health endpoint with optional cognitive health.
-                    .merge(crate::health::router_with_brain(adapter.brain_upstream()))
+                    .merge(match local_brain.clone() {
+                        Some(b) => crate::health::router_with_local_brain(b),
+                        None => crate::health::router_with_brain(adapter.brain_upstream()),
+                    })
                     // The wire vocabularies, so no picker hardcodes a member
                     // (CIRISPersist#625). Ungated: public value sets, not node state.
                     .merge(crate::vocabulary_surface::router())
@@ -1684,11 +1718,15 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
                     ))
                     // Data page: owner-gated data wipe (reset-account = data-only;
                     // wipe-signing-key = data+keys) + GET /v1/my-data/lens-identifier.
-                    .merge(crate::system_data::router(Arc::clone(&engine), cfg.clone(), adapter.brain_upstream().is_some(), Some(add_device_rooms.clone())))
+                    .merge(crate::system_data::router(Arc::clone(&engine), cfg.clone(), brain_door.is_some(), Some(add_device_rooms.clone())))
                     // Memory READS (0.6 rev 21, CIRISServer#916): GET on the node
                     // over persist 62's graph reads; writes go to the folded
-                    // brain's upstream (CIRISServer#917), or are refused.
-                    .merge(crate::memory_api::router(Arc::clone(&engine), adapter.brain_upstream()));
+                    // brain (its upstream, CIRISServer#917, or its router in
+                    // this process), or are refused.
+                    .merge(match (&brain_door, local_brain.is_some()) {
+                        (Some(door), true) => crate::memory_api::router_with_brain_here(Arc::clone(&engine), door.clone()),
+                        _ => crate::memory_api::router(Arc::clone(&engine), adapter.brain_upstream()),
+                    });
                 // ── ADAPTER SEAM (get_services_to_register) ──────────────────
                 // Fold the downstream adapter's HTTP surface onto the SAME
                 // read-API listener, AFTER all built-in routers. NoopAdapter
@@ -1704,11 +1742,18 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
                 // nothing of the node's is shadowed and no list of the brain's
                 // routes is kept (`crate::proxy::brain_fallback`). The app then
                 // reaches node and agent alike on the node's port.
-                crate::proxy::set_forwards_agent(adapter.brain_upstream().is_some());
-                let r = match adapter.brain_upstream() {
-                    Some(up) => {
-                        tracing::info!(upstream = %up, "read API: every route the node does not serve is passed to the brain");
-                        let (a, b) = (crate::proxy::BrainProxy::new(&up), crate::proxy::BrainProxy::new(&up));
+                // A brain in this process is reached the same way: its router
+                // stands where the proxy to an upstream stands, behind the same
+                // gate (`crate::proxy::BrainDoor`).
+                crate::proxy::set_forwards_agent(brain_door.is_some());
+                crate::proxy::set_brain_in_process(local_brain.is_some());
+                let r = match brain_door.clone() {
+                    Some(door) => {
+                        match adapter.brain_upstream() {
+                            Some(up) => tracing::info!(upstream = %up, "read API: every route the node does not serve is passed to the brain"),
+                            None => tracing::info!("read API: every route the node does not serve is passed to the brain in this process"),
+                        }
+                        let (a, b) = (door.clone(), door);
                         let (ga, gb) = (until_owned.clone(), until_owned.clone());
                         r.fallback(move |req: axum::extract::Request| a.clone().forward_once_owned(ga.clone(), req))
                             .method_not_allowed_fallback(move |req: axum::extract::Request| b.clone().forward_once_owned(gb.clone(), req))
@@ -2152,18 +2197,34 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
     // the listener bound, so shutdown_node() can wait for :4243 to actually
     // free after teardown below.
     let mut stopped_by_sigterm = false;
+    let stop_origin;
     tokio::select! {
         r = tokio::signal::ctrl_c() => {
             r.context("await ctrl_c")?;
             tracing::info!("SIGINT — stopping the node cleanly (releasing :4243)");
+            stop_origin = crate::adapter::StopOrigin::Interrupt;
         }
         _ = crate::node_control::terminated() => {
             tracing::info!("SIGTERM — stopping the node cleanly (releasing :4243)");
             stopped_by_sigterm = true;
+            stop_origin = crate::adapter::StopOrigin::Terminate;
         }
         _ = crate::node_control::shutdown_requested() => {
             tracing::info!("node shutdown requested (shutdown_node) — releasing :4243");
+            stop_origin = crate::adapter::StopOrigin::Requested(
+                crate::node_control::requested_by().unwrap_or("request_shutdown()"),
+            );
         }
+    }
+
+    // A brain in this process is told BEFORE the node begins to stop, while
+    // the read API answers, the mesh is up and the store is open: an agent is
+    // told of a shutdown and heard, and that takes a model and a place to
+    // speak. `Adapter::stop` comes too late for it (after the listener and the
+    // mesh are gone, inside the stop's own budget). The wait is the brain's
+    // own bound, and it is outside STOP_BUDGET, which times the node's stop.
+    if let Some(brain) = &local_brain {
+        ask_brain_before_stop(brain.as_ref(), stop_origin).await;
     }
 
     // The whole stop is timed from here and held to STOP_BUDGET (#1085).
@@ -2258,6 +2319,50 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
         crate::node_control::propagate_terminate();
     }
     Ok(())
+}
+
+/// Tell a brain in this process that the node was asked to stop, and wait for
+/// it: until it returns, until the time it named is over, or until a stop is
+/// asked for again in another way, whichever is first. A second SIGTERM needs
+/// no arm here: the broker ends the process on it.
+async fn ask_brain_before_stop(brain: &dyn crate::adapter::LocalBrain, origin: crate::adapter::StopOrigin) {
+    use crate::adapter::StopOrigin;
+    let grace = brain.stop_grace(origin);
+    if grace.is_zero() {
+        return;
+    }
+    tracing::info!(
+        ?origin,
+        grace_ms = grace.as_millis() as u64,
+        "the brain in this process is told of the stop before the node begins it"
+    );
+    let asked = std::time::Instant::now();
+    // The trigger that started this stop stays set (a latched SIGTERM, a
+    // retained request), so only the OTHER kinds are watched.
+    let again_by_signal = async {
+        if origin == StopOrigin::Terminate {
+            std::future::pending::<()>().await;
+        }
+        crate::node_control::terminated().await;
+    };
+    let again_by_request = async {
+        if matches!(origin, StopOrigin::Requested(_)) {
+            std::future::pending::<()>().await;
+        }
+        crate::node_control::shutdown_requested().await;
+    };
+    let how = tokio::select! {
+        () = brain.before_stop(origin) => "the brain returned",
+        () = tokio::time::sleep(grace) => "the brain's time was over",
+        _ = tokio::signal::ctrl_c() => "Ctrl-C again",
+        () = again_by_signal => "SIGTERM",
+        () = again_by_request => "a stop request",
+    };
+    tracing::info!(
+        how,
+        waited_ms = asked.elapsed().as_millis() as u64,
+        "the wait for the brain before the stop ended"
+    );
 }
 
 /// Assemble the node's `LocalIdentityAggregate` (CEG §5.6.8.8.2) as JSON for
@@ -3288,29 +3393,49 @@ async fn arm_backend_node_key(engine: &Arc<Engine>) -> Result<()> {
 /// is the only writer of the key-record payload; the server only asks. A restart
 /// re-registers nothing when the held record still stands (CIRISPersist#1146).
 pub async fn register_self_key(engine: &Arc<Engine>, cfg: &ServerConfig) -> Result<()> {
+    register_self_key_as(engine, cfg, configured_key_identity_type()).await
+}
+
+/// [`register_self_key`] for the identity type the configured key has on this
+/// serve: `node`, or `agent` where a brain runs in this process
+/// ([`crate::adapter::LocalBrain`]).
+async fn register_self_key_as(engine: &Arc<Engine>, cfg: &ServerConfig, identity_type: &'static str) -> Result<()> {
     // One key, one identity set. A key that already holds a record of another
     // type (an agent registers its engine key as "agent" before the node
     // boots) is left exactly as it stands: registering it as "node" too would
     // leave its type undetermined and hold every row it signs. The node then
     // mints its own key (`resolve_node_identity`, next).
     if let Some(held) = crate::node_key::identity_type_of(engine, &cfg.key_id).await {
-        if held != configured_key_identity_type() {
-            tracing::info!(
-                key_id = %cfg.key_id,
-                identity_type = %held,
-                "the configured key already holds a key:record of another type; it is not re-registered as the node's"
-            );
+        if held != identity_type {
+            if identity_type == crate::gone::persist::federation::types::identity_type::AGENT {
+                // The home ran as a node without a brain before. Its key is not
+                // made an agent's as well (one key, one identity set), so the
+                // brain in this process has no key of its own on this home.
+                tracing::warn!(
+                    key_id = %cfg.key_id,
+                    identity_type = %held,
+                    "a brain runs in this process, and this home's configured key already holds a \
+                     key:record of another type; it is left as it stands, so the brain signs with \
+                     that key and not with an agent's"
+                );
+            } else {
+                tracing::info!(
+                    key_id = %cfg.key_id,
+                    identity_type = %held,
+                    "the configured key already holds a key:record of another type; it is not re-registered as the node's"
+                );
+            }
             return Ok(());
         }
     }
     let identity_ref = engine
         .register_self_federation_key(
-            configured_key_identity_type(),
+            identity_type,
             crate::node_key::end_of_own_record(engine, &cfg.key_id).await,
             None,
         )
         .await
-        .map_err(|e| anyhow::anyhow!("self-register the node key (key:record): {e}"))?;
+        .map_err(|e| anyhow::anyhow!("self-register the configured key as {identity_type} (key:record): {e}"))?;
     if identity_ref != cfg.key_id {
         anyhow::bail!(
             "the registered key:record names {identity_ref}, but the engine's derived key id \
@@ -3320,8 +3445,8 @@ pub async fn register_self_key(engine: &Arc<Engine>, cfg: &ServerConfig) -> Resu
     }
     tracing::info!(
         key_id = %identity_ref,
-        identity_type = configured_key_identity_type(),
-        "registered this node's own key:record (persist register_self_federation_key)"
+        identity_type,
+        "registered the configured key's own key:record (persist register_self_federation_key)"
     );
     Ok(())
 }

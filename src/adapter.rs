@@ -36,6 +36,89 @@ pub struct AdapterContext {
     pub cfg: ServerConfig,
 }
 
+/// Who asked the node to stop, as a brain in this process is told
+/// ([`LocalBrain::stop_grace`], [`LocalBrain::before_stop`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StopOrigin {
+    /// SIGINT (Ctrl-C).
+    Interrupt,
+    /// SIGTERM (`docker stop`, systemd, a launcher's kill).
+    Terminate,
+    /// A request inside the process: [`crate::node_control::request_shutdown_from`]
+    /// and the text it was given (the node's local-shutdown route, an embedding
+    /// host, or the brain itself once its own closing is over).
+    Requested(&'static str),
+}
+
+/// **A brain that runs in this process.**
+///
+/// [`Adapter::brain_upstream`] describes a brain that listens on an address of
+/// its own (the Python agent on `127.0.0.1:8080`). The node asks that address
+/// for three things: the brain's half of `GET /v1/system/health`, every request
+/// the node does not serve itself, and the writes on `/v1/memory`, whose reads
+/// the node serves. A brain written in Rust has no address. This trait is the
+/// same three questions asked in process, and one the address could not
+/// answer: the brain is told of a stop before the node begins it.
+///
+/// A serve with a local brain runs an agent, so the home's configured key is
+/// the AGENT's: it is registered as `agent` on a new home, and the node takes
+/// a key of its own (`crate::node_key::resolve_node_identity`), as it does
+/// when the Python agent registers its engine key before it starts the node.
+///
+/// An adapter names a local brain or an upstream, never both.
+#[async_trait::async_trait]
+pub trait LocalBrain: Send + Sync {
+    /// The brain's whole HTTP surface. The node mounts it where it mounts the
+    /// proxy to an upstream: every request the node does not serve itself (no
+    /// route, or a route without that method), the writes on the `/v1/memory`
+    /// paths and the drawn memory graph go to this router. The node's own
+    /// routes are matched first, so nothing of the node's is shadowed and a
+    /// route on both sides cannot stop the boot.
+    ///
+    /// Called once, when the read API is built. Requests can arrive before
+    /// [`Adapter::start`] has run; a brain that is still starting answers for
+    /// that time itself.
+    ///
+    /// What the node does before a request reaches this router is what it does
+    /// before the proxy: until the node has an owner, and where it listens on
+    /// this device only, a caller from elsewhere is refused
+    /// ([`crate::proxy::UntilOwned`]); a request that carries
+    /// [`crate::proxy::FORWARDED_BY`] is answered 404; and the headers with
+    /// which a proxy in front of an agent names a signed-in person are removed.
+    /// The memory writes are not held by the first rule, as with an upstream:
+    /// the brain checks the caller itself.
+    fn router(&self, ctx: &AdapterContext) -> axum::Router;
+
+    /// The brain's half of `GET /v1/system/health`: the object a brain with an
+    /// address answers under `data` (`cognitive_state`, `services`,
+    /// `cognitive`, `agent_id`, `degraded_mode`, `warnings`). `None` says the
+    /// brain did not answer, and health reports it attached and not reachable.
+    /// `authorization` is the caller's header, so the brain can word its
+    /// warnings for who is asking. Held to three seconds by the node.
+    async fn health(&self, authorization: Option<&axum::http::HeaderValue>) -> Option<serde_json::Value>;
+
+    /// How long the brain may take in [`LocalBrain::before_stop`] for a stop
+    /// from `origin`. Zero (the default) means the brain is not asked.
+    fn stop_grace(&self, origin: StopOrigin) -> std::time::Duration {
+        let _ = origin;
+        std::time::Duration::ZERO
+    }
+
+    /// The node was asked to stop and has not begun to: the read API still
+    /// answers, the mesh is up and the store is open. The brain closes what it
+    /// has to close (an agent is told of the shutdown and heard) and returns.
+    /// The node then stops as it always does, and [`Adapter::stop`] runs at its
+    /// usual place, after the listener and the mesh are gone.
+    ///
+    /// The wait ends with this call, with [`LocalBrain::stop_grace`], or with
+    /// another stop trigger (a second Ctrl-C, or a stop of another kind),
+    /// whichever comes first. A second SIGTERM ends the process at once, as it
+    /// does without a brain. The brain cannot prevent the stop.
+    async fn before_stop(&self, origin: StopOrigin) {
+        let _ = origin;
+    }
+}
+
 /// An adapter's runtime status — the mirror of the agent adapter's
 /// `get_status()`.
 #[derive(Debug, Clone)]
@@ -99,6 +182,19 @@ pub trait Adapter: Send + Sync {
     ///
     /// `None` (the default) means a bare node: no brain, and health says so.
     fn brain_upstream(&self) -> Option<String> {
+        None
+    }
+
+    /// **The brain in this process, when there is one** ([`LocalBrain`]).
+    ///
+    /// The in-process twin of [`Adapter::brain_upstream`]. With a local brain
+    /// the node reports an attached agent exactly as it does with an upstream:
+    /// the health union, the conformance word
+    /// [`crate::proxy::FEATURE_FORWARDS_AGENT`], the data routes that ask
+    /// whether an assistant is attached, and the memory writes. `None` (the
+    /// default) changes nothing. Naming both a local brain and an upstream is
+    /// refused at boot.
+    fn local_brain(&self) -> Option<Arc<dyn LocalBrain>> {
         None
     }
 

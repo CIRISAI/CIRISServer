@@ -1370,10 +1370,14 @@ fn not_removed_places(cfg: &ServerConfig, agent_attached: bool) -> Vec<&'static 
     out
 }
 
-/// Does the attached AI assistant run in this very process (it imports the
-/// node), so that its working directory is this one's? Its engine is then
-/// among the interpreter's loaded modules.
+/// Does the attached AI assistant run in this very process, so that its
+/// working directory is this one's? Either it imports the node (its engine is
+/// then among the interpreter's loaded modules), or it is a brain the node
+/// serves in process ([`crate::adapter::LocalBrain`]).
 fn assistant_shares_this_process() -> bool {
+    if crate::proxy::brain_in_process() {
+        return true;
+    }
     #[cfg(feature = "python")]
     {
         crate::py_adapter::assistant_is_loaded_here()

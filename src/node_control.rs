@@ -38,6 +38,18 @@ fn latch() -> &'static watch::Sender<bool> {
 /// The address the read API is currently bound to, or `None` when not serving.
 static BOUND_ADDR: Mutex<Option<SocketAddr>> = Mutex::new(None);
 
+/// Who last asked for a stop through [`request_shutdown_from`], for this
+/// serve. The serve tells it to a brain in its process before it begins to
+/// stop ([`crate::adapter::LocalBrain::before_stop`]). Cleared by [`arm`].
+static REQUESTED_BY: Mutex<Option<&'static str>> = Mutex::new(None);
+
+/// Who last asked this serve to stop through [`request_shutdown_from`], if
+/// anyone did.
+#[must_use]
+pub fn requested_by() -> Option<&'static str> {
+    *REQUESTED_BY.lock().unwrap_or_else(|p| p.into_inner())
+}
+
 /// Serve start: reset the latch and record the bound read-API address. Called
 /// once the read-API listener is up, so `shutdown_node()` knows what port to
 /// free and can't act on a stale request from a previous serve.
@@ -46,6 +58,7 @@ pub fn arm(read_api_addr: SocketAddr) {
     // exactly the state before the stop-select is polled — a retained stale
     // request would then stop every subsequent serve at once (#556 review).
     latch().send_replace(false);
+    *REQUESTED_BY.lock().unwrap_or_else(|p| p.into_inner()) = None;
     // A new serve (the embedded fold restarts in process, #276) is not stopping.
     stopping_latch().send_replace(false);
     *BOUND_ADDR.lock().unwrap_or_else(|p| p.into_inner()) = Some(read_api_addr);
@@ -92,6 +105,10 @@ pub fn request_shutdown_from(origin: &'static str) {
     // before the serve reaches its stop-select had no receiver yet — the
     // request evaporated and the node kept serving. Same defect the SIGTERM
     // latch had; `arm()` still resets a request that predates the bind.
+    //
+    // The origin is stored before the latch is set: whoever the latch wakes
+    // reads the origin of the request that woke it.
+    *REQUESTED_BY.lock().unwrap_or_else(|p| p.into_inner()) = Some(origin);
     latch().send_replace(true);
 }
 

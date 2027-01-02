@@ -534,7 +534,7 @@ pub use config_reconcile::ResolvedConfig;
 
 // The adapter seam's public surface — what a downstream crate (CIRISStatus)
 // imports to be "ciris-server + an adapter".
-pub use adapter::{Adapter, AdapterConfig, AdapterContext, AdapterStatus, NoopAdapter};
+pub use adapter::{Adapter, AdapterConfig, AdapterContext, AdapterStatus, LocalBrain, NoopAdapter, StopOrigin};
 pub use compose::{register_self_key, serve, serve_with_adapter, set_bootstrap_override, set_listen_override};
 
 /// The console-trusted `config set`/`config get` CLI ops (Server 0.5.73) — open the

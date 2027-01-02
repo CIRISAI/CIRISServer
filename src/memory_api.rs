@@ -152,8 +152,16 @@ impl Graph {
 #[derive(Clone)]
 struct MemState {
     graph: Option<Graph>,
-    /// The folded brain's upstream (writes, the agent's renderer), if any.
-    brain: Option<String>,
+    /// The folded brain (writes, the agent's renderer), if any.
+    brain: Option<BrainAt>,
+}
+
+/// Where this serve's brain is: at an address, or in this process
+/// ([`crate::adapter::LocalBrain`]).
+#[derive(Clone)]
+enum BrainAt {
+    Upstream(String),
+    Here(crate::proxy::BrainDoor),
 }
 
 
@@ -532,14 +540,15 @@ async fn get_node_rest(
     req: axum::extract::Request,
 ) -> Response {
     if a == "visualize" && rest == "graph" {
-        return match st.brain.as_deref() {
-            Some(up) => {
+        return match st.brain.clone() {
+            Some(BrainAt::Upstream(up)) => {
                 use tower::ServiceExt as _;
-                match crate::proxy::reverse_proxy_router("/v1/memory/visualize/graph", up).oneshot(req).await {
+                match crate::proxy::reverse_proxy_router("/v1/memory/visualize/graph", &up).oneshot(req).await {
                     Ok(r) => r,
                     Err(e) => match e {},
                 }
             }
+            Some(BrainAt::Here(door)) => door.forward(req).await,
             None => refuse(StatusCode::NOT_IMPLEMENTED, "memory.visualize_not_on_node", "The memory graph picture is drawn by the AI assistant, and no AI assistant is running on this device.", ""),
         };
     }
@@ -658,6 +667,16 @@ async fn write_without_brain(
 /// brain does its own auth), and are refused otherwise; `POST
 /// /v1/memory/query` is then served natively (operator-gated).
 pub fn router(engine: Arc<Engine>, brain: Option<String>) -> Router {
+    build(engine, brain.map(BrainAt::Upstream))
+}
+
+/// [`router`] for a brain in this process ([`crate::adapter::LocalBrain`]):
+/// the writes and the drawn graph go to `brain`, as they go to an upstream.
+pub fn router_with_brain_here(engine: Arc<Engine>, brain: crate::proxy::BrainDoor) -> Router {
+    build(engine, Some(BrainAt::Here(brain)))
+}
+
+fn build(engine: Arc<Engine>, brain: Option<BrainAt>) -> Router {
     let graph = Graph::of(&engine);
     if graph.is_none() {
         tracing::warn!("memory reads: this Engine has neither a SQLite nor a PostgreSQL backend");
@@ -672,8 +691,20 @@ pub fn router(engine: Arc<Engine>, brain: Option<String>) -> Router {
         .route_layer(gate.clone())
         .with_state(st.clone());
     let paths = [PATH_STATS, PATH_TIMELINE, PATH_NODE, PATH_NODE_REST];
-    let writes = match brain.as_deref() {
-        Some(up) => crate::proxy::reverse_proxy_writes(&paths, up),
+    let writes = match brain {
+        Some(BrainAt::Upstream(up)) => crate::proxy::reverse_proxy_writes(&paths, &up),
+        Some(BrainAt::Here(door)) => {
+            let h = move |req: axum::extract::Request| {
+                let door = door.clone();
+                async move { door.forward(req).await }
+            };
+            let h = axum::routing::post(h.clone()).put(h.clone()).patch(h.clone()).delete(h);
+            let mut r = Router::new();
+            for p in paths {
+                r = r.route(p, h.clone());
+            }
+            r
+        }
         None => {
             let h = axum::routing::post(write_without_brain)
                 .put(write_without_brain)
