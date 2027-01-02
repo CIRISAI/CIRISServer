@@ -214,7 +214,7 @@ impl RoomsHost {
         let speaks = self.speaks_as(w, head.as_ref()).await?;
         let d = pr::accept_invitation(&w.pen, GroupKind::Community, &room.group, &offer.0, None, &speaks.room_voice(), &[], now_ms())
             .map_err(|e| write_failed(what, e))?;
-        let d = states_adult(&w.pen, &d).map_err(|e| write_failed(what, e))?;
+        let d = states_adult(&w.pen, &d, ACCEPTANCE).map_err(|e| write_failed(what, e))?;
         let (id, _) = self.sign_put(w, &d, what).await?;
         self.take_round(room, w, &id).await
     }
@@ -356,17 +356,17 @@ pub(crate) fn not_an_adult() -> Refusal {
     said(403, "community.moderator_not_an_adult", "Only an adult can moderate a group.", "a minor's band is held, or the person said that they are none")
 }
 
-/// `draft`, an acceptance, with `adult: true` among its members. An answer to a duty's
-/// offer names no `group_kind` and no `group`: those belong to an answer to an
+/// `draft`, an acceptance of `dimension`, with `adult: true` among its members. An answer
+/// to a duty's offer names no `group_kind` and no `group`: those belong to an answer to an
 /// invitation (CIRISServer#1184).
-fn states_adult(pen: &pr::Pen, draft: &super::Draft) -> Result<super::Draft, String> {
+pub(super) fn states_adult(pen: &pr::Pen, draft: &super::Draft, dimension: &str) -> Result<super::Draft, String> {
     let Value::Map(mut m) = cde::decode(&draft.payload).map_err(|e| e.to_string())? else {
         return Err("the acceptance's payload is no map".into());
     };
     m.retain(|(k, _)| !matches!(k.as_text(), Some("group_kind" | "group")));
     m.push((Value::Text("adult".into()), Value::Bool(true)));
     m.sort_by_key(|(k, _)| cde::encode(k));
-    let family = family_of_dimension(ACCEPTANCE).ok_or("the family of an acceptance is not registered")?;
+    let family = family_of_dimension(dimension).ok_or("the family of an acceptance is not registered")?;
     ciris_persist::federation::edition2::emit::draft_row(
         &pen.kid,
         &pen.iss,

@@ -198,7 +198,8 @@ impl RoomsHost {
         Ok(())
     }
 
-    /// **The winner takes the duty.** Answers whether they moderate now.
+    /// **The winner takes the duty**, and says that they are an adult: the caller asked them
+    /// on the screen. Answers whether they moderate now.
     ///
     /// # Errors
     /// 403 `community.moderator_not_an_adult`; 409 `community.has_a_moderator`; 409
@@ -218,7 +219,12 @@ impl RoomsHost {
         if !e.may_accept || e.winner.as_deref() != Some(w.iss()) {
             return Err(said(409, "community.not_elected", "You haven't been chosen to moderate this group.", format!("{} leads, over: {}", e.winner.as_deref().unwrap_or("nobody"), e.may_accept)));
         }
-        self.put_in_election(room, &w, voice.as_ref(), &e.election, now_ms(), "acceptance", |pen, act| pe::acceptance(pen, act, &e.counted())).await?;
+        // From rc26 on an acceptance without the statement takes no duty seat (#1184).
+        let accept = |pen: &Pen, act: &ElectionAct<'_>| {
+            let d = pe::acceptance(pen, act, &e.counted())?;
+            super::moderators::states_adult(pen, &d, ACCEPTANCE).map_err(ciris_persist::federation::Error::InvalidArgument)
+        };
+        self.put_in_election(room, &w, voice.as_ref(), &e.election, now_ms(), "acceptance", accept).await?;
         Ok(self.moderators(room).await?.now.contains(w.iss()))
     }
 
