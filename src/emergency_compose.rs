@@ -21,8 +21,12 @@
 //! The path is under `/v1/self` because an embedded agent owns `/v1/emergency`
 //! (the node proxies that prefix to it, and refuses to start on a collision).
 //!
-//! A node claimed from another device holds no owner key and answers
-//! `community.author_signer_unavailable`; that owner signs on their device.
+//! **Any live key of the owner signs** (CIRISServer#1171): the person's first
+//! key where this is their first device, else the key of this device, once it
+//! is on the owner's list. `signer_key_id` names the key that signed, and the
+//! agent asks `ciris_server.owner_key` whose live key that is. A device that
+//! holds no live key of its owner (a server, a device that was taken off)
+//! answers `emergency.compose.no_owner_key`; that owner signs on their device.
 
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
@@ -55,7 +59,7 @@ pub struct Command {
     pub issued_at: String,
     /// Why.
     pub reason: String,
-    /// The signer's identity reference.
+    /// The key that signed, by its identity reference.
     pub signer_key_id: String,
     /// The agent it is for; `None` is whichever agent receives it.
     pub target_agent_id: Option<String>,
@@ -153,7 +157,7 @@ pub async fn compose(
         expires_at,
         issued_at: whole_seconds(now),
         reason: reason.to_owned(),
-        signer_key_id: pen.iss().to_owned(),
+        signer_key_id: pen.key_ref(),
         target_agent_id: target_agent_id.map(str::to_owned).filter(|s| !s.is_empty()),
     };
     let preimage = domain_preimage(SigningDomain::EmergencyShutdown, &cmd.signed_bytes());
@@ -195,6 +199,38 @@ async fn resume(st: State<ChatState>, headers: HeaderMap, body: Option<Json<Body
     route(RESUME, st, headers, body).await
 }
 
+/// The pen of a live key of the owner on this device ([`crate::communities::chat_pen_of`]:
+/// the person's own, else this device's), or the refusal in words about the stop.
+async fn live_pen(st: &ChatState, headers: &HeaderMap, owner: &crate::contacts_chat::Owner) -> Result<Writer, Response> {
+    let no_key = |why: String| {
+        tracing::warn!(%why, "the owner's stop or resume can't be signed on this device");
+        crate::auth::refusal::refuse(
+            StatusCode::FORBIDDEN,
+            "emergency.compose.no_owner_key",
+            "This device can't sign for its owner. Use one of your other devices.",
+        )
+    };
+    let pen = match crate::communities::person_pen(st, headers, owner).await {
+        Ok(w) => w,
+        Err(why) => match st.rooms.seated_device_pen(&owner.key_id).await {
+            Ok(Some(w)) => w,
+            Ok(None) => return Err(no_key(why)),
+            Err(e) => return Err(no_key(format!("{why}; this device's own key: {e:?}"))),
+        },
+    };
+    // The first key too: it may have been taken off the list from elsewhere.
+    match crate::own_devices::owner_key(&st.engine, &owner.key_id, &pen.key_ref()).await {
+        Ok(true) => Ok(pen),
+        Ok(false) => Err(no_key("the key here is not on the owner's list".into())),
+        Err(e) => Err(crate::auth::refusal::refuse_detail(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "emergency.compose.list_unreadable",
+            "This device couldn't read its owner's list of devices.",
+            e,
+        )),
+    }
+}
+
 async fn route(command_type: &'static str, State(st): State<ChatState>, headers: HeaderMap, Json(body): Json<Body>) -> Response {
     let owner = match crate::contacts_chat::require_owner(&st, &headers).await {
         Ok(o) => o,
@@ -209,7 +245,7 @@ async fn route(command_type: &'static str, State(st): State<ChatState>, headers:
             "Only the owner can stop or resume their AI assistant; a delegated session can't.",
         );
     }
-    let pen = match crate::communities::pen_of(&st, &headers, &owner).await {
+    let pen = match live_pen(&st, &headers, &owner).await {
         Ok(p) => p,
         Err(r) => return r,
     };
@@ -225,7 +261,7 @@ async fn route(command_type: &'static str, State(st): State<ChatState>, headers:
         .or_else(|| crate::node_key::actor_identity().map(str::to_owned));
     match compose(&pen, command_type, &body.reason, target.as_deref(), body.expires_at.as_deref(), chrono::Utc::now()).await {
         Ok(v) => {
-            tracing::warn!(signer = %pen.iss(), command_id = %v["command_id"], command_type, "an emergency command was composed and signed by the owner");
+            tracing::warn!(signer = %pen.key_ref(), command_id = %v["command_id"], command_type, "an emergency command was composed and signed by the owner");
             (StatusCode::OK, Json(v)).into_response()
         }
         Err((reason_id, msg)) => {

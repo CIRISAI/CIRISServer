@@ -286,6 +286,17 @@ pub(crate) async fn listed(engine: &Engine, person: &str) -> Result<Listed, Stri
     Ok(Listed { live, ended, rows })
 }
 
+/// Whether `key` is a live key of `owner` (CC 3.3.6.4, CIRISServer#1171): on
+/// their list now. A key that was taken off is none, their first one included;
+/// where this node holds no list of theirs at all, the first key stands alone.
+///
+/// # Errors
+/// The list could not be read. That is no "no": nothing was decided.
+pub(crate) async fn owner_key(engine: &Engine, owner: &str, key: &str) -> Result<bool, String> {
+    let list = listed(engine, owner).await?;
+    Ok(list.live.contains(key) || (list.rows.is_empty() && key == owner))
+}
+
 /// Read them. `this` is this node and its own device key; the person's first key
 /// where that is this device's.
 ///

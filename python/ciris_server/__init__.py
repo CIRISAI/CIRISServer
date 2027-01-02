@@ -17,6 +17,9 @@ submodule ``ciris_server._native`` (``[tool.maturin] module-name``). This
   a host's own installed files against its build's record, by the node's own
   code (CIRISServer#1091); returns the members of verify-status's ``manifest``
   with every reported path;
+* ``owner_key(identity_ref)``: whose key is this, and is it on the owner's list
+  now? ``{"owner", "live"}``; each device the owner added has a key of its own
+  there, and each counts (CIRISServer#1171);
 * ``agent_graph_changes(since=0)``: which nodes of the agent's graph another
   place it runs in changed, as JSON (CIRISAgent#840); the writes themselves are
   ``Engine.agent_graph_put_node`` and its siblings;
@@ -127,6 +130,7 @@ __all__ = [
     "verify_accord_holder_signature",
     "node_owner",
     "owner_standing",
+    "owner_key",
     "signer_standing",
     "canonical_servers",
     "check_build",

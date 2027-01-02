@@ -606,6 +606,13 @@ impl Writer {
         &self.pen.iss
     }
 
+    /// The identity reference of the key that signs: this device's own where
+    /// [`Self::iss`] is the person whose list it is on.
+    #[must_use]
+    pub fn key_ref(&self) -> String {
+        identity_ref(&self.pen.kid)
+    }
+
     /// Sign a draft into a statement.
     ///
     /// # Errors

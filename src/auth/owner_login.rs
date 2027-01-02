@@ -14,12 +14,15 @@
 //!    `expires_in`, `role`, `user_id`).
 //!
 //! The node checks, in order: the challenge is one it issued and still live
-//! (consumed here); `key_id` is this node's owner (`auth::ownership::node_owner`
-//! of the node's wire identity) — any other key, however valid, is
+//! (consumed here); `key_id` is a live key of this node's owner
+//! (`auth::ownership::node_owner` of the node's wire identity): their first key
+//! or that of a device they added (CIRISServer#1171). Any other key, however
+//! valid, and one that was taken off their list, is
 //! `auth.owner_login.not_the_owner`; the signature verifies under the composite
 //! key the held `key:record` of `key_id` carries; the owner's root account
-//! (`wa-root-<key_id>`, written at claim) exists and is active. Then a session
-//! for that account, `SYSTEM_ADMIN`, the standard lifetime.
+//! (`wa-root-<owner>`, written at claim) exists and is active. Then a session
+//! for that account, `SYSTEM_ADMIN`, the standard lifetime, and `signed_by`:
+//! the key that signed.
 //!
 //! CLI: `ciris-server login --home <owner home> --target-url <http://host:port>`.
 
@@ -124,6 +127,14 @@ struct LoginRequest {
     signature_base64: String,
 }
 
+/// The session, and which of the owner's keys signed for it.
+#[derive(Serialize)]
+struct OwnerSession {
+    #[serde(flatten)]
+    session: super::session::SessionGrant,
+    signed_by: String,
+}
+
 async fn login(State(st): State<OwnerLoginState>, body: axum::body::Bytes) -> Response {
     let req: LoginRequest = match serde_json::from_slice(&body) {
         Ok(r) => r,
@@ -144,11 +155,15 @@ async fn login(State(st): State<OwnerLoginState>, body: axum::body::Bytes) -> Re
         Ok(None) => return refuse(StatusCode::FORBIDDEN, "auth.owner_login.unowned", "This device has no owner yet."),
         Err(e) => return crate::auth::refusal::refuse_detail(StatusCode::SERVICE_UNAVAILABLE, "auth.owner_login.owner_unreadable", "This device couldn't read who owns it.", e),
     };
-    if owner != req.key_id {
-        tracing::info!(presented = %req.key_id, "owner login refused: not this node's owner");
-        return refuse(StatusCode::FORBIDDEN, "auth.owner_login.not_the_owner", "That key isn't this device's owner.");
+    match crate::own_devices::owner_key(&st.engine, &owner, &req.key_id).await {
+        Ok(true) => {}
+        Ok(false) => {
+            tracing::info!(presented = %req.key_id, "owner login refused: no live key of this node's owner");
+            return refuse(StatusCode::FORBIDDEN, "auth.owner_login.not_the_owner", "That key isn't this device's owner.");
+        }
+        Err(e) => return crate::auth::refusal::refuse_detail(StatusCode::SERVICE_UNAVAILABLE, "auth.owner_login.owner_unreadable", "This device couldn't read who owns it.", e),
     }
-    let held = match crate::held_key::held(st.engine.federation_directory().as_ref(), &owner).await {
+    let held = match crate::held_key::held(st.engine.federation_directory().as_ref(), &req.key_id).await {
         Ok(Some(h)) => h,
         Ok(None) => return refuse(StatusCode::CONFLICT, "auth.owner_login.no_key_record", "This device doesn't hold its owner's key yet."),
         Err(e) => return crate::auth::refusal::refuse_detail(StatusCode::SERVICE_UNAVAILABLE, "auth.owner_login.owner_unreadable", "This device couldn't read who owns it.", e),
@@ -156,6 +171,10 @@ async fn login(State(st): State<OwnerLoginState>, body: axum::body::Bytes) -> Re
     let Ok(pk) = ciris_crypto::composite::CompositePublicKey::from_halves(&held.ml_dsa_65, &held.ed25519) else {
         return refuse(StatusCode::CONFLICT, "auth.owner_login.no_key_record", "This device doesn't hold its owner's key yet.");
     };
+    // The name is the key's own thumbprint; a record that says otherwise is not that key's.
+    if ciris_verify_core::edition2::identity_ref(&ciris_verify_core::edition2::thumbprint(&pk)) != req.key_id {
+        return refuse(StatusCode::CONFLICT, "auth.owner_login.no_key_record", "This device doesn't hold its owner's key yet.");
+    }
     let Ok(sig) = base64::engine::general_purpose::STANDARD
         .decode(req.signature_base64.trim())
         .or_else(|_| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(req.signature_base64.trim()))
@@ -177,10 +196,13 @@ async fn login(State(st): State<OwnerLoginState>, body: axum::body::Bytes) -> Re
         }
         Err(e) => return crate::auth::refusal::refuse_detail(StatusCode::SERVICE_UNAVAILABLE, "auth.owner_login.store_unavailable", "This device couldn't read its owner's account.", e),
     }
-    tracing::info!(%wa_id, "owner login ok (key-signed challenge)");
+    tracing::info!(%wa_id, signed_by = %req.key_id, first_key = req.key_id == owner, "owner login ok (key-signed challenge)");
     (
         StatusCode::OK,
-        Json(super::session::SessionGrant::issue(&wa_id, &super::roles::UserRole::SystemAdmin)),
+        Json(OwnerSession {
+            session: super::session::SessionGrant::issue(&wa_id, &super::roles::UserRole::SystemAdmin),
+            signed_by: req.key_id,
+        }),
     )
         .into_response()
 }

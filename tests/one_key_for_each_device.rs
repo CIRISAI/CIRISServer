@@ -5,6 +5,7 @@
 //! | `a_new_home_speaks_with_the_first_key_alone` | the device a person begins with puts no second key on their list, and an invitation can still be sealed to it |
 //! | `an_earlier_home_gives_its_second_key_up` | a home from 0.7.13 with a phone beside it: the second key is off the list at once, on the phone too, and what contacts seal to stays the same |
 //! | `who_acts_for_a_person_follows_their_list` | an added device's key acts for its person, on both devices; one that was taken off does not; the app's list of devices says the same |
+//! | `every_live_key_of_the_owner_signs_in_and_stops` | CIRISServer#1171: an added device's key signs in to the computer and signs the owner's stop, each named by the key that signed; a key that was taken off, a stranger's and a false name are refused |
 //! | `with_four_keys_nothing_is_given_up` | there the two are not more than half, so neither decides anything alone and nothing is begun that would take a day |
 //!
 //! `cargo test --test one_key_for_each_device -- --nocapture --test-threads=1`
@@ -167,4 +168,80 @@ async fn who_acts_for_a_person_follows_their_list() {
     assert!(!keys(&v, false).contains(&second) && keys(&v, false).contains(&phone) && keys(&v, true).is_empty(), "{v}");
     let (_, v) = rooms_support::call(&app, "GET", &ask("&include_revoked=true"), Some(&a.token), None).await;
     assert_eq!(keys(&v, true), BTreeSet::from([second]), "{v}");
+}
+
+/// CIRISServer#1171. Until 0.7.13 the phone's sign-in was "not the owner" and its
+/// stop could not be signed at all.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_live_key_of_the_owner_signs_in_and_stops() {
+    use base64::Engine as _;
+    use ciris_persist::federation::edition2::composite_verify::now_ms;
+    use ciris_persist::federation::edition2::signing_domain::{verify_domain_composite_via_directory, SigningDomain};
+    use ciris_server::auth::owner_login;
+    use ciris_server::emergency_compose::{compose, Command, SHUTDOWN_NOW};
+    use ciris_server::rooms::Writer;
+    let b64 = |b: Vec<u8>| base64::engine::general_purpose::STANDARD.encode(b);
+    let _one = ONE_AT_A_TIME.lock().await;
+    let a = rooms_support::node("ada", 71, None).await;
+    let b = rooms_support::node_unclaimed("phone", 72, None).await;
+    let second = a.rooms.second_key_for_tests(&a.pen).await.expect("as 0.7.13 did");
+    let second_pen = a.rooms.seated_device_pen(&a.person).await.expect("read").expect("the second key is on the list");
+    assert_eq!(second_pen.key_ref(), second);
+    let phone = add(&a, &b).await;
+    carry(&a.engine, &b.engine).await;
+    let phone_pen = b.rooms.seated_device_pen(&a.person).await.expect("read").expect("the phone is on the list");
+    assert_eq!((phone_pen.iss(), phone_pen.key_ref()), (a.person.as_str(), phone.clone()), "it speaks for the person with its own key");
+    let stranger = Writer::of(rooms_support::signer_of(73, "someone")).await.expect("pen");
+
+    let app = owner_login::router(std::sync::Arc::clone(&a.engine))
+        .merge(ciris_server::auth::session::router(std::sync::Arc::clone(&a.engine)));
+    let sign_in = |pen: Writer, name: String| {
+        let app = app.clone();
+        async move {
+            let (_, ch) = rooms_support::call(&app, "POST", "/v1/auth/owner/challenge", None, None).await;
+            let (node, challenge) = (ch["node_key_id"].as_str().unwrap(), ch["challenge"].as_str().unwrap());
+            let sig = pen.signer().sign_composite(&owner_login::login_message(node, challenge)).await.expect("signed");
+            let body = serde_json::json!({"key_id": name, "challenge": challenge, "signature_base64": b64(sig)});
+            rooms_support::call(&app, "POST", "/v1/auth/owner/login", None, Some(body)).await
+        }
+    };
+    let refused = |r: &(axum::http::StatusCode, serde_json::Value)| (r.0.as_u16(), r.1["reason_id"].as_str().unwrap_or("").to_owned());
+
+    for (pen, key) in [(&a.pen, &a.person), (&second_pen, &second), (&phone_pen, &phone)] {
+        let (st, v) = sign_in(pen.clone(), key.clone()).await;
+        assert_eq!((st.as_u16(), v["signed_by"].as_str()), (200, Some(key.as_str())), "{v}");
+        assert_eq!(v["user_id"], format!("wa-root-{}", a.person), "{v}");
+        let (st, me) = rooms_support::call(&app, "GET", "/v1/auth/me", v["access_token"].as_str(), None).await;
+        assert_eq!(st.as_u16(), 200, "{me}");
+    }
+    let not_the_owner = (403, "auth.owner_login.not_the_owner".to_owned());
+    assert_eq!(refused(&sign_in(stranger.clone(), stranger.key_ref()).await), not_the_owner);
+    // The phone's name with a stranger's signature, and the person's with the phone's.
+    let bad = (401, "auth.owner_login.bad_signature".to_owned());
+    assert_eq!(refused(&sign_in(stranger.clone(), phone.clone()).await), bad);
+    assert_eq!(refused(&sign_in(phone_pen.clone(), a.person.clone()).await), bad);
+
+    // The stop from the phone: it names the phone's key, and the computer, where the agent is, can check it.
+    let v = compose(&phone_pen, SHUTDOWN_NOW, "a test", Some("agent-1"), None, chrono::Utc::now()).await.expect("composed");
+    assert_eq!(v["signer_key_id"], phone.as_str(), "{v}");
+    let text = |k: &str| v[k].as_str().unwrap().to_owned();
+    let order = Command {
+        command_id: text("command_id"),
+        command_type: text("command_type"),
+        expires_at: None,
+        issued_at: text("issued_at"),
+        reason: text("reason"),
+        signer_key_id: text("signer_key_id"),
+        target_agent_id: Some("agent-1".into()),
+    };
+    let sig = base64::engine::general_purpose::STANDARD.decode(text("signature")).unwrap();
+    let dir = a.engine.federation_directory();
+    verify_domain_composite_via_directory(dir.as_ref(), SigningDomain::EmergencyShutdown, &order.signed_bytes(), &phone, &sig, now_ms())
+        .await
+        .expect("the computer checks the phone's stop");
+
+    // A key that was taken off signs in no more; the others do.
+    assert_eq!(a.rooms.give_up_second_key(&a.pen).await.expect("given up"), SecondKey::GivenUp);
+    assert_eq!(refused(&sign_in(second_pen, second).await), not_the_owner);
+    assert_eq!(sign_in(phone_pen, phone).await.0.as_u16(), 200);
 }

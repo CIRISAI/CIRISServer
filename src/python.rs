@@ -387,6 +387,38 @@ fn node_owner(py: Python<'_>) -> PyResult<Option<String>> {
     })
 }
 
+/// `owner_key(identity_ref) -> {"owner", "live"}` — whose key is this
+/// (CIRISServer#1171)? `live` is true only when it is on the list of this
+/// node's owner now: their first key, or that of a device they added. A key
+/// that was taken off, a stranger's and another person's are false. `owner` is
+/// `None` on an unclaimed node. A list that could not be read raises: a check
+/// not made is never `live: False`. The signature itself is still the
+/// caller's to check, by the same `identity_ref`.
+#[pyfunction]
+fn owner_key(py: Python<'_>, identity_ref: &str) -> PyResult<Py<PyDict>> {
+    let engine = engine()?;
+    let id = identity_ref.to_owned();
+    let (owner, live) = block(py, async move {
+        let node = crate::node_key::this_node_id(&engine)
+            .await
+            .map_err(|e| PyRuntimeError::new_err(format!("owner_key: this node's key id: {e:#}")))?;
+        let owner = crate::auth::ownership::node_owner(&engine, &node)
+            .await
+            .map_err(|e| PyRuntimeError::new_err(format!("owner_key: {e}")))?;
+        let live = match &owner {
+            None => false,
+            Some(o) => crate::own_devices::owner_key(&engine, o, &id)
+                .await
+                .map_err(|e| PyRuntimeError::new_err(format!("owner_key: not judged: {e}")))?,
+        };
+        Ok::<_, PyErr>((owner, live))
+    })?;
+    let d = PyDict::new(py);
+    d.set_item("owner", owner)?;
+    d.set_item("live", live)?;
+    Ok(d.unbind())
+}
+
 async fn signer_standing_of(engine: &Engine, identity_ref: &str) -> PyResult<Option<&'static str>> {
     crate::auth::ownership::signer_refusal(engine, identity_ref)
         .await
@@ -1435,6 +1467,7 @@ fn _native(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(verify_accord_holder_signature, m)?)?;
     m.add_function(wrap_pyfunction!(node_owner, m)?)?;
     m.add_function(wrap_pyfunction!(owner_standing, m)?)?;
+    m.add_function(wrap_pyfunction!(owner_key, m)?)?;
     m.add_function(wrap_pyfunction!(signer_standing, m)?)?;
     m.add_function(wrap_pyfunction!(canonical_servers, m)?)?;
     m.add_function(wrap_pyfunction!(check_build, m)?)?;
