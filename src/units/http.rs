@@ -189,20 +189,25 @@ impl Client {
 /// them a model server with a certificate of one's own could not be asked, nor
 /// anybody at all from a network that opens what leaves it.
 fn own_authorities(file: Option<&std::ffi::OsStr>) -> Vec<reqwest::Certificate> {
+    const BEGIN: &str = "-----BEGIN CERTIFICATE-----";
     let Some(file) = file.filter(|f| !f.is_empty()) else { return Vec::new() };
-    let pem = std::fs::read(file).map_err(|e| e.to_string());
-    let read = pem.and_then(|pem| reqwest::Certificate::from_pem_bundle(&pem).map_err(|e| e.to_string()));
-    let mut all = read.unwrap_or_else(|why| {
-        tracing::warn!(why, "units: the certificates in SSL_CERT_FILE do not read, so only the public authorities are taken");
+    let pem = std::fs::read(file).unwrap_or_else(|why| {
+        tracing::warn!(%why, "units: SSL_CERT_FILE does not read, so only the public authorities are taken");
         Vec::new()
     });
-    // One that TLS has no form for would cost the client, and with it all the
-    // others. A system's file can hold such a one.
-    all.retain(|one| {
+    // Each by itself: a system's file can hold one that does not read, or that
+    // TLS has no form for, and together such a one would cost all the others.
+    let pem = String::from_utf8_lossy(&pem);
+    let each = pem.split(BEGIN).skip(1).map(|rest| {
+        let one = reqwest::Certificate::from_pem_bundle(format!("{BEGIN}{rest}").as_bytes()).ok()?.pop()?;
         let alone = reqwest::Client::builder().use_rustls_tls().tls_built_in_root_certs(false);
-        alone.add_root_certificate(one.clone()).build().is_ok()
+        alone.add_root_certificate(one.clone()).build().is_ok().then_some(one)
     });
-    all
+    let (taken, left): (Vec<_>, Vec<_>) = each.partition(Option::is_some);
+    if !left.is_empty() {
+        tracing::warn!(left_out = left.len(), "units: not every certificate in SSL_CERT_FILE reads");
+    }
+    taken.into_iter().flatten().collect()
 }
 
 async fn read(asked: reqwest::RequestBuilder, most: usize, silence: Duration) -> Result<Reply, NoReply> {
@@ -415,9 +420,14 @@ mod tests {
             std::fs::write(&file, text).expect("written");
             own_authorities(Some(file.as_os_str())).len()
         };
-        let (broken, all) = ("-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n", OWN.matches("BEGIN CERTIFICATE").count());
+        let all = OWN.matches("BEGIN CERTIFICATE").count();
         assert!(all > 1);
-        assert_eq!((held("own", OWN), held("both", &format!("{broken}{OWN}")), held("none", "no certificate")), (all, all, 0));
+        assert_eq!((held("own", OWN), held("none", "no certificate")), (all, 0));
+        // No certificate, no base64, no end.
+        for broken in ["AAAA\n-----END CERTIFICATE-----\n", "?\n-----END CERTIFICATE-----\n", "AAAA\n"] {
+            let broken = format!("-----BEGIN CERTIFICATE-----\n{broken}");
+            assert_eq!((held("before", &format!("{broken}{OWN}")), held("after", &format!("{OWN}{broken}"))), (all, all), "{broken}");
+        }
         assert_eq!((own_authorities(None).len(), own_authorities(Some(folder.join("gone").as_os_str())).len()), (0, 0));
         std::fs::remove_dir_all(&folder).expect("cleared");
     }
