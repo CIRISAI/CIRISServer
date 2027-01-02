@@ -495,6 +495,7 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
     // in the (cleared) store, and left out of the owner reading, before
     // anything below reads who owns this node.
     crate::owner_binding_ends::apply_at_start(&engine, &cfg.home).await;
+    crate::own_devices_again::spawn(Arc::clone(&engine), cfg.identity_dir.clone(), crate::user_seed_dir(&cfg));
 
     // ── CC 3.4.7.3: the node's identity must not be an ACTOR's ────────────────
     //

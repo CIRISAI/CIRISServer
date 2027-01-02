@@ -437,7 +437,7 @@ pub async fn sign_ends(engine: &Engine, owner_signer: &LocalSigner, node: &str) 
 ///
 /// What an end holds good of a key (`refs.trusted_through`) is left out: that is
 /// what the agent wrote, and the end stands without it.
-async fn past_of<D>(
+pub(crate) async fn past_of<D>(
     dir: &D,
     rows: impl IntoIterator<Item = ciris_persist::federation::edition2::names::RowId>,
     signers: impl IntoIterator<Item = String>,
@@ -608,6 +608,19 @@ pub fn load(home: &Path) -> std::io::Result<Vec<Ends>> {
     }
 }
 
+/// Put what [`past_of`] gave, twice: a row that waits on another finds it the second
+/// time. A further voice of a row already held goes in as a voice.
+pub(crate) async fn put_past(engine: &Engine, past: &[String]) {
+    let past: Vec<Vec<u8>> = past.iter().filter_map(|h| hex::decode(h).ok()).collect();
+    for _ in 0..2 {
+        for st in &past {
+            if engine.put_edition2_statement(st, None).await.is_err() {
+                let _ = engine.submit_voice(st).await;
+            }
+        }
+    }
+}
+
 /// Put the owner's key record, then each end, through the door. A row the
 /// door does not take yet (its binding or key not held) is put again later.
 /// Returns how many ends the door took.
@@ -617,17 +630,8 @@ pub async fn put_all(engine: &Engine, ends: &Ends) -> usize {
             tracing::debug!(error = %e, owner = %ends.owner, "owner binding ends: the owner's key record was not put");
         }
     }
-    // The bindings and the rows they name, before the ends (twice: a row
-    // that waits on another finds it the second time). A further voice of a
-    // row already held goes in as a voice.
-    let past: Vec<Vec<u8>> = ends.past.iter().filter_map(|h| hex::decode(h).ok()).collect();
-    for _ in 0..2 {
-        for st in &past {
-            if engine.put_edition2_statement(st, None).await.is_err() {
-                let _ = engine.submit_voice(st).await;
-            }
-        }
-    }
+    // The bindings and the rows they name, before the ends.
+    put_past(engine, &ends.past).await;
     let mut taken = 0usize;
     for st in ends.statement_bytes() {
         match engine.put_edition2_statement(&st, None).await {

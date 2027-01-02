@@ -312,6 +312,9 @@ pub mod emergency_compose;
 
 /// A block holds on every device of whoever made it (#1112).
 pub mod block_everywhere;
+
+/// After Start over a device finds its person's other devices again (#1161).
+mod own_devices_again;
 /// The owner's own devices (`FSD/ROSTER_AND_DRIVE_CRUD.md` §2): release a node
 /// from its owner (a signed `withdraws` of the owner-binding) and relabel a
 /// device key.

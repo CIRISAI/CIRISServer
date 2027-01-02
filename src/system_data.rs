@@ -945,6 +945,14 @@ async fn end_ownership_then_clear(
     if let Some(rooms) = &st.rooms {
         let _ = tokio::time::timeout(std::time::Duration::from_secs(3), rooms.stop_being_woken()).await;
     }
+    // While it is still theirs: what the same person needs to find their other
+    // devices, if they take this one back (#1161). Erase everything keeps no keys,
+    // so nobody could open it.
+    if kind != "wipe" {
+        if let Ok(node) = crate::node_key::this_node_id(&st.engine).await {
+            crate::own_devices_again::leave(&st.engine, &st.cfg.identity_dir, crate::user_seed_dir(&st.cfg), &node).await;
+        }
+    }
     let ownership = end_ownership_for_reset(&st.engine, &st.cfg, st.rooms.as_ref()).await;
     if let ResetOwnership::Failed(why) = &ownership {
         return Err(crate::auth::refusal::refuse_detail(
