@@ -270,7 +270,7 @@ struct Reader {
 /// to answer. `Err` where the rooms do not read now.
 async fn waits_for_word(st: &ChatState, owner: &Owner) -> Result<Vec<crate::rooms::to_sign::Waits>, crate::rooms::Refusal> {
     let mut out = st.rooms.waits_for_word(&owner.key_id).await?;
-    match crate::accord_waiting::waiting_for(&st.engine, Some(&owner.key_id), &std::collections::BTreeSet::new()).await {
+    match crate::accord_waiting::waiting_for(&st.engine, Some(&owner.key_id), &crate::accord_waiting::holder_keys_of(&owner.key_id)).await {
         Ok(rows) => out.extend(rows.iter().filter_map(|r| {
             Some(crate::rooms::to_sign::Waits { id: r["row"].as_str()?.to_owned(), what: r["kind"].as_str()?.to_owned(), room: None, item: None, until_ms: None })
         })),

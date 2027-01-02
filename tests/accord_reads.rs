@@ -572,6 +572,9 @@ mod genesis {
         }
         let (_, halted) = act(&node, InvokeKind::Constitutional, 1).await.expect("one holder halts");
         assert_eq!(halted["latched"], json!(true), "{halted}");
+        // Whoever signed here as a holder is told what waits on that key, and nobody else.
+        assert!(ciris_server::accord_waiting::holder_keys_of(OWNER).contains(&identity_ref_of(1)));
+        assert!(ciris_server::accord_waiting::holder_keys_of("somebody-else").is_empty());
 
         for (k, word) in [(LifecycleKind::Confirmed, "confirm"), (LifecycleKind::Active, "resume")] {
             // The first voice opens the row and changes nothing.

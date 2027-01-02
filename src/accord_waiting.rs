@@ -6,7 +6,9 @@
 //!   held row that waits on a person this read is asked for, naming the row
 //!   and who must act. The node's owner is always asked for; `keys` adds the
 //!   other keys the person holds (an accord holder's key, a pipeline key),
-//!   because a node cannot tell which accord key is on the person's token.
+//!   because a node cannot tell which accord key is on the person's token. A
+//!   holder who signed a drill or an answer here is known from then on
+//!   ([`holder_keys_of`]), and hears of a halt by themselves.
 //!   Accord rows are public (CC 3.3.4), so naming a key here reveals nothing;
 //!   the session is asked because the list is drawn as the person's own
 //!   ("Waiting for you", CSD-149 §2.5).
@@ -260,6 +262,22 @@ async fn grants_awaiting_acceptance(engine: &Engine, owner: &str) -> Result<Vec<
     Ok(out)
 }
 
+/// **The holder's keys `person` has signed with on this device.** An accord holder's key is
+/// not the person's own, and nothing on record says whose it is. Who ran a drill or answered
+/// a halt here holds that key, so what waits on it is told to them from then on.
+#[must_use]
+pub fn holder_keys_of(person: &str) -> BTreeSet<String> {
+    crate::own_facts::kept::here().get(crate::own_facts::kept::HOLDER_KEYS, person).unwrap_or_default()
+}
+
+/// `holder` signed here, over `person`'s own session.
+pub(crate) fn holds(person: &str, holder: &str) {
+    let mut all = holder_keys_of(person);
+    if all.len() < MAX_KEYS && all.insert(holder.to_owned()) {
+        crate::own_facts::kept::here().put(crate::own_facts::kept::HOLDER_KEYS, person, &all);
+    }
+}
+
 /// **Every row that waits on a key in `keys` or on `owner`**, each naming the
 /// row, the act it waits for and who may give it:
 ///
@@ -481,6 +499,7 @@ async fn waiting(State(st): State<St>, headers: HeaderMap, Query(q): Query<Waiti
     if keys.len() > MAX_KEYS {
         return refused(StatusCode::BAD_REQUEST, "accord.bad_request", format!("keys: at most {MAX_KEYS}"));
     }
+    keys.extend(holder_keys_of(&owner));
     match waiting_for(&st.engine, Some(owner.as_str()), &keys).await {
         Ok(w) => Json(json!({
             "answered": true,

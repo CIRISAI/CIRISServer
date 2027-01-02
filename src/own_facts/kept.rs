@@ -36,10 +36,13 @@ pub const PHONE: &str = "phone";
 pub const PROPOSAL: &str = "trust_root_proposal";
 /// A message a push spoke of and that is not here yet, by its room.
 pub const WAITING: &str = "waiting_message";
+/// The accord holder's keys a person signed with on this device, by the person
+/// ([`crate::accord_waiting::holder_keys_of`]).
+pub const HOLDER_KEYS: &str = "holder_keys";
 /// The key of a kind that has one fact.
 pub const ALL: &str = "all";
 
-const KINDS: [&str; 9] = [DEVICE_REMOVALS, BLOCK_COPIES, CONSENT_ASKED, CALLS_OVER, LAST_OWNERS, ARRIVALS, PHONE, PROPOSAL, WAITING];
+const KINDS: [&str; 10] = [HOLDER_KEYS, DEVICE_REMOVALS, BLOCK_COPIES, CONSENT_ASKED, CALLS_OVER, LAST_OWNERS, ARRIVALS, PHONE, PROPOSAL, WAITING];
 /// A write that failed is tried again after this.
 const AGAIN: Duration = Duration::from_secs(5);
 

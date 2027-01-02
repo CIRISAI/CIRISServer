@@ -456,6 +456,9 @@ pub async fn submit(engine: &Engine, act: impl Into<Act>, owner: &str, sub: Subm
             let name = act.name();
             let answer = crate::accord_halt_status::put_row(engine, &statement).await;
             let status = answer.status();
+            if status.is_success() {
+                crate::accord_waiting::holds(owner, &kept.holder);
+            }
             let bytes = axum::body::to_bytes(answer.into_body(), 1 << 20).await.unwrap_or_default();
             let mut v: Value = serde_json::from_slice(&bytes).unwrap_or_else(|_| json!({}));
             if let Some(o) = v.as_object_mut() {
