@@ -178,7 +178,7 @@ version = "1.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "40c48f72fd53cd289104fc64099abca73db4166ad86ea0b4341abe65af83dadc"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -189,7 +189,7 @@ checksum = "291e6a250ff86cd4a820112fb8898808a366d8f9f58ce16d1f538353ad55747d"
 dependencies = [
  "anstyle",
  "once_cell_polyfill",
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -614,6 +614,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "ceg-store"
+version = "0.0.0"
+source = "git+https://www.github.com/CIRISAI/CIRISPersist?rev=0ad3321f4410ee0ada1cb7561a8513dd59fc1dbc#0ad3321f4410ee0ada1cb7561a8513dd59fc1dbc"
+dependencies = [
+ "crc32fast",
+ "fs4",
+ "redb",
+]
+
+[[package]]
 name = "cesu8"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -753,8 +763,8 @@ dependencies = [
 
 [[package]]
 name = "ciris-crypto"
-version = "27.5.0"
-source = "git+https://github.com/emooreatx/CIRISEdge?rev=4c53faaea8e766ca9d20636b8112c0e54ba3e8d6#4c53faaea8e766ca9d20636b8112c0e54ba3e8d6"
+version = "27.6.0"
+source = "git+https://www.github.com/CIRISAI/CIRISVerify?tag=v27.6.0#b3156d23a8fa748b8f6fea1b0a93bcb8227d6f57"
 dependencies = [
  "aes-gcm 0.10.3",
  "chacha20poly1305 0.10.1",
@@ -783,7 +793,7 @@ dependencies = [
 [[package]]
 name = "ciris-edge"
 version = "47.11.2"
-source = "git+https://github.com/CIRISAI/CIRISEdge?rev=418311816baf5d1261833e9d81e2fe2e520f6dd9#418311816baf5d1261833e9d81e2fe2e520f6dd9"
+source = "git+https://github.com/CIRISAI/CIRISEdge?rev=0307acac12e1d7e24bb181b008cdbaebd996f853#0307acac12e1d7e24bb181b008cdbaebd996f853"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -824,8 +834,8 @@ source = "git+https://github.com/CIRISAI/CIRISKernel?tag=kernel-v0.18.0#39454774
 
 [[package]]
 name = "ciris-keyring"
-version = "27.4.1"
-source = "git+https://github.com/CIRISAI/CIRISVerify?tag=v27.4.1#6f30946882a14d326061d44d8bdebf8428284b21"
+version = "27.6.0"
+source = "git+https://www.github.com/CIRISAI/CIRISVerify?tag=v27.6.0#b3156d23a8fa748b8f6fea1b0a93bcb8227d6f57"
 dependencies = [
  "aes-gcm 0.10.3",
  "async-trait",
@@ -857,12 +867,13 @@ dependencies = [
  "tokio",
  "tracing",
  "winapi",
+ "zeroize",
 ]
 
 [[package]]
 name = "ciris-persist"
 version = "63.11.0"
-source = "git+https://www.github.com/CIRISAI/CIRISPersist?rev=6536d6dbebcc61f5b5dd308cd2bc0d2b2be147a4#6536d6dbebcc61f5b5dd308cd2bc0d2b2be147a4"
+source = "git+https://www.github.com/CIRISAI/CIRISPersist?rev=0ad3321f4410ee0ada1cb7561a8513dd59fc1dbc#0ad3321f4410ee0ada1cb7561a8513dd59fc1dbc"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -870,6 +881,7 @@ dependencies = [
  "candle-core",
  "candle-nn",
  "candle-transformers",
+ "ceg-store",
  "chrono",
  "ciris-crypto",
  "ciris-kernel",
@@ -967,8 +979,8 @@ dependencies = [
 
 [[package]]
 name = "ciris-verify-core"
-version = "27.4.1"
-source = "git+https://github.com/CIRISAI/CIRISVerify?tag=v27.4.1#6f30946882a14d326061d44d8bdebf8428284b21"
+version = "27.6.0"
+source = "git+https://www.github.com/CIRISAI/CIRISVerify?tag=v27.6.0#b3156d23a8fa748b8f6fea1b0a93bcb8227d6f57"
 dependencies = [
  "android_system_properties",
  "base64 0.21.7",
@@ -1010,8 +1022,8 @@ dependencies = [
 
 [[package]]
 name = "ciris-verify-ffi"
-version = "27.4.1"
-source = "git+https://github.com/CIRISAI/CIRISVerify?tag=v27.4.1#6f30946882a14d326061d44d8bdebf8428284b21"
+version = "27.6.0"
+source = "git+https://www.github.com/CIRISAI/CIRISVerify?tag=v27.6.0#b3156d23a8fa748b8f6fea1b0a93bcb8227d6f57"
 dependencies = [
  "aes-gcm 0.10.3",
  "android_logger",
@@ -1776,7 +1788,7 @@ dependencies = [
  "libc",
  "option-ext",
  "redox_users",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -1978,7 +1990,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -3236,7 +3248,7 @@ checksum = "3640c1c38b8e4e43584d8df18be5fc6b0aa314ce6ebf51b53313d4306cca8e46"
 dependencies = [
  "hermit-abi",
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -4318,7 +4330,7 @@ dependencies = [
  "mio",
  "nix 0.31.3",
  "serialport",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -4464,7 +4476,7 @@ version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -5424,7 +5436,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -5631,6 +5643,15 @@ name = "reborrow"
 version = "0.5.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "03251193000f4bd3b042892be858ee50e8b3719f2b08e5833ac4353724632430"
+
+[[package]]
+name = "redb"
+version = "4.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "096b1dd5ec053c9c2a5a26a93aafeadf73ebcb710ea54dc3151f17a8e20535ef"
+dependencies = [
+ "libc",
+]
 
 [[package]]
 name = "redox_syscall"
@@ -5908,7 +5929,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -6438,7 +6459,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c3d1e2c7f27f8d4cb10542a02c49005dbd6e93095799d6f3be745fae9f8fedd4"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -6656,7 +6677,7 @@ dependencies = [
  "getrandom 0.4.3",
  "once_cell",
  "rustix",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -7685,7 +7706,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -8287,3 +8308,8 @@ checksum = "27bc9d5b815bc103f142aa054f561d9187d191692ec7c2d1e2b4737f8dbd7296"
 dependencies = [
  "zune-core",
 ]
+
+[[patch.unused]]
+name = "ciris-host-abi"
+version = "27.6.0"
+source = "git+https://www.github.com/CIRISAI/CIRISVerify?tag=v27.6.0#b3156d23a8fa748b8f6fea1b0a93bcb8227d6f57"

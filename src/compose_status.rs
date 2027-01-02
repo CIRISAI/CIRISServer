@@ -65,6 +65,8 @@ struct State {
     /// slow step into a kind of slow (CIRISServer#549): expensive code, this
     /// process starving itself, or the host.
     detail: Vec<Mark>,
+    /// Why the store could not be moved and this start ended ([`crate::store_move`]).
+    store_refused: Option<serde_json::Value>,
 }
 
 #[derive(Clone, Copy)]
@@ -87,7 +89,24 @@ static STATE: Mutex<State> = Mutex::new(State {
     mark_thread_cpu: None,
     mark_process_cpu: None,
     detail: Vec::new(),
+    store_refused: None,
 });
+
+/// The move into Persist's own store, while one runs. Also before the first stamp: an
+/// app that opens the store itself does so before it starts the node.
+fn store_move() -> Option<serde_json::Value> {
+    #[cfg(feature = "ceg")]
+    return crate::store_move::under_way();
+    #[cfg(not(feature = "ceg"))]
+    None
+}
+
+/// This start ends because the store was not moved, for this reason.
+#[cfg(feature = "ceg")]
+pub(crate) fn store_refused(why: serde_json::Value) {
+    tracing::error!(%why, "the store was not moved; the older one is as it was");
+    STATE.lock().unwrap_or_else(|p| p.into_inner()).store_refused = Some(why);
+}
 
 /// Stamp entry into a named compose phase. Records the previous phase's elapsed
 /// time into the history and starts the clock on `name`. Called at each boot
@@ -101,6 +120,7 @@ pub fn phase(name: &'static str) {
         s.detail.clear();
         s.completed = false;
     }
+    s.store_refused = None;
     if let (Some(prev), Some(started)) = (s.current, s.started) {
         if s.history.len() < MAX_HISTORY {
             s.history.push((prev, started.elapsed().as_millis()));
@@ -227,8 +247,12 @@ pub fn complete() {
 ///
 /// `current` is `null` before the first stamp and after completion. `stuck`
 /// flips true once the phase exceeds the stuck threshold — on a compose hang,
-/// `current.phase` is the one-line RCA.
+/// `current.phase` is the one-line RCA. Never while the store is being moved: that
+/// takes its time, and `store_move` says how far it is (`{"step": "copying", "part":
+/// "statements", "done": 1200, "of": 90000}`, else `null`). `store_refused`: why this
+/// start ended without the move (`{"reason_id": "store_move.no_room", ...}`).
 pub fn snapshot_json() -> String {
+    let moving = store_move();
     let s = STATE.lock().unwrap_or_else(|p| p.into_inner());
     let current = match (s.current, s.started) {
         (Some(name), Some(started)) => {
@@ -236,7 +260,7 @@ pub fn snapshot_json() -> String {
             serde_json::json!({
                 "phase": name,
                 "elapsed_s": (elapsed * 10.0).round() / 10.0,
-                "stuck": elapsed as u64 >= STUCK_AFTER_SECS,
+                "stuck": moving.is_none() && elapsed as u64 >= STUCK_AFTER_SECS,
                 "stuck_warnings": s.stuck_warnings,
             })
         }
@@ -266,6 +290,8 @@ pub fn snapshot_json() -> String {
         "history": history,
         // Empty unless diagnostics are on — see `mark`.
         "detail": detail,
+        "store_move": moving,
+        "store_refused": s.store_refused,
     })
     .to_string()
 }
@@ -280,6 +306,10 @@ fn spawn_watchdog() {
         .name("compose-watchdog".into())
         .spawn(|| loop {
             std::thread::sleep(std::time::Duration::from_secs(WATCHDOG_TICK_SECS));
+            if let Some(at) = store_move() {
+                tracing::info!(%at, "the store is being moved; the start goes on after it");
+                continue;
+            }
             let mut s = STATE.lock().unwrap_or_else(|p| p.into_inner());
             if s.completed {
                 // Boot finished — park until a re-serve stamps a new phase.

@@ -323,7 +323,16 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
             e
         }
         None => {
-            let (e, half) = open_home_engine(&cfg, &signer, pqc).await?;
+            // For whoever started this node and waits on a port that answers nothing yet.
+            #[cfg(feature = "ceg")]
+            let mut told = crate::start_told::Told::begin(&cfg.data_dir, crate::store_move::under_way);
+            let opened = open_home_engine(&cfg, &signer, pqc).await;
+            #[cfg(feature = "ceg")]
+            if let Some(why) = opened.as_ref().err().and_then(crate::store_move::refused) {
+                told.refused(&why);
+                crate::compose_status::store_refused(why);
+            }
+            let (e, half) = opened?;
             pqc = half;
             e
         }
@@ -1878,6 +1887,8 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
     let (config_sd_tx, config_sd_rx) = watch::channel(false);
     // The node's own disk use against the space there is (CIRISServer#1025).
     crate::disk_watch::spawn(cfg.home.clone(), cfg.db_path(), Arc::clone(&engine), config_rx.clone(), config_sd_tx.subscribe());
+    #[cfg(feature = "ceg")]
+    crate::store_state::spawn(Arc::clone(&engine), config_sd_tx.subscribe());
     // The store's upkeep (persist 63.1 `maintain()`): every 15 minutes, once
     // when the disk reaches Low and hourly while it stays low. Not during a call.
     {

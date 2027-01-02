@@ -163,6 +163,18 @@ pub mod compose_policy;
 /// — the in-process channel that localizes an embedded-fold compose hang to a
 /// named phase. Read via the `ciris_server.compose_status()` PyO3 accessor.
 pub mod compose_status;
+
+/// How far a start that moves the store is, for whoever started the node.
+#[cfg(feature = "ceg")]
+pub mod start_told;
+
+/// The move into Persist's own store, as the app is told of it.
+#[cfg(feature = "ceg")]
+pub mod store_move;
+
+/// What is wrong with the store, in the node's health.
+#[cfg(feature = "ceg")]
+pub mod store_state;
 /// Zero-setup node configuration (Server 0.5 — conventions + CLI, NO env). Public
 /// so the binary's flag parser can read the baked-default constants
 /// ([`config::DEFAULT_CIRIS_HOME`] / [`config::DEFAULT_KEY_ID`]).

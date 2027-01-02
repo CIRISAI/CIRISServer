@@ -267,6 +267,10 @@ impl ServerConfig {
     /// persist 64 what it holds is moved into the folder beside it at the first
     /// start ([`store_folder`]), and the address stays.
     pub fn dsn(&self) -> String {
+        // Until Persist takes the old address for the new store too.
+        #[cfg(feature = "ceg")]
+        return format!("ceg://{}", store_folder(&self.db_path()).display());
+        #[cfg(not(feature = "ceg"))]
         format!("sqlite:///{}", self.db_path().display())
     }
 

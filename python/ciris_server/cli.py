@@ -104,8 +104,57 @@ def _read_api_url(port: int = 4243) -> str:
     return f"http://localhost:{port}"
 
 
+def _start_status(home: str, pid: int) -> dict:
+    """What the node says of its own start beside its store (``src/start_told.rs``):
+    ``store_move`` while an older store is being moved, ``store_refused`` after a start
+    that ended because it was not. Empty where it says nothing, or another node did.
+    """
+    import json
+
+    try:
+        with open(os.path.join(home, "data", "start-status.json"), encoding="utf-8") as f:
+            said = json.load(f)
+        if said.get("pid") != pid:
+            return {}
+        # Written anew each second; an older one is of a node that is gone.
+        if said.get("store_move") and time.time() - said["at_ms"] / 1000 > 15:
+            return {}
+        return said
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return {}
+
+
+def _move_line(at: dict) -> str:
+    """One line on where the move is: a percentage where it has numbers."""
+    step = {
+        "copying": "copying",
+        "checking": "checking the copy",
+        "reading_back": "checking the copy",
+        "emptying_the_old": "clearing the older data",
+    }.get(at.get("step", ""), "preparing")
+    done, of = at.get("done"), at.get("of")
+    share = f" {100 * done // of}%" if isinstance(done, int) and isinstance(of, int) and of > 0 else ""
+    return f"Updating your data, this happens once: {step}{share}"
+
+
+def _why_not_moved(why: dict) -> str:
+    """Why the node did not start, in words that say what helps."""
+    reason = why.get("reason_id", "")
+    need, free = why.get("need_bytes"), why.get("free_bytes")
+    if reason == "store_move.no_room":
+        more = ""
+        if isinstance(need, int) and isinstance(free, int) and need > free:
+            more = f" About {(need - free) // 1_000_000 + 1} MB more are needed."
+        return "There isn't enough free space to update your data." + more + " Nothing was changed. Make room, then start again."
+    return {
+        "store_move.in_use": "Another CIRIS is using this data. Close it, then start again.",
+        "store_move.key_store_silent": "This computer's key store doesn't answer. Unlock it or restart the computer, then start again.",
+        "store_move.start_again": "The update of your data was interrupted. Nothing is lost. Start again, and it goes on.",
+    }.get(reason, f"Your data couldn't be updated. It is as it was before. Please report this: {reason}")
+
+
 def _wait_for_node_health(
-    server_url: str, node_proc: "subprocess.Popen[bytes]", timeout: float = 60.0
+    server_url: str, node_proc: "subprocess.Popen[bytes]", timeout: float = 60.0, home: Optional[str] = None
 ) -> bool:
     """Poll ``GET {server_url}/health`` until the node answers 200 or it dies.
 
@@ -119,18 +168,32 @@ def _wait_for_node_health(
     no producer ever emitted — a mirrored vocabulary the node itself did not
     have; tests/launcher_readiness_is_the_contract.rs keeps it out). The body
     is read only for the log line.
+
+    The first start after an update may move the store, and nothing is served
+    until that is over. ``timeout`` counts from the last sign of such a move, so
+    a start that makes progress is waited for however long it takes.
     """
     import json
     import urllib.error
     import urllib.request
 
     health_url = f"{server_url}/health"
-    start = time.time()
+    start = quiet_since = time.time()
     attempt = 0
-    while time.time() - start < timeout:
+    told = ""
+    while time.time() - quiet_since < timeout:
         if node_proc.poll() is not None:
             return False
         attempt += 1
+        moving = _start_status(home, node_proc.pid).get("store_move") if home else None
+        if moving:
+            quiet_since = time.time()
+            line = _move_line(moving)
+            if line != told:
+                print(line, flush=True)
+                told = line
+            time.sleep(0.5)
+            continue
         try:
             with urllib.request.urlopen(health_url, timeout=3) as resp:
                 if resp.status == 200:
@@ -209,6 +272,10 @@ def _run_desktop_mode() -> None:
         print("=" * 60, file=sys.stderr)
         if exit_code != 0:
             print(f"Node exited with code: {exit_code}", file=sys.stderr)
+        refused = _start_status(home, node_proc.pid).get("store_refused")
+        if refused:
+            print("\n" + _why_not_moved(refused), file=sys.stderr)
+            sys.exit(exit_code if exit_code != 0 else 1)
         print("\nCommon causes:", file=sys.stderr)
         print(f"  - Port {port - 1}/{port} already in use by another process", file=sys.stderr)
         print("  - Missing data home / key material", file=sys.stderr)
@@ -217,10 +284,13 @@ def _run_desktop_mode() -> None:
 
     try:
         print("Waiting for node read API to be ready...")
-        if not _wait_for_node_health(server_url, node_proc, timeout=60.0):
+        if not _wait_for_node_health(server_url, node_proc, timeout=60.0, home=home):
             exit_code = node_proc.poll()
             if exit_code is not None:
                 print(f"ERROR: Node process exited with code {exit_code}", file=sys.stderr)
+                refused = _start_status(home, node_proc.pid).get("store_refused")
+                if refused:
+                    print(_why_not_moved(refused), file=sys.stderr)
                 sys.exit(exit_code if exit_code != 0 else 1)
             print("WARNING: Node not yet answering health checks; launching UI anyway.")
             print("         The desktop app will retry connecting.")

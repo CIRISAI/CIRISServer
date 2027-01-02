@@ -26,9 +26,9 @@ dry-run = ["ciris-verify-core/test-support"]
 pkcs11 = ["ciris-keyring/pkcs11", "dep:cryptoki"]
 
 [dependencies]
-ciris-verify-core = { git = "https://github.com/CIRISAI/CIRISVerify", tag = "v27.4.1", default-features = false, features = ["std", "pqc"] }
-ciris-crypto = { git = "https://github.com/CIRISAI/CIRISVerify", tag = "v27.4.1", default-features = false, features = ["std", "composite", "xwing", "random"] }
-ciris-keyring = { git = "https://github.com/CIRISAI/CIRISVerify", tag = "v27.4.1", default-features = false, features = ["software"] }
+ciris-verify-core = { git = "https://github.com/CIRISAI/CIRISVerify", tag = "v27.6.0", default-features = false, features = ["std", "pqc"] }
+ciris-crypto = { git = "https://github.com/CIRISAI/CIRISVerify", tag = "v27.6.0", default-features = false, features = ["std", "composite", "xwing", "random"] }
+ciris-keyring = { git = "https://github.com/CIRISAI/CIRISVerify", tag = "v27.6.0", default-features = false, features = ["software"] }
 # Edition-2 drafts and further voices (`sign-draft`, `voice-draft`): persist's
 # core only, no store backend. The same Persist and Verify tags as the server
 # (CIRISServer#1045: on 2026-12-20 the tool pinned persist v63.2.0 beside a
@@ -50,5 +50,9 @@ cryptoki = { version = "0.12", optional = true }
 tempfile = "3"
 # The rehearsal: a node on persist's test genesis admits what sign-draft signs.
 ciris-persist = { git = "https://github.com/CIRISAI/CIRISPersist", tag = "v63.11.0", default-features = false, features = ["sqlite", "test-anchor"] }
-ciris-keyring = { git = "https://github.com/CIRISAI/CIRISVerify", tag = "v27.4.1", default-features = false, features = ["software", "pqc-ml-dsa"] }
+ciris-keyring = { git = "https://github.com/CIRISAI/CIRISVerify", tag = "v27.6.0", default-features = false, features = ["software", "pqc-ml-dsa"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+
+# As the server's own Cargo.toml, on the refactor's branch only (CIRISServer#1180).
+[patch."https://github.com/CIRISAI/CIRISPersist"]
+ciris-persist = { git = "https://www.github.com/CIRISAI/CIRISPersist", rev = "0ad3321f4410ee0ada1cb7561a8513dd59fc1dbc" }
