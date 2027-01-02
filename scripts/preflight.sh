@@ -147,8 +147,13 @@ L3=( "clippy-test-anchor"  "cargo clippy --all-targets --features test-anchor --
 if [ "$FAST" = "0" ]; then
   # What ci.yml's test job runs since 0.6.12 (CIRISServer#997): the library's
   # unit tests and the named suites that pass against persist 62.
+  # The suites are read from ci.yml, so that the two lists are one.
+  SUITES=$(python3 tools/ci_suites.py) || exit 1
+  # The library needs about 10 GB to compile, and its tests the same again: one after the other, as in CI.
+  L3+=( "library"            "cargo build --features test-anchor --lib" \
+        "library-tests"      "cargo test --no-run --features test-anchor --lib" )
   L3+=( "named-suites" \
-        "cargo test --no-fail-fast --features test-anchor --lib --test oauth_surface_shapes --test claimed_node_restarts --test owner_is_the_identity --test registry_builds --test claim_keeps_one_first_key_record --test routes_897_v62 --test ceremony_pipeline --test ceremony_seat --test trust_root_shipped --test memory_timeline --test add_device_v62 --test self_manifest --test reset_ends_ownership --test accord_reads --test contact_acceptance_v077 --test leaving_never_fails --test peer_block_v62 --test peer_block_gate_v62 --test peer_block_held_invitation_v62 --test room_moderation_v62 --test key_open_totals --test key_open_delay --test mesh_stop_is_bounded --test claim_v62 --test folded_health --test login_identifier --test setup_first_run --test chat_pair_two_node_v62 --test rooms_private_two_node_v62 --test public_invite_on_a_second_device --test connect_requests_v077 --test lists_are_read_once --test accord_halt_status_v62 --test one_chat_v078" )
+        "cargo test --no-fail-fast --features test-anchor --lib $SUITES" )
   # The ceremony tool's own tests, in its own workspace (CIRISServer#1045).
   L3+=( "genesis-ceremony" \
         "cargo test --manifest-path tools/genesis-ceremony/Cargo.toml" )
@@ -187,7 +192,7 @@ L4=( "rustfmt"             "cargo fmt --all --check"
      "csd4-model"          "python3 -m pytest -q harness/csd4/test_model.py"
      "ceremony-pins"       "python3 tools/check_genesis_ceremony_pins.py"
      # The build registration tool and its workflow (CIRISServer#1091), as ci.yml runs them.
-     "register-builds"     "python3 -m pytest -q tests/python/test_register_builds.py tests/python/test_register_builds_keeps_the_key_apart.py"
+     "register-builds"     "python3 -m pytest -q tests/python/test_register_builds.py tests/python/test_register_builds_keeps_the_key_apart.py tests/python/test_desktop_start.py"
      "release-gates"       "CARGO_TARGET_DIR=target/pf-default cargo test --test release_gates -- --skip gate_no_substrate_rev_pin_at_release"
      # Red by design while a pin is a commit, not a tag: run on its own, as CI does.
      "release-no-rev-pin"  "CARGO_TARGET_DIR=target/pf-default cargo test --test release_gates gate_no_substrate_rev_pin_at_release"

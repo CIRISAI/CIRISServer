@@ -59,6 +59,7 @@ def pypi(monkeypatch):
             LINUX_WHL: wheel(LINUX),
             WINDOWS_WHL: wheel(WINDOWS),
             f"ciris_server-{V}-cp310-abi3-android_24_arm64_v8a.whl": wheel("wheel-aarch64-linux-android"),
+            f"ciris_server-{V}-cp310-abi3-ios_13_0_arm64_iphoneos.whl": wheel("wheel-aarch64-apple-ios"),
         }
         digests = {}
         made = []  # file-manifest calls
@@ -105,9 +106,10 @@ def kinds(index):
     return sorted((r["kind"], r["target"]) for r in index["records"])
 
 
-def test_stage_makes_both_records_per_server_wheel_and_none_for_a_phone(pypi, tmp_path):
+def test_stage_makes_both_records_per_server_wheel_the_librarys_for_android_and_none_for_an_iphone(pypi, tmp_path):
     index = rb.stage(V, tmp_path)
     assert kinds(index) == [
+        ("build_manifest", "android-arm64-v8a"),
         ("build_manifest", "x86_64-pc-windows-msvc"),
         ("build_manifest", "x86_64-unknown-linux-gnu"),
         ("file_manifest", WINDOWS),
@@ -145,7 +147,7 @@ def test_a_wheel_that_is_not_pypis_bytes_is_named_and_the_others_staged(pypi, tm
     index = rb.stage(V, tmp_path)
     [f] = index["failed"]
     assert f["wheel"] == LINUX_WHL and "PyPI says" in f["error"]
-    assert {r["target"] for r in index["records"]} == {WINDOWS, "x86_64-pc-windows-msvc"}
+    assert {r["target"] for r in index["records"]} == {WINDOWS, "x86_64-pc-windows-msvc", "android-arm64-v8a"}
 
 
 def test_a_library_that_names_no_target_is_named(pypi, tmp_path):

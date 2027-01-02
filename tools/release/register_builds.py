@@ -8,10 +8,10 @@ Two records per wheel, each a row signed by this repository's PIPELINE key:
 - the BINARY MANIFEST (`provenance:build_manifest:{triple}`, a `ciris-binary-manifest/1` blob made by
   `ciris-manifest-tool generate-blob` from the wheel's own `ciris_server/_native*` library, the final file after every
   post-link step): Verify 26.3.0 passes Level 1 from it. Its target is the name Verify's runtime looks itself up by
-  (`registry::current_target`: the Rust target triple; Android ABI names, not registered here).
+  (`registry::current_target`: the Rust target triple, and on Android the name of the ABI).
 
-One record of each kind per wheel: the files differ between platforms (Windows line endings, Linux's bundled
-libraries), and so does the library.
+One record of each kind per wheel (phones: see `stage`): the files differ between platforms (Windows line endings,
+Linux's bundled libraries), and so does the library.
 
 Two steps, run by `.github/workflows/register-builds.yml` in two jobs, so the key never sits beside code from a wheel:
 
@@ -23,8 +23,8 @@ wheel installs under its own top folders, whatever its name or extension (every 
 rewrites RECORD and adds files), reads the target the library names itself by (the framed
 `ciris-self-manifest-target=<target>;` literal, src/self_manifest.rs), and writes the `ciris-file-manifest/1` blob with
 `ciris-build-sign file-manifest`, and the binary blob of the library inside that same unpacked wheel (never one from a
-build folder). Phone wheels are left out: the stores repackage the app (a node there answers
-`not_checkable`). Nothing from a wheel is ever run.
+build folder). Of an Android wheel the library alone is staged: an app carries it unchanged, and its other files in
+another shape. An iOS wheel is left out: the store signs the library again. Nothing from a wheel is ever run.
 
 `register` without --send reads the nodes and prints what it would do: it signs nothing and posts nothing. With --send,
 every node is judged before any is written to:

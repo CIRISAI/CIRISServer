@@ -11,10 +11,11 @@ use crate::ladder::{
 };
 
 /// The substrate floor this cut ships on. Moving a release means moving these
-/// three deliberately, in one commit.
-pub const TARGET_VERIFY: &str = "v27.4.1";
+/// three deliberately, in one commit. While a branch adopts an unreleased part its
+/// target is a commit; `gate_no_substrate_rev_pin_at_release` keeps that off a tag.
+pub const TARGET_VERIFY: &str = "v27.6.0";
 pub const TARGET_PERSIST: &str = "v63.11.0";
-pub const TARGET_EDGE: &str = "v47.11.2";
+pub const TARGET_EDGE: &str = "e536867ef891510ad1deec1cb1e90f524f9c3b32"; // `next/48`
 
 /// Every substrate repo we pin by git tag, and the crate names that come out of
 /// it. All crates from one repo MUST carry ONE tag.
@@ -87,6 +88,13 @@ fn gate_substrate_pins_at_target() {
 /// FILE, and the two agree right up until a workspace member disagrees. Note
 /// that lens-core is the member CI compiles in a separate step for exactly this
 /// family of reason (CIRISServer#373) — nothing about it is incidental.
+///
+/// # A `[patch]`, and the lock
+///
+/// A branch may replace a part by an unreleased one in a `[patch]` table. What is
+/// replaced and what replaces it are then two pins and still one crate, so each
+/// group is held to one pin of its own. Whether the graph has the crate once is
+/// not read from the manifests at all: `Cargo.lock` says it.
 #[test]
 fn gate_substrate_pins_move_together() {
     let manifests = workspace_manifests();
@@ -119,30 +127,47 @@ fn gate_substrate_pins_move_together() {
         );
     }
 
+    let lock = std::fs::read_to_string(crate::ladder::repo().join("Cargo.lock")).expect("Cargo.lock must be readable");
     let mut split: Vec<String> = Vec::new();
     for (repo, crates) in REPOS {
         // (file, line, crate, tag) across EVERY manifest in the workspace — the
         // dependency graph is a workspace-wide fact, not a per-manifest one.
-        let mut seen: Vec<(String, usize, String, String)> = Vec::new();
+        // What a `[patch]` table puts in their place is a group of its own.
+        let mut asked: Vec<(String, usize, String, String)> = Vec::new();
+        let mut patched: Vec<(String, usize, String, String)> = Vec::new();
         for (path, toml) in &manifests {
+            let mut in_patch = false;
             for (n, line) in toml.lines().enumerate() {
+                if line.starts_with('[') {
+                    in_patch = line.starts_with("[patch.");
+                }
                 for c in *crates {
                     if let Some(tag) = tag_on_line(line, c) {
-                        seen.push((path.clone(), n + 1, (*c).to_string(), tag));
+                        let group = if in_patch { &mut patched } else { &mut asked };
+                        group.push((path.clone(), n + 1, (*c).to_string(), tag));
                     }
                 }
             }
         }
-        let Some((_, _, _, first)) = seen.first().cloned() else {
+        if asked.is_empty() {
             split.push(format!("  {repo}: no pinned crate found at all"));
             continue;
-        };
-        for (path, line_no, krate, tag) in &seen {
-            if *tag != first {
-                split.push(format!(
-                    "  {repo}: {krate} at {path}:{line_no} is {tag}, but the first {repo} pin \
-                     is {first}"
-                ));
+        }
+        for seen in [&asked, &patched] {
+            let Some((_, _, _, first)) = seen.first() else { continue };
+            for (path, line_no, krate, tag) in seen {
+                if tag != first {
+                    split.push(format!(
+                        "  {repo}: {krate} at {path}:{line_no} is {tag}, but the first {repo} pin \
+                         is {first}"
+                    ));
+                }
+            }
+        }
+        for c in *crates {
+            let times = lock.lines().filter(|l| *l == format!("name = \"{c}\"")).count();
+            if times != 1 {
+                split.push(format!("  {repo}: {c} is in Cargo.lock {times} times"));
             }
         }
     }
@@ -159,8 +184,7 @@ fn gate_substrate_pins_move_together() {
          \n\
          {}\n\
          \n\
-         Move every pin from one repo in ONE commit. There is no [patch] escape: cargo\n\
-         rejects any patch entry on the same canonical URL.\n",
+         Move every pin from one repo in ONE commit, those of a [patch] table too.\n",
         split.join("\n"),
     );
 }
