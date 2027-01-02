@@ -1997,15 +1997,17 @@ fn withdraw_effect() -> serde_json::Value {
 /// is 404 `community.not_a_member`.
 async fn pending_gate(st: &ChatState, headers: &HeaderMap, id: &str) -> Result<(Owner, Writer, RoomView), Response> {
     let (owner, pen) = writer(st, headers).await?;
+    // The app asks for the list every few seconds and a person presses "yes" on what it
+    // shows: neither waits for a mail pass. In a room of fourteen that was half a minute,
+    // and each ask ran one more (CIRISServer#1121).
+    read_mail_unless_busy(st, headers, &owner).await;
     if let Some(room) = one_chat_of(st, &owner, id).await?.and_then(|p| p.write_room().cloned()) {
-        read_mail(st, &owner, &pen).await;
         return Ok((owner, pen, room));
     }
     // A room left here voices nothing, even while its resignation is owed.
     if st.rooms.left_here(id, &owner.key_id).await {
         return Err(left_room(id));
     }
-    read_mail(st, &owner, &pen).await;
     let Some(room) = st.rooms.view(id).await.map_err(answer)? else {
         return Err(refuse(StatusCode::NOT_FOUND, "community.not_found", format!("no room {id:?} on this node")));
     };

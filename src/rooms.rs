@@ -1980,6 +1980,8 @@ pub struct RoomsHost {
     opened: Arc<opened::Opened>,
     /// The key each grant row brought that was installed here.
     grants_in: Arc<Mutex<BTreeMap<RowId, KeyName>>>,
+    /// Mail brought a row that may name a node this one needs a link to.
+    node_named: Arc<std::sync::atomic::AtomicBool>,
     /// Since when a look at the reach of every room key is owed
     /// ([`strangers::look`]).
     reach_owed: Arc<Mutex<Option<std::time::Instant>>>,
@@ -3626,6 +3628,7 @@ impl RoomsHost {
             content: Arc::default(),
             opened: Arc::default(),
             grants_in: Arc::default(),
+            node_named: Arc::default(),
             reach_owed: Arc::default(),
             installed: Arc::default(),
             device_placed: Arc::default(),
@@ -5307,21 +5310,15 @@ impl RoomsHost {
         // A grant is about the VOICE (`sub`); it concludes only where the
         // roster reads its `recipient_key` as a live key of that voice, and
         // only a grant to THIS key opens with this key's secret.
-        let _ = fam;
         let own = identity_ref(&w.pen.kid);
-        let ids: Vec<RowId> = ciris_persist::ask::key_grants::concluded_grants_to(dir.as_ref(), &w.iss().to_owned())
-            .await
-            .map_err(|e| store(format!("persist key_grants::concluded_grants_to: {e}")))?
-            .into_iter()
-            .filter(|(_, key)| *key == own)
-            .map(|(row, _)| row)
-            .collect();
-        let sk = voice.xwing().map_err(store)?;
-        // A grant that went in before is not decapsulated again while its key
-        // is still held (edge lets the oldest go past 256 a room).
+        // A grant that went in before is neither judged nor decapsulated again
+        // while its key is still held (edge lets the oldest go past 256 a room).
+        // To judge one reads the whole room: until 2027-01-02 every grant there
+        // ever was to this voice was judged after each new row (#1121).
         let held = self.keys_held(room).await;
         let went_in = self.grants_in.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
-        for id in ids {
+        let mut ids = Vec::new();
+        for id in rows::rows_about_in_family(dir.as_ref(), &fam, w.iss()).await.map_err(store)? {
             // Of this room: a key is held by the name it has in its room.
             if went_in.get(&id).is_some_and(|n| n.room.0 != room.group || held.contains(&(n.minter.clone(), n.epoch))) {
                 continue;
@@ -5332,10 +5329,25 @@ impl RoomsHost {
             let Ok(r) = rows::decode_statement(&st) else {
                 continue;
             };
-            let p = &r.payload;
-            if text_of(p, "community").as_deref() != Some(room.group.as_str()) {
+            // Of another room, or wrapped to another key of this voice.
+            if text_of(&r.payload, "community").as_deref() != Some(room.group.as_str()) || text_of(&r.payload, "recipient_key").as_deref() != Some(own.as_str()) {
                 continue;
             }
+            use ciris_persist::ask::key_grants as kg;
+            match kg::grant_reading(dir.as_ref(), &id).await {
+                Ok(kg::GrantReading::Concludes { key, by, .. }) if key == own => {
+                    ids.push((u8::from(!matches!(by, kg::ConcludedBy::Sealer)), id, r));
+                }
+                Err(e) if kg::is_storage_failure(&e) => return Err(store(format!("persist key_grants::grant_reading: {e}"))),
+                // One that waits is judged again once a row has come.
+                _ => {}
+            }
+        }
+        // As persist lists them: the minter's own first.
+        ids.sort_by_key(|(rank, id, _)| (*rank, *id));
+        let sk = voice.xwing().map_err(store)?;
+        for (_, id, r) in ids {
+            let p = &r.payload;
             let (Some(minter), Some(epoch), Some(wrapped)) = (
                 text_of(p, "minter"),
                 p.get_text("epoch").and_then(Value::as_u64),
@@ -7440,9 +7452,13 @@ impl RoomsHost {
         let t_mail = t0.elapsed();
         if read > 0 {
             // Rows that just arrived may carry a member's or a contact's
-            // route: the nodes this one needs are named to edge now.
-            let _ = self.want_needed_peers("mail_read").await;
-            pass_steps::mark("want_peers");
+            // route: the nodes this one needs are named to edge now. Only then:
+            // it looks up every device of every room, and while a room of
+            // fourteen took somebody in, that was half of each pass (#1121).
+            if self.node_named.swap(false, std::sync::atomic::Ordering::AcqRel) {
+                let _ = self.want_needed_peers("mail_read").await;
+                pass_steps::mark("want_peers");
+            }
             self.note_mutual_contacts(person.iss()).await;
             pass_steps::mark("mutual_contacts");
         }
@@ -7588,7 +7604,12 @@ impl RoomsHost {
                 "rooms: envelope read"
             );
             pass_steps::mark("open");
-            match text_of(&v, "t").as_deref() {
+            let kind = text_of(&v, "t");
+            // These two name a node only by a row that was not held (`admit_carried`).
+            if !matches!(kind.as_deref(), Some("rows" | "binding")) {
+                self.node_named.store(true, std::sync::atomic::Ordering::Release);
+            }
+            match kind.as_deref() {
                 Some("invite") => {
                     // One that could not be saved said so in the log; the
                     // rest of the mail is still read (0.7.7: it was lost).
@@ -7973,15 +7994,26 @@ impl RoomsHost {
         true
     }
 
+    /// Whether this very statement is held here, byte for byte. One that brings
+    /// words the held one lacks differs, and goes through the door.
+    async fn holds(&self, st: &[u8]) -> bool {
+        let Some(id) = ciris_persist::federation::edition2::receipts::statement_id_of(st) else { return false };
+        matches!(self.engine.federation_directory().edition2_statement(&id).await, Ok(Some(h)) if h == st)
+    }
+
     /// A carried row through the door; an answer that is not a row is noted.
     async fn admit_carried(&self, st: &[u8], what: &str) -> Option<RowId> {
         if st.is_empty() {
             return None;
         }
+        // Held already, byte for byte: nothing is judged again. Each member who
+        // says yes to somebody new sends what the others said too, so most of
+        // what comes in a room of many is here already (#1121).
+        let held = self.holds(st).await;
         // A carried `identity:occurrence` is put only when it could count
         // (CC 3.3.6: an occurrence is signed by a live roster key of the
         // identity it names, and carries the occurrence key's own statement).
-        if !self.carried_occurrence_ok(st, what).await {
+        if !held && !self.carried_occurrence_ok(st, what).await {
             return None;
         }
         // The occurrence key's own voice that came before the identity's
@@ -7990,17 +8022,25 @@ impl RoomsHost {
         let waiting = RowId::of_statement(st).and_then(|id| {
             deferred_voices().lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&id.0)
         });
-        match self.engine.put_edition2_statement(st, None).await {
-            Ok(out) => {
-                if !matches!(
-                    out,
-                    ciris_persist::federation::edition2::ingest::StatementOutcome::Row { .. }
-                        | ciris_persist::federation::edition2::ingest::StatementOutcome::KeyPlane { .. }
-                ) {
-                    self.note(format!("{what}: the door answered {out:?}"));
+        if held && waiting.is_none() {
+            return RowId::of_statement(st);
+        }
+        if !held {
+            match self.engine.put_edition2_statement(st, None).await {
+                Ok(out) => {
+                    if !matches!(
+                        out,
+                        ciris_persist::federation::edition2::ingest::StatementOutcome::Row { .. }
+                            | ciris_persist::federation::edition2::ingest::StatementOutcome::KeyPlane { .. }
+                    ) {
+                        self.note(format!("{what}: the door answered {out:?}"));
+                    }
+                    if may_name_a_node(st) {
+                        self.node_named.store(true, std::sync::atomic::Ordering::Release);
+                    }
                 }
+                Err(e) => self.note(format!("{what}: the door refused: {e}")),
             }
-            Err(e) => self.note(format!("{what}: the door refused: {e}")),
         }
         if let Some((dv, _)) = waiting {
             if let Err(e) = self.engine.put_edition2_statement(&dv, None).await {
@@ -8664,32 +8704,35 @@ impl RoomsHost {
             .await?
             .ok_or_else(|| write_failed("further_voice", "no statement of the row is held"))?;
         let d = pr::further_voice(&st, &w.pen).map_err(|e| write_failed("further_voice", e))?;
-        let (id, _) = self.sign_put(&w, &d, "further_voice").await?;
+        let (id, mine) = self.sign_put(&w, &d, "further_voice").await?;
         if id != *row {
             return Err(write_failed("further_voice", format!("the voice names {}, not {}", row_hex(&id), row_hex(row))));
         }
-        // Carry every held voice of the row to the other seated keys and to
-        // the key it names (replication does not carry a row whose `sub` is
-        // an unseated key; rev 14).
-        if room.private {
-            let mut to: Vec<String> = room.roster.iter().filter(|k| **k != w.iss()).cloned().collect();
-            if let Some(m) = &member {
-                if !to.contains(m) && m != w.iss() {
-                    to.push(m.clone());
-                }
-            }
-            let mut sts = self.voices_of_row(row).await?;
-            // This voice's own key record first: a node that never held it
-            // (the joiner's) cannot verify the voice without it.
-            if let Some(v) = &voice {
-                if let Ok(rec) = hex::decode(&v.record_statement) {
-                    sts.insert(0, rec);
-                }
-            }
-            self.carry_to(&room.group, &to, &sts).await;
-        }
         let still = self.pending_rows(&room.group).await?.into_iter().find(|q| q.row == *row);
         let concluded = still.is_none();
+        // Carry this voice to the other seated keys (replication does not carry
+        // a row whose `sub` is an unseated key; rev 14). Every other voice came
+        // to them from whoever gave it, so only the one that decides brings them
+        // all, for whoever missed one: with each bringing all before it, a room
+        // of n sent n³ statements for one new member (#1121). The key the row
+        // names has none of them, and is brought all there are.
+        if room.private {
+            let seated: Vec<String> = room.roster.iter().filter(|k| **k != w.iss() && Some(*k) != member.as_ref()).cloned().collect();
+            // This voice's own key record first: a node that never held it
+            // (the joiner's) cannot verify the voice without it.
+            let record = voice.as_ref().and_then(|v| hex::decode(&v.record_statement).ok());
+            let mut all: Vec<Vec<u8>> = record.iter().cloned().collect();
+            all.extend(self.voices_of_row(row).await?);
+            if concluded {
+                self.carry_to(&room.group, &seated, &all).await;
+            } else {
+                let this: Vec<Vec<u8>> = record.into_iter().chain([mine]).collect();
+                self.carry_to(&room.group, &seated, &this).await;
+            }
+            if let Some(m) = member.as_ref().filter(|m| **m != w.iss()) {
+                self.carry_to(&room.group, std::slice::from_ref(m), &all).await;
+            }
+        }
         self.note(format!(
             "further voice of {} on {} {} in {} put; {}",
             w.iss(),
@@ -9060,8 +9103,10 @@ impl RoomsHost {
         // The first pass too: what came in between the last pass before the stop and
         // this one (a phone that a push started has its message before this pass runs)
         // was read past until 2027-01-01, and went on being shown as waited for.
+        pass_steps::mark("admitted");
         if !first || had_place {
             self.on_admitted(&items).await?;
+            pass_steps::mark("admitted:acted_on");
         }
         if !first {
             // A seating, a later device's key or a roster change can arrive
@@ -9075,6 +9120,7 @@ impl RoomsHost {
             );
             if look {
                 self.reach_all().await;
+                pass_steps::mark("admitted:reach");
             }
         }
         if let Some(c) = cursor {
@@ -10695,6 +10741,13 @@ fn membership_end(r: &ciris_persist::federation::edition2::door::AdmittedRow) ->
         return None;
     }
     Some((text_of(&r.payload, "group")?, text_of(&r.payload, "member")?))
+}
+
+/// Whether a row that came may name a node, or say whose one is: any but a
+/// room's membership rows and its keys. A new member's node is named by the
+/// binding that comes with their key.
+fn may_name_a_node(st: &[u8]) -> bool {
+    rows::decode_statement(st).map_or(true, |r| !r.family.starts_with("membership:") && Some(r.family.as_str()) != family_of_dimension(KEY_GRANT_DIMENSION).as_deref())
 }
 
 async fn first_statement(engine: &Engine, id: &RowId) -> Result<Option<Vec<u8>>, Refusal> {
