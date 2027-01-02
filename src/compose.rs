@@ -1770,6 +1770,11 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
                 // The desktop app stops the node before it wipes the home
                 // (loopback, direct, never on a server; `local_shutdown`).
                 let r = r.merge(crate::local_shutdown::router());
+                // On a phone another app is a caller on this device too: ours proves
+                // itself (`crate::own_app`, #1185). The word is written before the port
+                // opens.
+                crate::own_app::install(&cfg.home, cfg.read_api_addr().port());
+                let r = r.merge(crate::own_app::router()).layer(axum::middleware::from_fn(crate::own_app::layer));
                 // 0.7.7: a small body is read before the route runs, or an answer
                 // can be lost with the connection (`crate::request_body`).
                 let r = r.layer(axum::middleware::from_fn(crate::request_body::layer));

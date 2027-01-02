@@ -40,8 +40,12 @@ use axum::{extract::Request, middleware::Next};
 /// passes a request on is a loopback peer too, so the peer alone does not say
 /// that the CALLER is here. A request that carries a forwarding header is
 /// never one of this device's own.
+///
+/// On a phone every other app is a loopback peer as well: once CIRIS's own app has shown
+/// that it can, a caller without the proof isn't this device's own either
+/// ([`crate::own_app`]).
 pub fn caller_is_loopback(ext: &axum::http::Extensions, headers: &axum::http::HeaderMap) -> bool {
-    crate::caller_address::is_own_device(headers, ext.get::<ConnectInfo<SocketAddr>>().map(|ci| ci.0.ip()))
+    !crate::own_app::lacks_proof(ext) && crate::caller_address::is_own_device(headers, ext.get::<ConnectInfo<SocketAddr>>().map(|ci| ci.0.ip()))
 }
 
 pub async fn require_loopback(req: Request, next: Next) -> Response {
@@ -51,6 +55,8 @@ pub async fn require_loopback(req: Request, next: Next) -> Response {
 
     if is_loopback {
         next.run(req).await
+    } else if crate::own_app::lacks_proof(req.extensions()) {
+        crate::own_app::refused()
     } else {
         super::refusal::refuse(
             StatusCode::FORBIDDEN,

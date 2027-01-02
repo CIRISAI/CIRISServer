@@ -728,6 +728,9 @@ pub async fn declared(engine: &Arc<Engine>) -> DeclaredConformance {
             ];
             // 0.7.4: the routes this node does not serve reach its folded
             // agent through it (`crate::proxy::BrainProxy`).
+            if crate::own_app::here().is_some() {
+                f.push(crate::own_app::FEATURE.to_owned());
+            }
             if crate::proxy::forwards_agent() {
                 f.push(crate::proxy::FEATURE_FORWARDS_AGENT.to_owned());
             }

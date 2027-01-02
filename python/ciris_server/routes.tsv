@@ -210,6 +210,7 @@ POST	/v1/notes
 DELETE	/v1/notes/{attestation_id}
 PUT	/v1/notes/{attestation_id}
 GET	/v1/operations
+POST	/v1/own-app/hello
 GET	/v1/revocation/{id}
 DELETE	/v1/self/add-device
 GET	/v1/self/add-device

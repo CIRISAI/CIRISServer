@@ -34,6 +34,7 @@ const OPEN: &[(&str, &[&str])] = &[
         ],
     ),
     ("closed for good once the node has its owner", &["POST /v1/setup/root"]),
+    ("gives a number and changes nothing; 404 where there is no proof (#1185)", &["POST /v1/own-app/hello"]),
     (
         "takes only what is signed already, whoever brings it, or drafts what a holder signs elsewhere",
         &[
@@ -184,5 +185,105 @@ async fn every_changing_route_refuses_a_stranger() {
     let r = http.get(format!("{base}/v1/auth/me")).bearer_auth(&owner).send().await.unwrap();
     assert_eq!(r.status().as_u16(), 200, "the owner's session has gone on");
     assert!(let_in.is_empty(), "{} let a stranger in:\n{}", let_in.len(), let_in.iter().map(|(k, v)| format!("{k}: {v}")).collect::<Vec<_>>().join("\n"));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// On a phone every other app is "on this device" too (CIRISServer#1185). Once CIRIS's
+/// own app has shown the proof, no other one sets the device up or stops the node.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn on_a_phone_another_app_is_a_stranger_too() {
+    use hmac::{Hmac, Mac};
+    use sha2::{Digest, Sha256};
+    let root = std::env::temp_dir().join(format!("ciris-own-app-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let home = root.join("node");
+    std::fs::create_dir_all(&home).unwrap();
+    let port = free_port_pair();
+    let base = format!("http://127.0.0.1:{}", port + 1);
+    let log = std::fs::File::create(root.join("node.log")).unwrap();
+    let node = Command::new(BIN)
+        .arg("--home")
+        .arg(&home)
+        .args(["--listen", &format!("127.0.0.1:{port}"), "--bootstrap", "none"])
+        .env("CIRIS_OWN_APP_PROOF", "1")
+        .env("CIRIS_DEVICE_CLASS", "phone")
+        .stdout(log.try_clone().unwrap())
+        .stderr(log)
+        .spawn()
+        .expect("spawn");
+    let mut node = Stop(node);
+    let http = reqwest::Client::builder().timeout(Duration::from_secs(20)).build().unwrap();
+    let t0 = Instant::now();
+    while !http.get(format!("{base}/health")).send().await.is_ok_and(|r| r.status().is_success()) {
+        assert!(t0.elapsed() < Duration::from_secs(180), "no /health");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    let said = http.get(format!("{base}/v1/federation/conformance")).send().await.unwrap().text().await.unwrap();
+    assert!(said.contains(ciris_server::own_app::FEATURE), "{said}");
+
+    let file = home.join(ciris_server::own_app::TOKEN_FILE);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+    let word = hex::decode(std::fs::read_to_string(&file).expect("the word is there before the port answers")).unwrap();
+    let mac = |fields: &[&str]| {
+        let mut m = Hmac::<Sha256>::new_from_slice(&word).unwrap();
+        for f in fields {
+            m.update(&u32::try_from(f.len()).unwrap().to_be_bytes());
+            m.update(f.as_bytes());
+        }
+        hex::encode(m.finalize().into_bytes())
+    };
+    let on = (port + 1).to_string();
+    let hello = async || {
+        let app = hex::encode(Sha256::digest(format!("{:?}", Instant::now())));
+        let v: serde_json::Value = http.post(format!("{base}{}", ciris_server::own_app::HELLO)).json(&serde_json::json!({ "app": app })).send().await.unwrap().json().await.unwrap();
+        let number = v["node"].as_str().expect("a number").to_owned();
+        assert_eq!(v["proof"].as_str(), Some(mac(&["ciris-own-app/1 node", &on, &app, &number]).as_str()), "the node has the word");
+        number
+    };
+    let proof = async |path: &str, body: &str| {
+        let n = hello().await;
+        let p = mac(&["ciris-own-app/1 app", &on, &n, "POST", path, &hex::encode(Sha256::digest(body))]);
+        format!("{n}.{p}")
+    };
+    let post = async |path: &str, header: Option<&str>| {
+        let mut r = http.post(format!("{base}{path}")).header("content-type", "application/json").body("{}");
+        if let Some(h) = header {
+            r = r.header(ciris_server::own_app::HEADER, h);
+        }
+        let r = r.send().await.unwrap();
+        (r.status().as_u16(), r.text().await.unwrap_or_default())
+    };
+
+    // Ours proves itself with a call that changes nothing; then the door is closed.
+    let here = "/v1/setup/reset-device-auth";
+    let first = proof(here, "{}").await;
+    let (st, why) = post(here, Some(&first)).await;
+    assert!(!why.contains("own_app."), "{st} {why}");
+    let (st, why) = post(here, Some(&first)).await;
+    assert!(st == 403 && why.contains("own_app.proof_missing"), "the same proof twice: {st} {why}");
+    let of_device: Vec<&str> = OPEN.iter().filter(|(why, _)| why.contains("only from the device itself")).flat_map(|(_, r)| r.iter().copied()).collect();
+    assert!(of_device.len() >= 5);
+    for r in of_device.iter().chain(&["POST /v1/system/local-shutdown", "POST /v1/setup/root"]) {
+        let (method, path) = r.split_once(' ').unwrap();
+        let r = http.request(method.parse().unwrap(), format!("{base}{path}")).header("content-type", "application/json").body("{}").send().await.unwrap();
+        let (st, why) = (r.status().as_u16(), r.text().await.unwrap_or_default());
+        assert!(st == 403 && why.contains("own_app.proof_missing"), "{method} {path} without the proof: {st} {why}");
+    }
+    assert!(http.get(format!("{base}/v1/setup/status")).send().await.unwrap().status().is_success(), "open to everybody");
+
+    // Ours stops it.
+    let stop = "/v1/system/local-shutdown";
+    let good = proof(stop, "{}").await;
+    let (st, why) = post(stop, Some(&good)).await;
+    assert_eq!(st, 202, "{why}");
+    let t0 = Instant::now();
+    while node.0.try_wait().unwrap().is_none() {
+        assert!(t0.elapsed() < Duration::from_secs(60), "it did not stop");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
     let _ = std::fs::remove_dir_all(&root);
 }

@@ -122,6 +122,8 @@ pub mod contact_trace;
 pub mod owner_requests;
 pub(crate) mod own_devices;
 pub mod own_facts;
+/// 0.7.14: the proof between CIRIS's app and its node on a phone (#1185).
+pub mod own_app;
 pub mod console_door;
 pub mod owner_binding_ends;
 pub mod owner_signer_capsule;
