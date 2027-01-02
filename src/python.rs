@@ -1383,6 +1383,68 @@ fn py_shutdown_node(py: Python<'_>, timeout_secs: f64) -> bool {
     py.detach(|| crate::node_control::shutdown_node_blocking(timeout))
 }
 
+/// The door to this node's adapters.
+fn units_door() -> PyResult<std::sync::Arc<crate::units::NodeDoor>> {
+    crate::units::current().ok_or_else(|| PyRuntimeError::new_err("no node is running in this process"))
+}
+
+fn as_json(v: &impl serde::Serialize) -> PyResult<String> {
+    serde_json::to_string(v).map_err(|e| PyRuntimeError::new_err(e.to_string()))
+}
+
+/// `{"<name>": …}` for what was answered, `{"refusal": …}` for a no.
+fn said<T: serde::Serialize>(name: &str, r: Result<T, ciris_units::Refusal>) -> PyResult<String> {
+    match r {
+        Ok(v) => as_json(&serde_json::json!({ name: v })),
+        Err(refusal) => as_json(&serde_json::json!({ "refusal": refusal })),
+    }
+}
+
+/// `units() -> str`: the adapters this node runs, as JSON: `{"units": [...]}`,
+/// each a `ciris_units::UnitInfo`, or `{"refusal": {...}}`.
+#[pyfunction]
+fn units(py: Python<'_>) -> PyResult<String> {
+    let door = units_door()?;
+    block(py, async move { said("units", ciris_units::Door::units(door.as_ref()).await) })
+}
+
+/// `unit_ask(ask) -> str`: have the node make one call to a service outside the
+/// mesh. `ask` is a `ciris_units::Ask` as JSON: the call, and who wants it made.
+/// Answers `{"answer": {...}}` or `{"refusal": {...}}`.
+///
+/// It returns when the call is over, so never call it on an event loop. To stop
+/// waiting does not stop the call: name the time it may take (`patience_ms`).
+#[pyfunction]
+fn unit_ask(py: Python<'_>, ask: &str) -> PyResult<String> {
+    // serde's words for what is wrong can hold what was said.
+    let ask = serde_json::from_str(ask).map_err(|e| PyValueError::new_err(format!("no call: line {}, column {}", e.line(), e.column())))?;
+    let door = units_door()?;
+    block(py, async move { said("answer", ciris_units::Door::ask(door.as_ref(), ask).await) })
+}
+
+/// `unit_keep(unit, name, setting, secret=None) -> str`: keep `setting` (JSON) as
+/// the setting `name` of the adapter `unit`, and `secret` beside it, sealed for
+/// the place the setting names. Left out, a secret that is kept stays. Only the
+/// owner decides this: the caller answers for it that they did. Answers
+/// `{"kept": null}` or `{"refusal": {...}}`.
+#[pyfunction]
+#[pyo3(signature = (unit, name, setting, secret=None))]
+fn unit_keep(py: Python<'_>, unit: &str, name: &str, setting: &str, secret: Option<String>) -> PyResult<String> {
+    let secret = secret.map(ciris_units::Zeroizing::new);
+    let setting = serde_json::from_str(setting).map_err(|_| PyValueError::new_err("the setting is no JSON"))?;
+    let door = units_door()?;
+    block(py, async move { said("kept", ciris_units::Door::keep(door.as_ref(), unit, name, setting, secret).await) })
+}
+
+/// `unit_forget(unit, name) -> str`: forget a setting and its secret. As
+/// `unit_keep`, the owner's to decide. Answers `{"forgotten": null}` or
+/// `{"refusal": {...}}`.
+#[pyfunction]
+fn unit_forget(py: Python<'_>, unit: &str, name: &str) -> PyResult<String> {
+    let door = units_door()?;
+    block(py, async move { said("forgotten", ciris_units::Door::forget(door.as_ref(), unit, name).await) })
+}
+
 /// The compiled extension, `ciris_server._native` (pyproject `module-name`);
 /// `python/ciris_server/__init__.py` re-exports it.
 #[pymodule]
@@ -1452,6 +1514,10 @@ fn _native(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(agent_graph_changes, m)?)?;
     m.add_function(wrap_pyfunction!(agent_who_decides, m)?)?;
     m.add_function(wrap_pyfunction!(agent_has_decided, m)?)?;
+    m.add_function(wrap_pyfunction!(units, m)?)?;
+    m.add_function(wrap_pyfunction!(unit_ask, m)?)?;
+    m.add_function(wrap_pyfunction!(unit_keep, m)?)?;
+    m.add_function(wrap_pyfunction!(unit_forget, m)?)?;
     #[cfg(feature = "test-anchor")]
     m.add_function(wrap_pyfunction!(py_test_claim, m)?)?;
     // Whether this build carries the test-only surface (a release wheel: False).

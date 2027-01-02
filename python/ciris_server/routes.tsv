@@ -300,6 +300,10 @@ GET	/v1/trust-root/statements
 GET	/v1/trust-root/transit-row
 DELETE	/v1/trust-root/{root_key_id}
 POST	/v1/trust-root/{root_key_id}/accept
+GET	/v1/units
+POST	/v1/units/ask
+DELETE	/v1/units/{unit}/settings/{name}
+PUT	/v1/units/{unit}/settings/{name}
 GET	/v1/verify/binary-manifest/{version}
 GET	/v1/verify/function-manifest/{version}/{target}
 GET	/v1/verify/function-manifests/{version}

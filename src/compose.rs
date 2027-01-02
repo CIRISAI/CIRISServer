@@ -466,10 +466,14 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
     // ── The ADAPTER SEAM's shared-core handle (mirror of the agent adapter's
     //    `runtime`). Built ONCE the Engine exists; captured by clone into both
     //    the read-API router closure (adapter.routers) and the lifecycle task. ─
+    // The adapters this node runs, and the door to them. It reads nothing until
+    // it is asked, so it can stand before the node has a key of its own.
+    let units = crate::units::NodeDoor::open(Arc::clone(&engine), &cfg.data_dir)?;
     let adapter_ctx = AdapterContext {
         engine: Arc::clone(&engine),
         key_id: cfg.key_id.clone(),
         cfg: cfg.clone(),
+        units: units.clone(),
     };
 
     crate::compose_status::phase("self_register_key");
@@ -1213,6 +1217,7 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
     // CIRISServer#1091: the node's check of its own files against its
     // registered build, shown on verify-status (spawned below, supervised).
     let self_check = crate::self_manifest::SelfCheck::for_this_build(Arc::clone(&engine));
+    units.built_as(Arc::clone(&self_check));
     let read = {
         // 0.6 rev 16: sessions survive a restart (sealed session store).
         crate::auth::session::load_persistent_sessions(&engine, &cfg.data_dir).await;
@@ -1719,6 +1724,9 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
                     // Data page: owner-gated data wipe (reset-account = data-only;
                     // wipe-signing-key = data+keys) + GET /v1/my-data/lens-identifier.
                     .merge(crate::system_data::router(Arc::clone(&engine), cfg.clone(), brain_door.is_some(), Some(add_device_rooms.clone())))
+                    // The adapters this node runs, for the owner: what there
+                    // is, what is set for each, and a call of their own.
+                    .merge(crate::units::router(Arc::clone(&units)))
                     // Memory READS (0.6 rev 21, CIRISServer#916): GET on the node
                     // over persist 62's graph reads; writes go to the folded
                     // brain (its upstream, CIRISServer#917, or its router in

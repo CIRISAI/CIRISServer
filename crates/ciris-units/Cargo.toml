@@ -22,3 +22,5 @@ serde = { version = "1", features = ["derive"] }
 # the text it was written in has to survive the parser.
 serde_json = { version = "1", features = ["arbitrary_precision"] }
 sha2 = "0.10"
+# A secret on its way to the node is wiped from memory when it is dropped.
+zeroize = "1"

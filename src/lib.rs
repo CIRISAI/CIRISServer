@@ -450,6 +450,9 @@ pub mod trust_root_shipped;
 pub mod scorer;
 pub mod traces;
 pub mod canonical_reads;
+/// The adapters this node runs to ask services outside the mesh, and the one
+/// door to them (CC 3.1.9.4).
+pub mod units;
 /// The wire vocabularies, served to the operator UI so no picker ever
 /// hardcodes a member (CIRISPersist#625).
 pub mod vocabulary_surface;

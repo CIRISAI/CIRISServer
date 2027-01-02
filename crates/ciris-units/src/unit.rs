@@ -58,6 +58,23 @@ pub struct UnitInfo {
     pub on: bool,
     /// The tools it offers.
     pub tools: Vec<ToolInfo>,
+    /// What the owner has set for it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub settings: Vec<Setting>,
+}
+
+/// Something the owner has set for an adapter: one of their models, their own
+/// search service.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Setting {
+    /// Its name.
+    pub name: String,
+    /// What was set.
+    pub value: Value,
+    /// The one place the secret kept with it may go (scheme, host and port),
+    /// where there is a secret. Its value is never told.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret_for: Option<String>,
 }
 
 /// A tool, as whoever chooses among them reads it.

@@ -136,9 +136,14 @@ fn no_data_door_reads_the_latch() {
                 if !line.contains("halt_gate::") {
                     continue;
                 }
-                let allowed = rel == "src/compose.rs"
-                    && (line.contains("halt_gate::install(")
-                        || line.contains("halt_gate::is_installed()"));
+                // The node reads it before a unit it runs sends anything out
+                // (CC 2.7.11): an act, and no data door.
+                let before_a_unit_acts =
+                    rel == "src/accord_halt_status.rs" && line.contains("halt_gate::in_effect()");
+                let allowed = before_a_unit_acts
+                    || rel == "src/compose.rs"
+                        && (line.contains("halt_gate::install(")
+                            || line.contains("halt_gate::is_installed()"));
                 if !allowed {
                     offenders.push(format!("{rel}:{}: {}", i + 1, line.trim()));
                 }

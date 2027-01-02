@@ -22,6 +22,8 @@
 //! Plain data and one trait. No node is in this crate, so a brain can be built
 //! and tested against a stand-in.
 
+use serde_json::Value;
+
 mod answer;
 mod call;
 mod model;
@@ -29,8 +31,11 @@ mod unit;
 
 pub use answer::{reason, Answer, BytesOf, Capture, Kind, Refusal, Row, Status, Unsigned, Whose};
 pub use call::{manifest, Ask, Asker, Call, Digest, Purpose, Unrepresentable, CALL_ARGUMENT_UNREPRESENTABLE, TOOL};
-pub use model::{form_in_words, Content, Form, Message, ModelAnswer, ModelAsk, Part, Role, Sent, Usage, MODEL_TOOL};
-pub use unit::{Capability, ToolInfo, UnitInfo};
+pub use model::{
+    form_in_words, Content, Form, Message, ModelAnswer, ModelAsk, ObjectBy, OwnersModel, Part, Role, Sent, Speaks, Usage, MODEL_TOOL,
+};
+pub use unit::{Capability, Setting, ToolInfo, UnitInfo};
+pub use zeroize::Zeroizing;
 
 /// The node's door for calls to services outside the mesh.
 #[async_trait::async_trait]
@@ -39,20 +44,32 @@ pub trait Door: Send + Sync {
     /// the ask names is over, or at once with a refusal.
     async fn ask(&self, ask: Ask) -> Result<Answer, Refusal>;
 
-    /// The adapters this node runs, and the tools they offer.
-    async fn units(&self) -> Vec<UnitInfo>;
+    /// The adapters this node runs, the tools they offer and what the owner has
+    /// set for them.
+    async fn units(&self) -> Result<Vec<UnitInfo>, Refusal>;
+
+    /// Keep `value` as the setting `name` of the adapter `unit`, and `secret`
+    /// beside it, sealed for the place the setting names and for no other. Left
+    /// out, a secret that is kept stays, for the place it was given for.
+    ///
+    /// Only the owner decides this. Whoever calls it answers for it that they
+    /// did.
+    async fn keep(&self, unit: &str, name: &str, value: Value, secret: Option<Zeroizing<String>>) -> Result<(), Refusal>;
+
+    /// Forget the setting `name` of `unit`, and its secret. As [`Self::keep`],
+    /// the owner's to decide.
+    async fn forget(&self, unit: &str, name: &str) -> Result<(), Refusal>;
 
     /// Ask a model ([`MODEL_TOOL`]) and read its answer.
     async fn model(&self, ask: &ModelAsk, asker: Asker, patience_ms: u64) -> Result<(ModelAnswer, Vec<Capture>), Refusal> {
         let answer = self.ask(Ask { call: ask.call(), asker, patience_ms: Some(patience_ms) }).await?;
-        let said = serde_json::from_value(answer.said).map_err(|e| Refusal {
-            whose: Whose::Service,
-            reason: "units.model_answer_unreadable".to_owned(),
-            text: "The model's answer could not be read.".to_owned(),
-            detail: Some(e.to_string()),
-            retry_after_ms: None,
-            captures: answer.captures.clone(),
-        })?;
-        Ok((said, answer.captures))
+        match serde_json::from_value(answer.said) {
+            Ok(said) => Ok((said, answer.captures)),
+            // The node and the caller were built from different versions of this.
+            Err(e) => Err(Refusal {
+                captures: answer.captures,
+                ..Refusal::new(Whose::Node, "units.answer_unreadable", "The node's answer could not be read.").detail(e.to_string())
+            }),
+        }
     }
 }

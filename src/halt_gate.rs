@@ -2,10 +2,13 @@
 //! CIRISConstitution#146, rc7; `FSD/CONSTITUTIONAL_HALT.md` §3–4).
 //!
 //! One predicate, [`in_effect`], read from the latch ([`crate::accord_halt`])
-//! on every call with the fuse computed for THIS instant. It has exactly ONE
-//! reader: the agent's act gate, which reads `GET /v1/accord/halt-status`
-//! before every effectful act (CC 1.13.6; the served read is this predicate
-//! plus the record, computed in `crate::accord::halt_status`).
+//! on every call with the fuse computed for THIS instant. It has two readers,
+//! and both stand before an act: the agent's act gate, which reads
+//! `GET /v1/accord/halt-status` before every effectful act (CC 1.13.6; the
+//! served read is this predicate plus the record, computed in
+//! `crate::accord::halt_status`), and the node before a unit it runs sends
+//! anything out (CC 2.7.11, CC 4.2.1.1; `crate::accord_halt_status::stands`,
+//! which reads the held row as well).
 //!
 //! No data door reads it. A halt is an AGENT PAUSE with zero data disruption
 //! by construction: trace ingest, local capture, relay replication, files,

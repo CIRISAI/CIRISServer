@@ -149,6 +149,64 @@ pub fn form_in_words(schema: &str) -> String {
     )
 }
 
+/// One of the owner's models: the value of a setting of the adapter `model`,
+/// whose name is the owner's name for it. Its key is kept beside it, sealed, and
+/// never stands in here.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OwnersModel {
+    /// Where it is asked: the base address its service publishes, such as
+    /// `https://api.openai.com/v1`.
+    pub address: String,
+    /// The service's own name for the model.
+    pub model: String,
+    /// What its requests and answers look like.
+    #[serde(default)]
+    pub speaks: Speaks,
+    /// How it is asked for an object.
+    #[serde(default)]
+    pub object_by: ObjectBy,
+    /// What it is told besides, in its service's own members. They go over what
+    /// the node knows of the service.
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    pub more: Map<String, Value>,
+    /// Which is asked first where several can answer: the lowest.
+    #[serde(default)]
+    pub rank: i64,
+    /// Whether it wants a key. One on a machine of the owner's may want none.
+    #[serde(default = "yes")]
+    pub wants_key: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+
+/// The form a service speaks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Speaks {
+    /// `POST {address}/chat/completions`, which most services and every server
+    /// of one's own take.
+    #[default]
+    Openai,
+    /// `POST {address}/messages`, which Claude takes.
+    Anthropic,
+}
+
+/// How a service that speaks OpenAI's form is asked for an object. Claude is
+/// asked in the way the model takes, whatever this says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ObjectBy {
+    /// In words, and with `response_format`.
+    #[default]
+    Json,
+    /// In words alone, for a service that does not know `response_format`.
+    Words,
+    /// As the arguments of a function the model must call.
+    Function,
+}
+
 /// What a model said.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ModelAnswer {
@@ -245,6 +303,14 @@ mod tests {
         assert_eq!(back, warm);
         let plain: ModelAsk = serde_json::from_value(json!({ "messages": [], "most_tokens": 1, "temperature": 0 })).expect("an ask");
         assert_eq!((plain.form, plain.model), (Form::Text, None));
+    }
+
+    #[test]
+    fn a_model_is_an_address_and_a_name_and_the_rest_is_usual() {
+        let m: OwnersModel = serde_json::from_value(json!({ "address": "https://api.example.com/v1", "model": "m-1" })).expect("a model");
+        assert_eq!((m.speaks, m.object_by, m.rank, m.wants_key), (Speaks::Openai, ObjectBy::Json, 0, true));
+        let back: OwnersModel = serde_json::from_value(serde_json::to_value(&m).unwrap()).expect("a model");
+        assert_eq!(back, m);
     }
 
     #[test]

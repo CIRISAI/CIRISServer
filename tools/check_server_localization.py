@@ -632,12 +632,34 @@ def check_json_validity(bundle: Path) -> Result:
     return msgs, len(files)
 
 
+# **AN ID THAT STANDS IN A CONSTANT.** What an adapter of the node refuses with
+# is named once (`ciris_units::reason`), because an asker branches on it, and the
+# patterns above read literals. So the constants of the two places that hold
+# them are followed: any mention in the adapters' own code is an emission.
+_UNIT_SOURCES = (Path("crates/ciris-units/src"), Path("src/units"))
+_NAMED_ID = re.compile(r'const ([A-Z][A-Z0-9_]*): &str = "([a-z][a-z0-9_]*(?:\.[a-z0-9_]+)+)";')
+
+
+def _unit_ids(root: Path) -> Dict[str, Path]:
+    """Map each id the node's adapters refuse with -> where it is named or used."""
+    files = [f for d in _UNIT_SOURCES for f in sorted((root / d).rglob("*.rs"))]
+    texts = {f.relative_to(root): _without_test_modules(f.read_text(encoding="utf-8")) for f in files}
+    named = {n: i for t in texts.values() for n, i in _NAMED_ID.findall(t) if i.startswith("units.")}
+    ids: Dict[str, Path] = {}
+    for f, text in texts.items():
+        used = {named[w] for w in re.findall(r"\b[A-Z][A-Z0-9_]*\b", _NAMED_ID.sub("", text)) if w in named}
+        for i in sorted(used | {i for i in _DOTTED_ID.findall(text) if i.startswith("units.") and i not in named.values()}):
+            ids.setdefault(i, f)
+    return ids
+
+
 def server_message_ids(root: Path) -> Dict[str, Path]:
     """Map each server-emitted message id -> first Rust emission site."""
     ids: Dict[str, Path] = {}
     src = root / SERVER_SRC
     if not src.exists():
         return ids
+    ids.update(_unit_ids(root))
     for rs in sorted(src.rglob("*.rs")):
         text = _without_test_modules(rs.read_text(encoding="utf-8"))
         for m in _SERVER_MSG.finditer(text):
@@ -733,6 +755,35 @@ def _server_message_texts_all(root: Path) -> Dict[str, List[str]]:
 # `src/operator_surface.rs`, on a surface that advertises `source_locale` and
 # could not honour it.
 KNOWN_UNLOCALIZED: Tuple[str, ...] = (
+    # QUEUED with the adapters a node runs (`/v1/units`): why a service outside
+    # was not asked, or did not answer. No client has a screen for them yet; an
+    # agent reads the ids.
+    "units.address_not_allowed",
+    "units.answer_unreadable",
+    "units.arguments_unreadable",
+    "units.fault",
+    "units.filtered",
+    "units.halt_unknown",
+    "units.in_flight_budget",
+    "units.key_for_another_place",
+    "units.key_missing",
+    "units.key_refused",
+    "units.keys_unreadable",
+    "units.late",
+    "units.no_model",
+    "units.no_such_model",
+    "units.no_such_tool",
+    "units.no_such_unit",
+    "units.no_task",
+    "units.rate_limited",
+    "units.refused",
+    "units.setting_not_kept",
+    "units.setting_refused",
+    "units.settings_unreadable",
+    "units.spending_limit",
+    "units.switched_off",
+    "units.too_long",
+    "units.unreachable",
     # QUEUED 0.7.11 (CIRISAgent#840): an agent that runs on several of its
     # owner's devices (`/v1/self/agents`), and what a reset says of the agent
     # that ran on the device. No client has a screen for them yet; they are paid

@@ -34,6 +34,10 @@ pub struct AdapterContext {
     pub key_id: String,
     /// The fully-resolved node configuration.
     pub cfg: ServerConfig,
+    /// The door to the services outside the mesh. What an adapter wants asked of
+    /// one, the node asks: it runs the unit, holds the keys and signs what came
+    /// back ([`crate::units`]).
+    pub units: Arc<dyn ciris_units::Door>,
 }
 
 /// Who asked the node to stop, as a brain in this process is told

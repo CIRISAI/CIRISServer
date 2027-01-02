@@ -1,0 +1,995 @@
+{
+ "made_from": "CIRISAgent 206adc80 with instructor 1.18.0, openai 2.54.0, pydantic 2.14.4: its own client against a service on loopback that kept what it was sent",
+ "chat": [
+  {
+   "what": "JSON, one system message, Weighed",
+   "asks_by": "json",
+   "path": "/v1/chat/completions",
+   "authorization": "Bearer sk-test",
+   "ask": {
+    "messages": [
+     {
+      "role": "system",
+      "content": "You weigh.\nBriefly."
+     },
+     {
+      "role": "user",
+      "content": "Is \"ja\" a yes? ä€😀 \u001f\t/"
+     }
+    ],
+    "form": {
+     "object": {
+      "name": "Weighed",
+      "schema": "{\n  \"$defs\": {\n    \"Ground\": {\n      \"description\": \"One ground.\",\n      \"properties\": {\n        \"what\": {\n          \"description\": \"What it says\",\n          \"minLength\": 1,\n          \"title\": \"What\",\n          \"type\": \"string\"\n        },\n        \"weight\": {\n          \"default\": 0.5,\n          \"maximum\": 1.0,\n          \"minimum\": 0.0,\n          \"title\": \"Weight\",\n          \"type\": \"number\"\n        }\n      },\n      \"required\": [\n        \"what\"\n      ],\n      \"title\": \"Ground\",\n      \"type\": \"object\"\n    },\n    \"Verdict\": {\n      \"enum\": [\n        \"yes\",\n        \"no\"\n      ],\n      \"title\": \"Verdict\",\n      \"type\": \"string\"\n    }\n  },\n  \"additionalProperties\": false,\n  \"description\": \"A question, weighed. Übergröße zählt.\",\n  \"properties\": {\n    \"reasons\": {\n      \"description\": \"Why, before the verdict\",\n      \"title\": \"Reasons\",\n      \"type\": \"string\"\n    },\n    \"grounds\": {\n      \"items\": {\n        \"$ref\": \"#/$defs/Ground\"\n      },\n      \"maxItems\": 3,\n      \"title\": \"Grounds\",\n      \"type\": \"array\"\n    },\n    \"verdict\": {\n      \"$ref\": \"#/$defs/Verdict\"\n    },\n    \"also\": {\n      \"anyOf\": [\n        {\n          \"type\": \"string\"\n        },\n        {\n          \"type\": \"null\"\n        }\n      ],\n      \"default\": null,\n      \"title\": \"Also\"\n    }\n  },\n  \"required\": [\n    \"reasons\",\n    \"verdict\"\n  ],\n  \"title\": \"Weighed\",\n  \"type\": \"object\"\n}"
+     }
+    },
+    "most_tokens": 8192,
+    "temperature": 0.0
+   },
+   "body": "{\"messages\":[{\"role\":\"system\",\"content\":\"You weigh.\\nBriefly.\\n\\n\\n            As a genius expert, your task is to understand the content and provide\\n            the parsed objects in json that match the following json_schema:\\n\\n\\n            {\\n  \\\"$defs\\\": {\\n    \\\"Ground\\\": {\\n      \\\"description\\\": \\\"One ground.\\\",\\n      \\\"properties\\\": {\\n        \\\"what\\\": {\\n          \\\"description\\\": \\\"What it says\\\",\\n          \\\"minLength\\\": 1,\\n          \\\"title\\\": \\\"What\\\",\\n          \\\"type\\\": \\\"string\\\"\\n        },\\n        \\\"weight\\\": {\\n          \\\"default\\\": 0.5,\\n          \\\"maximum\\\": 1.0,\\n          \\\"minimum\\\": 0.0,\\n          \\\"title\\\": \\\"Weight\\\",\\n          \\\"type\\\": \\\"number\\\"\\n        }\\n      },\\n      \\\"required\\\": [\\n        \\\"what\\\"\\n      ],\\n      \\\"title\\\": \\\"Ground\\\",\\n      \\\"type\\\": \\\"object\\\"\\n    },\\n    \\\"Verdict\\\": {\\n      \\\"enum\\\": [\\n        \\\"yes\\\",\\n        \\\"no\\\"\\n      ],\\n      \\\"title\\\": \\\"Verdict\\\",\\n      \\\"type\\\": \\\"string\\\"\\n    }\\n  },\\n  \\\"additionalProperties\\\": false,\\n  \\\"description\\\": \\\"A question, weighed. Übergröße zählt.\\\",\\n  \\\"properties\\\": {\\n    \\\"reasons\\\": {\\n      \\\"description\\\": \\\"Why, before the verdict\\\",\\n      \\\"title\\\": \\\"Reasons\\\",\\n      \\\"type\\\": \\\"string\\\"\\n    },\\n    \\\"grounds\\\": {\\n      \\\"items\\\": {\\n        \\\"$ref\\\": \\\"#/$defs/Ground\\\"\\n      },\\n      \\\"maxItems\\\": 3,\\n      \\\"title\\\": \\\"Grounds\\\",\\n      \\\"type\\\": \\\"array\\\"\\n    },\\n    \\\"verdict\\\": {\\n      \\\"$ref\\\": \\\"#/$defs/Verdict\\\"\\n    },\\n    \\\"also\\\": {\\n      \\\"anyOf\\\": [\\n        {\\n          \\\"type\\\": \\\"string\\\"\\n        },\\n        {\\n          \\\"type\\\": \\\"null\\\"\\n        }\\n      ],\\n      \\\"default\\\": null,\\n      \\\"title\\\": \\\"Also\\\"\\n    }\\n  },\\n  \\\"required\\\": [\\n    \\\"reasons\\\",\\n    \\\"verdict\\\"\\n  ],\\n  \\\"title\\\": \\\"Weighed\\\",\\n  \\\"type\\\": \\\"object\\\"\\n}\\n\\n            Make sure to return an instance of the JSON, not the schema itself\\n\"},{\"role\":\"user\",\"content\":\"Is \\\"ja\\\" a yes? ä€😀 \\u001f\\t/\"}],\"model\":\"some/model\",\"max_tokens\":8192,\"response_format\":{\"type\":\"json_object\"},\"temperature\":0.0,\"chat_template_kwargs\":{\"enable_thinking\":false}}"
+  },
+  {
+   "what": "JSON, no system message, Plain",
+   "asks_by": "json",
+   "path": "/v1/chat/completions",
+   "authorization": "Bearer sk-test",
+   "ask": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "Well?"
+     }
+    ],
+    "form": {
+     "object": {
+      "name": "Plain",
+      "schema": "{\n  \"properties\": {\n    \"zeta\": {\n      \"title\": \"Zeta\",\n      \"type\": \"string\"\n    },\n    \"alpha\": {\n      \"title\": \"Alpha\",\n      \"type\": \"integer\"\n    }\n  },\n  \"required\": [\n    \"zeta\",\n    \"alpha\"\n  ],\n  \"title\": \"Plain\",\n  \"type\": \"object\"\n}"
+     }
+    },
+    "most_tokens": 8192,
+    "temperature": 0.0
+   },
+   "body": "{\"messages\":[{\"role\":\"system\",\"content\":\"\\n            As a genius expert, your task is to understand the content and provide\\n            the parsed objects in json that match the following json_schema:\\n\\n\\n            {\\n  \\\"properties\\\": {\\n    \\\"zeta\\\": {\\n      \\\"title\\\": \\\"Zeta\\\",\\n      \\\"type\\\": \\\"string\\\"\\n    },\\n    \\\"alpha\\\": {\\n      \\\"title\\\": \\\"Alpha\\\",\\n      \\\"type\\\": \\\"integer\\\"\\n    }\\n  },\\n  \\\"required\\\": [\\n    \\\"zeta\\\",\\n    \\\"alpha\\\"\\n  ],\\n  \\\"title\\\": \\\"Plain\\\",\\n  \\\"type\\\": \\\"object\\\"\\n}\\n\\n            Make sure to return an instance of the JSON, not the schema itself\\n\"},{\"role\":\"user\",\"content\":\"Well?\"}],\"model\":\"some/model\",\"max_tokens\":8192,\"response_format\":{\"type\":\"json_object\"},\"temperature\":0.0,\"chat_template_kwargs\":{\"enable_thinking\":false}}"
+  },
+  {
+   "what": "JSON, neighbours of one role, Weighed",
+   "asks_by": "json",
+   "path": "/v1/chat/completions",
+   "authorization": "Bearer sk-test",
+   "ask": {
+    "messages": [
+     {
+      "role": "system",
+      "content": "A"
+     },
+     {
+      "role": "system",
+      "content": "B"
+     },
+     {
+      "role": "user",
+      "content": "C"
+     },
+     {
+      "role": "assistant",
+      "content": "D"
+     },
+     {
+      "role": "user",
+      "content": "E"
+     },
+     {
+      "role": "user",
+      "content": "F"
+     }
+    ],
+    "form": {
+     "object": {
+      "name": "Weighed",
+      "schema": "{\n  \"$defs\": {\n    \"Ground\": {\n      \"description\": \"One ground.\",\n      \"properties\": {\n        \"what\": {\n          \"description\": \"What it says\",\n          \"minLength\": 1,\n          \"title\": \"What\",\n          \"type\": \"string\"\n        },\n        \"weight\": {\n          \"default\": 0.5,\n          \"maximum\": 1.0,\n          \"minimum\": 0.0,\n          \"title\": \"Weight\",\n          \"type\": \"number\"\n        }\n      },\n      \"required\": [\n        \"what\"\n      ],\n      \"title\": \"Ground\",\n      \"type\": \"object\"\n    },\n    \"Verdict\": {\n      \"enum\": [\n        \"yes\",\n        \"no\"\n      ],\n      \"title\": \"Verdict\",\n      \"type\": \"string\"\n    }\n  },\n  \"additionalProperties\": false,\n  \"description\": \"A question, weighed. Übergröße zählt.\",\n  \"properties\": {\n    \"reasons\": {\n      \"description\": \"Why, before the verdict\",\n      \"title\": \"Reasons\",\n      \"type\": \"string\"\n    },\n    \"grounds\": {\n      \"items\": {\n        \"$ref\": \"#/$defs/Ground\"\n      },\n      \"maxItems\": 3,\n      \"title\": \"Grounds\",\n      \"type\": \"array\"\n    },\n    \"verdict\": {\n      \"$ref\": \"#/$defs/Verdict\"\n    },\n    \"also\": {\n      \"anyOf\": [\n        {\n          \"type\": \"string\"\n        },\n        {\n          \"type\": \"null\"\n        }\n      ],\n      \"default\": null,\n      \"title\": \"Also\"\n    }\n  },\n  \"required\": [\n    \"reasons\",\n    \"verdict\"\n  ],\n  \"title\": \"Weighed\",\n  \"type\": \"object\"\n}"
+     }
+    },
+    "most_tokens": 8192,
+    "temperature": 0.0
+   },
+   "body": "{\"messages\":[{\"role\":\"system\",\"content\":\"A\\n\\nB\\n\\n\\n            As a genius expert, your task is to understand the content and provide\\n            the parsed objects in json that match the following json_schema:\\n\\n\\n            {\\n  \\\"$defs\\\": {\\n    \\\"Ground\\\": {\\n      \\\"description\\\": \\\"One ground.\\\",\\n      \\\"properties\\\": {\\n        \\\"what\\\": {\\n          \\\"description\\\": \\\"What it says\\\",\\n          \\\"minLength\\\": 1,\\n          \\\"title\\\": \\\"What\\\",\\n          \\\"type\\\": \\\"string\\\"\\n        },\\n        \\\"weight\\\": {\\n          \\\"default\\\": 0.5,\\n          \\\"maximum\\\": 1.0,\\n          \\\"minimum\\\": 0.0,\\n          \\\"title\\\": \\\"Weight\\\",\\n          \\\"type\\\": \\\"number\\\"\\n        }\\n      },\\n      \\\"required\\\": [\\n        \\\"what\\\"\\n      ],\\n      \\\"title\\\": \\\"Ground\\\",\\n      \\\"type\\\": \\\"object\\\"\\n    },\\n    \\\"Verdict\\\": {\\n      \\\"enum\\\": [\\n        \\\"yes\\\",\\n        \\\"no\\\"\\n      ],\\n      \\\"title\\\": \\\"Verdict\\\",\\n      \\\"type\\\": \\\"string\\\"\\n    }\\n  },\\n  \\\"additionalProperties\\\": false,\\n  \\\"description\\\": \\\"A question, weighed. Übergröße zählt.\\\",\\n  \\\"properties\\\": {\\n    \\\"reasons\\\": {\\n      \\\"description\\\": \\\"Why, before the verdict\\\",\\n      \\\"title\\\": \\\"Reasons\\\",\\n      \\\"type\\\": \\\"string\\\"\\n    },\\n    \\\"grounds\\\": {\\n      \\\"items\\\": {\\n        \\\"$ref\\\": \\\"#/$defs/Ground\\\"\\n      },\\n      \\\"maxItems\\\": 3,\\n      \\\"title\\\": \\\"Grounds\\\",\\n      \\\"type\\\": \\\"array\\\"\\n    },\\n    \\\"verdict\\\": {\\n      \\\"$ref\\\": \\\"#/$defs/Verdict\\\"\\n    },\\n    \\\"also\\\": {\\n      \\\"anyOf\\\": [\\n        {\\n          \\\"type\\\": \\\"string\\\"\\n        },\\n        {\\n          \\\"type\\\": \\\"null\\\"\\n        }\\n      ],\\n      \\\"default\\\": null,\\n      \\\"title\\\": \\\"Also\\\"\\n    }\\n  },\\n  \\\"required\\\": [\\n    \\\"reasons\\\",\\n    \\\"verdict\\\"\\n  ],\\n  \\\"title\\\": \\\"Weighed\\\",\\n  \\\"type\\\": \\\"object\\\"\\n}\\n\\n            Make sure to return an instance of the JSON, not the schema itself\\n\"},{\"role\":\"user\",\"content\":\"C\"},{\"role\":\"assistant\",\"content\":\"D\"},{\"role\":\"user\",\"content\":\"E\\n\\nF\"}],\"model\":\"some/model\",\"max_tokens\":8192,\"response_format\":{\"type\":\"json_object\"},\"temperature\":0.0,\"chat_template_kwargs\":{\"enable_thinking\":false}}"
+  },
+  {
+   "what": "JSON, a picture, Plain",
+   "asks_by": "json",
+   "path": "/v1/chat/completions",
+   "authorization": "Bearer sk-test",
+   "ask": {
+    "messages": [
+     {
+      "role": "system",
+      "content": "Look."
+     },
+     {
+      "role": "user",
+      "content": [
+       {
+        "part": "text",
+        "text": "What is this?"
+       },
+       {
+        "part": "picture",
+        "data": "data:image/png;base64,iVBORw0KGgo="
+       }
+      ]
+     }
+    ],
+    "form": {
+     "object": {
+      "name": "Plain",
+      "schema": "{\n  \"properties\": {\n    \"zeta\": {\n      \"title\": \"Zeta\",\n      \"type\": \"string\"\n    },\n    \"alpha\": {\n      \"title\": \"Alpha\",\n      \"type\": \"integer\"\n    }\n  },\n  \"required\": [\n    \"zeta\",\n    \"alpha\"\n  ],\n  \"title\": \"Plain\",\n  \"type\": \"object\"\n}"
+     }
+    },
+    "most_tokens": 8192,
+    "temperature": 0.0
+   },
+   "body": "{\"messages\":[{\"role\":\"system\",\"content\":[{\"type\":\"text\",\"text\":\"Look.\\n\\n\\n            As a genius expert, your task is to understand the content and provide\\n            the parsed objects in json that match the following json_schema:\\n\\n\\n            {\\n  \\\"properties\\\": {\\n    \\\"zeta\\\": {\\n      \\\"title\\\": \\\"Zeta\\\",\\n      \\\"type\\\": \\\"string\\\"\\n    },\\n    \\\"alpha\\\": {\\n      \\\"title\\\": \\\"Alpha\\\",\\n      \\\"type\\\": \\\"integer\\\"\\n    }\\n  },\\n  \\\"required\\\": [\\n    \\\"zeta\\\",\\n    \\\"alpha\\\"\\n  ],\\n  \\\"title\\\": \\\"Plain\\\",\\n  \\\"type\\\": \\\"object\\\"\\n}\\n\\n            Make sure to return an instance of the JSON, not the schema itself\\n\"}]},{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"What is this?\"},{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64,iVBORw0KGgo=\",\"detail\":\"auto\"}}]}],\"model\":\"some/model\",\"max_tokens\":8192,\"response_format\":{\"type\":\"json_object\"},\"temperature\":0.0,\"chat_template_kwargs\":{\"enable_thinking\":false}}"
+  },
+  {
+   "what": "MD_JSON, one system message, Weighed",
+   "asks_by": "md_json",
+   "path": "/v1/chat/completions",
+   "authorization": "Bearer sk-test",
+   "ask": {
+    "messages": [
+     {
+      "role": "system",
+      "content": "You weigh.\nBriefly."
+     },
+     {
+      "role": "user",
+      "content": "Is \"ja\" a yes? ä€😀 \u001f\t/"
+     }
+    ],
+    "form": {
+     "object": {
+      "name": "Weighed",
+      "schema": "{\n  \"$defs\": {\n    \"Ground\": {\n      \"description\": \"One ground.\",\n      \"properties\": {\n        \"what\": {\n          \"description\": \"What it says\",\n          \"minLength\": 1,\n          \"title\": \"What\",\n          \"type\": \"string\"\n        },\n        \"weight\": {\n          \"default\": 0.5,\n          \"maximum\": 1.0,\n          \"minimum\": 0.0,\n          \"title\": \"Weight\",\n          \"type\": \"number\"\n        }\n      },\n      \"required\": [\n        \"what\"\n      ],\n      \"title\": \"Ground\",\n      \"type\": \"object\"\n    },\n    \"Verdict\": {\n      \"enum\": [\n        \"yes\",\n        \"no\"\n      ],\n      \"title\": \"Verdict\",\n      \"type\": \"string\"\n    }\n  },\n  \"additionalProperties\": false,\n  \"description\": \"A question, weighed. Übergröße zählt.\",\n  \"properties\": {\n    \"reasons\": {\n      \"description\": \"Why, before the verdict\",\n      \"title\": \"Reasons\",\n      \"type\": \"string\"\n    },\n    \"grounds\": {\n      \"items\": {\n        \"$ref\": \"#/$defs/Ground\"\n      },\n      \"maxItems\": 3,\n      \"title\": \"Grounds\",\n      \"type\": \"array\"\n    },\n    \"verdict\": {\n      \"$ref\": \"#/$defs/Verdict\"\n    },\n    \"also\": {\n      \"anyOf\": [\n        {\n          \"type\": \"string\"\n        },\n        {\n          \"type\": \"null\"\n        }\n      ],\n      \"default\": null,\n      \"title\": \"Also\"\n    }\n  },\n  \"required\": [\n    \"reasons\",\n    \"verdict\"\n  ],\n  \"title\": \"Weighed\",\n  \"type\": \"object\"\n}"
+     }
+    },
+    "most_tokens": 8192,
+    "temperature": 0.0
+   },
+   "body": "{\"messages\":[{\"role\":\"system\",\"content\":\"You weigh.\\nBriefly.\\n\\n\\n            As a genius expert, your task is to understand the content and provide\\n            the parsed objects in json that match the following json_schema:\\n\\n\\n            {\\n  \\\"$defs\\\": {\\n    \\\"Ground\\\": {\\n      \\\"description\\\": \\\"One ground.\\\",\\n      \\\"properties\\\": {\\n        \\\"what\\\": {\\n          \\\"description\\\": \\\"What it says\\\",\\n          \\\"minLength\\\": 1,\\n          \\\"title\\\": \\\"What\\\",\\n          \\\"type\\\": \\\"string\\\"\\n        },\\n        \\\"weight\\\": {\\n          \\\"default\\\": 0.5,\\n          \\\"maximum\\\": 1.0,\\n          \\\"minimum\\\": 0.0,\\n          \\\"title\\\": \\\"Weight\\\",\\n          \\\"type\\\": \\\"number\\\"\\n        }\\n      },\\n      \\\"required\\\": [\\n        \\\"what\\\"\\n      ],\\n      \\\"title\\\": \\\"Ground\\\",\\n      \\\"type\\\": \\\"object\\\"\\n    },\\n    \\\"Verdict\\\": {\\n      \\\"enum\\\": [\\n        \\\"yes\\\",\\n        \\\"no\\\"\\n      ],\\n      \\\"title\\\": \\\"Verdict\\\",\\n      \\\"type\\\": \\\"string\\\"\\n    }\\n  },\\n  \\\"additionalProperties\\\": false,\\n  \\\"description\\\": \\\"A question, weighed. Übergröße zählt.\\\",\\n  \\\"properties\\\": {\\n    \\\"reasons\\\": {\\n      \\\"description\\\": \\\"Why, before the verdict\\\",\\n      \\\"title\\\": \\\"Reasons\\\",\\n      \\\"type\\\": \\\"string\\\"\\n    },\\n    \\\"grounds\\\": {\\n      \\\"items\\\": {\\n        \\\"$ref\\\": \\\"#/$defs/Ground\\\"\\n      },\\n      \\\"maxItems\\\": 3,\\n      \\\"title\\\": \\\"Grounds\\\",\\n      \\\"type\\\": \\\"array\\\"\\n    },\\n    \\\"verdict\\\": {\\n      \\\"$ref\\\": \\\"#/$defs/Verdict\\\"\\n    },\\n    \\\"also\\\": {\\n      \\\"anyOf\\\": [\\n        {\\n          \\\"type\\\": \\\"string\\\"\\n        },\\n        {\\n          \\\"type\\\": \\\"null\\\"\\n        }\\n      ],\\n      \\\"default\\\": null,\\n      \\\"title\\\": \\\"Also\\\"\\n    }\\n  },\\n  \\\"required\\\": [\\n    \\\"reasons\\\",\\n    \\\"verdict\\\"\\n  ],\\n  \\\"title\\\": \\\"Weighed\\\",\\n  \\\"type\\\": \\\"object\\\"\\n}\\n\\n            Make sure to return an instance of the JSON, not the schema itself\\n\"},{\"role\":\"user\",\"content\":\"Is \\\"ja\\\" a yes? ä€😀 \\u001f\\t/\\n\\nReturn the correct JSON response within a ```json codeblock. not the JSON_SCHEMA\"}],\"model\":\"some/model\",\"max_tokens\":8192,\"temperature\":0.0,\"chat_template_kwargs\":{\"enable_thinking\":false}}"
+  },
+  {
+   "what": "MD_JSON, a picture, Plain",
+   "asks_by": "md_json",
+   "path": "/v1/chat/completions",
+   "authorization": "Bearer sk-test",
+   "ask": {
+    "messages": [
+     {
+      "role": "system",
+      "content": "Look."
+     },
+     {
+      "role": "user",
+      "content": [
+       {
+        "part": "text",
+        "text": "What is this?"
+       },
+       {
+        "part": "picture",
+        "data": "data:image/png;base64,iVBORw0KGgo="
+       }
+      ]
+     }
+    ],
+    "form": {
+     "object": {
+      "name": "Plain",
+      "schema": "{\n  \"properties\": {\n    \"zeta\": {\n      \"title\": \"Zeta\",\n      \"type\": \"string\"\n    },\n    \"alpha\": {\n      \"title\": \"Alpha\",\n      \"type\": \"integer\"\n    }\n  },\n  \"required\": [\n    \"zeta\",\n    \"alpha\"\n  ],\n  \"title\": \"Plain\",\n  \"type\": \"object\"\n}"
+     }
+    },
+    "most_tokens": 8192,
+    "temperature": 0.0
+   },
+   "body": "{\"messages\":[{\"role\":\"system\",\"content\":[{\"type\":\"text\",\"text\":\"Look.\\n\\n\\n            As a genius expert, your task is to understand the content and provide\\n            the parsed objects in json that match the following json_schema:\\n\\n\\n            {\\n  \\\"properties\\\": {\\n    \\\"zeta\\\": {\\n      \\\"title\\\": \\\"Zeta\\\",\\n      \\\"type\\\": \\\"string\\\"\\n    },\\n    \\\"alpha\\\": {\\n      \\\"title\\\": \\\"Alpha\\\",\\n      \\\"type\\\": \\\"integer\\\"\\n    }\\n  },\\n  \\\"required\\\": [\\n    \\\"zeta\\\",\\n    \\\"alpha\\\"\\n  ],\\n  \\\"title\\\": \\\"Plain\\\",\\n  \\\"type\\\": \\\"object\\\"\\n}\\n\\n            Make sure to return an instance of the JSON, not the schema itself\\n\"}]},{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"What is this?\"},{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64,iVBORw0KGgo=\",\"detail\":\"auto\"}},{\"type\":\"text\",\"text\":\"Return the correct JSON response within a ```json codeblock. not the JSON_SCHEMA\"}]}],\"model\":\"some/model\",\"max_tokens\":8192,\"temperature\":0.0,\"chat_template_kwargs\":{\"enable_thinking\":false}}"
+  },
+  {
+   "what": "TOOLS, one system message, Weighed",
+   "asks_by": "tools",
+   "path": "/v1/chat/completions",
+   "authorization": "Bearer sk-test",
+   "ask": {
+    "messages": [
+     {
+      "role": "system",
+      "content": "You weigh.\nBriefly."
+     },
+     {
+      "role": "user",
+      "content": "Is \"ja\" a yes? ä€😀 \u001f\t/"
+     }
+    ],
+    "form": {
+     "object": {
+      "name": "Weighed",
+      "schema": "{\n  \"$defs\": {\n    \"Ground\": {\n      \"description\": \"One ground.\",\n      \"properties\": {\n        \"what\": {\n          \"description\": \"What it says\",\n          \"minLength\": 1,\n          \"title\": \"What\",\n          \"type\": \"string\"\n        },\n        \"weight\": {\n          \"default\": 0.5,\n          \"maximum\": 1.0,\n          \"minimum\": 0.0,\n          \"title\": \"Weight\",\n          \"type\": \"number\"\n        }\n      },\n      \"required\": [\n        \"what\"\n      ],\n      \"title\": \"Ground\",\n      \"type\": \"object\"\n    },\n    \"Verdict\": {\n      \"enum\": [\n        \"yes\",\n        \"no\"\n      ],\n      \"title\": \"Verdict\",\n      \"type\": \"string\"\n    }\n  },\n  \"additionalProperties\": false,\n  \"description\": \"A question, weighed. Übergröße zählt.\",\n  \"properties\": {\n    \"reasons\": {\n      \"description\": \"Why, before the verdict\",\n      \"title\": \"Reasons\",\n      \"type\": \"string\"\n    },\n    \"grounds\": {\n      \"items\": {\n        \"$ref\": \"#/$defs/Ground\"\n      },\n      \"maxItems\": 3,\n      \"title\": \"Grounds\",\n      \"type\": \"array\"\n    },\n    \"verdict\": {\n      \"$ref\": \"#/$defs/Verdict\"\n    },\n    \"also\": {\n      \"anyOf\": [\n        {\n          \"type\": \"string\"\n        },\n        {\n          \"type\": \"null\"\n        }\n      ],\n      \"default\": null,\n      \"title\": \"Also\"\n    }\n  },\n  \"required\": [\n    \"reasons\",\n    \"verdict\"\n  ],\n  \"title\": \"Weighed\",\n  \"type\": \"object\"\n}"
+     }
+    },
+    "most_tokens": 8192,
+    "temperature": 0.0
+   },
+   "body": "{\"messages\":[{\"role\":\"system\",\"content\":\"You weigh.\\nBriefly.\"},{\"role\":\"user\",\"content\":\"Is \\\"ja\\\" a yes? ä€😀 \\u001f\\t/\"}],\"model\":\"some/model\",\"max_tokens\":8192,\"temperature\":0.0,\"tool_choice\":{\"type\":\"function\",\"function\":{\"name\":\"Weighed\"}},\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"Weighed\",\"description\":\"A question, weighed. Übergröße zählt.\",\"parameters\":{\"$defs\":{\"Ground\":{\"description\":\"One ground.\",\"properties\":{\"what\":{\"description\":\"What it says\",\"minLength\":1,\"title\":\"What\",\"type\":\"string\"},\"weight\":{\"default\":0.5,\"maximum\":1.0,\"minimum\":0.0,\"title\":\"Weight\",\"type\":\"number\"}},\"required\":[\"what\"],\"title\":\"Ground\",\"type\":\"object\"},\"Verdict\":{\"enum\":[\"yes\",\"no\"],\"title\":\"Verdict\",\"type\":\"string\"}},\"additionalProperties\":false,\"properties\":{\"reasons\":{\"description\":\"Why, before the verdict\",\"title\":\"Reasons\",\"type\":\"string\"},\"grounds\":{\"items\":{\"$ref\":\"#/$defs/Ground\"},\"maxItems\":3,\"title\":\"Grounds\",\"type\":\"array\"},\"verdict\":{\"$ref\":\"#/$defs/Verdict\"},\"also\":{\"anyOf\":[{\"type\":\"string\"},{\"type\":\"null\"}],\"default\":null,\"title\":\"Also\"}},\"required\":[\"reasons\",\"verdict\"],\"type\":\"object\"}}}],\"chat_template_kwargs\":{\"enable_thinking\":false}}"
+  },
+  {
+   "what": "TOOLS, neighbours of one role, Plain",
+   "asks_by": "tools",
+   "path": "/v1/chat/completions",
+   "authorization": "Bearer sk-test",
+   "ask": {
+    "messages": [
+     {
+      "role": "system",
+      "content": "A"
+     },
+     {
+      "role": "system",
+      "content": "B"
+     },
+     {
+      "role": "user",
+      "content": "C"
+     },
+     {
+      "role": "assistant",
+      "content": "D"
+     },
+     {
+      "role": "user",
+      "content": "E"
+     },
+     {
+      "role": "user",
+      "content": "F"
+     }
+    ],
+    "form": {
+     "object": {
+      "name": "Plain",
+      "schema": "{\n  \"properties\": {\n    \"zeta\": {\n      \"title\": \"Zeta\",\n      \"type\": \"string\"\n    },\n    \"alpha\": {\n      \"title\": \"Alpha\",\n      \"type\": \"integer\"\n    }\n  },\n  \"required\": [\n    \"zeta\",\n    \"alpha\"\n  ],\n  \"title\": \"Plain\",\n  \"type\": \"object\"\n}"
+     }
+    },
+    "most_tokens": 8192,
+    "temperature": 0.0
+   },
+   "body": "{\"messages\":[{\"role\":\"system\",\"content\":\"A\\n\\nB\"},{\"role\":\"user\",\"content\":\"C\"},{\"role\":\"assistant\",\"content\":\"D\"},{\"role\":\"user\",\"content\":\"E\\n\\nF\"}],\"model\":\"some/model\",\"max_tokens\":8192,\"temperature\":0.0,\"tool_choice\":{\"type\":\"function\",\"function\":{\"name\":\"Plain\"}},\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"Plain\",\"description\":\"Correctly extracted `Plain` with all the required parameters with correct types\",\"parameters\":{\"properties\":{\"zeta\":{\"title\":\"Zeta\",\"type\":\"string\"},\"alpha\":{\"title\":\"Alpha\",\"type\":\"integer\"}},\"required\":[\"alpha\",\"zeta\"],\"type\":\"object\"}}}],\"chat_template_kwargs\":{\"enable_thinking\":false}}"
+  }
+ ],
+ "extras": [
+  {
+   "address": "https://openrouter.ai/api/v1",
+   "model": "qwen/qwen3-32b",
+   "more": {
+    "reasoning": {
+     "enabled": false
+    },
+    "provider": {
+     "data_collection": "deny"
+    }
+   }
+  },
+  {
+   "address": "https://openrouter.ai/api/v1",
+   "model": "deepseek/deepseek-r1",
+   "more": {
+    "reasoning": {
+     "exclude": true
+    },
+    "provider": {
+     "data_collection": "deny"
+    }
+   }
+  },
+  {
+   "address": "https://openrouter.ai/api/v1",
+   "model": "x/y:thinking",
+   "more": {
+    "reasoning": {
+     "exclude": true
+    },
+    "provider": {
+     "data_collection": "deny"
+    }
+   }
+  },
+  {
+   "address": "https://openrouter.ai/api/v1",
+   "model": "google/gemma-4-31b-it",
+   "more": {
+    "reasoning": {
+     "enabled": false
+    },
+    "provider": {
+     "data_collection": "deny"
+    }
+   }
+  },
+  {
+   "address": "https://api.together.xyz/v1",
+   "model": "google/gemma-4-31B-it",
+   "more": {
+    "thinking": {
+     "type": "disabled"
+    },
+    "chat_template_kwargs": {
+     "enable_thinking": false
+    }
+   }
+  },
+  {
+   "address": "https://api.together.ai/v1",
+   "model": "moonshotai/Kimi-K2",
+   "more": {
+    "thinking": {
+     "type": "disabled"
+    },
+    "chat_template_kwargs": {
+     "enable_thinking": false
+    }
+   }
+  },
+  {
+   "address": "https://api.deepinfra.com/v1/openai",
+   "model": "deepseek-ai/DeepSeek-V3.1",
+   "more": {
+    "chat_template_kwargs": {
+     "enable_thinking": false
+    },
+    "reasoning": {
+     "enabled": false
+    }
+   }
+  },
+  {
+   "address": "https://api.groq.com/openai/v1",
+   "model": "qwen/qwen3.6-27b",
+   "more": {
+    "reasoning_effort": "none"
+   }
+  },
+  {
+   "address": "https://api.groq.com/openai/v1",
+   "model": "openai/gpt-oss-120b",
+   "more": {
+    "reasoning_effort": "low"
+   }
+  },
+  {
+   "address": "https://api.groq.com/openai/v1",
+   "model": "meta-llama/llama-4-scout",
+   "more": {}
+  },
+  {
+   "address": "https://api.openai.com/v1",
+   "model": "gpt-5.2",
+   "more": {
+    "reasoning_effort": "none"
+   }
+  },
+  {
+   "address": "https://api.openai.com/v1",
+   "model": "o3-mini",
+   "more": {
+    "reasoning_effort": "low"
+   }
+  },
+  {
+   "address": "https://api.openai.com/v1",
+   "model": "gpt-4o-mini",
+   "more": {}
+  },
+  {
+   "address": "https://generativelanguage.googleapis.com/v1beta/openai",
+   "model": "gemini-2.5-flash",
+   "more": {
+    "reasoning_effort": "none"
+   }
+  },
+  {
+   "address": "https://generativelanguage.googleapis.com/v1beta/openai",
+   "model": "gemini-2.5-pro",
+   "more": {}
+  },
+  {
+   "address": "https://generativelanguage.googleapis.com/v1beta/openai",
+   "model": "gemini-3-pro",
+   "more": {}
+  },
+  {
+   "address": "https://proxy1.ciris-services-eu-1.com/v1",
+   "model": "default",
+   "more": {}
+  },
+  {
+   "address": "https://llm01.ciris-services-1.ai/v1",
+   "model": "default",
+   "more": {}
+  },
+  {
+   "address": "http://127.0.0.1:8091/v1",
+   "model": "gemma-4",
+   "more": {
+    "chat_template_kwargs": {
+     "enable_thinking": false
+    }
+   }
+  },
+  {
+   "address": "http://localhost:11434/v1",
+   "model": "llama",
+   "more": {
+    "chat_template_kwargs": {
+     "enable_thinking": false
+    }
+   }
+  },
+  {
+   "address": "http://192.168.1.4:8080/v1",
+   "model": "llama",
+   "more": {
+    "chat_template_kwargs": {
+     "enable_thinking": false
+    }
+   }
+  },
+  {
+   "address": "http://jetson.local:8080/v1",
+   "model": "gemma",
+   "more": {
+    "chat_template_kwargs": {
+     "enable_thinking": false
+    }
+   }
+  },
+  {
+   "address": "https://llm.example.com/v1",
+   "model": "whatever",
+   "more": {}
+  },
+  {
+   "address": "https://openrouter.ai.example.com/v1",
+   "model": "deepseek-r1",
+   "more": {
+    "provider": {
+     "data_collection": "deny"
+    }
+   }
+  }
+ ],
+ "messages_api": [
+  {
+   "what": "claude-opus-5-6, neighbours of one role, Weighed",
+   "model": "claude-opus-5-6",
+   "ask": {
+    "messages": [
+     {
+      "role": "system",
+      "content": "A"
+     },
+     {
+      "role": "system",
+      "content": "B"
+     },
+     {
+      "role": "user",
+      "content": "C"
+     },
+     {
+      "role": "assistant",
+      "content": "D"
+     },
+     {
+      "role": "user",
+      "content": "E"
+     },
+     {
+      "role": "user",
+      "content": "F"
+     }
+    ],
+    "form": {
+     "object": {
+      "name": "Weighed",
+      "schema": "{\n  \"$defs\": {\n    \"Ground\": {\n      \"description\": \"One ground.\",\n      \"properties\": {\n        \"what\": {\n          \"description\": \"What it says\",\n          \"minLength\": 1,\n          \"title\": \"What\",\n          \"type\": \"string\"\n        },\n        \"weight\": {\n          \"default\": 0.5,\n          \"maximum\": 1.0,\n          \"minimum\": 0.0,\n          \"title\": \"Weight\",\n          \"type\": \"number\"\n        }\n      },\n      \"required\": [\n        \"what\"\n      ],\n      \"title\": \"Ground\",\n      \"type\": \"object\"\n    },\n    \"Verdict\": {\n      \"enum\": [\n        \"yes\",\n        \"no\"\n      ],\n      \"title\": \"Verdict\",\n      \"type\": \"string\"\n    }\n  },\n  \"additionalProperties\": false,\n  \"description\": \"A question, weighed. Übergröße zählt.\",\n  \"properties\": {\n    \"reasons\": {\n      \"description\": \"Why, before the verdict\",\n      \"title\": \"Reasons\",\n      \"type\": \"string\"\n    },\n    \"grounds\": {\n      \"items\": {\n        \"$ref\": \"#/$defs/Ground\"\n      },\n      \"maxItems\": 3,\n      \"title\": \"Grounds\",\n      \"type\": \"array\"\n    },\n    \"verdict\": {\n      \"$ref\": \"#/$defs/Verdict\"\n    },\n    \"also\": {\n      \"anyOf\": [\n        {\n          \"type\": \"string\"\n        },\n        {\n          \"type\": \"null\"\n        }\n      ],\n      \"default\": null,\n      \"title\": \"Also\"\n    }\n  },\n  \"required\": [\n    \"reasons\",\n    \"verdict\"\n  ],\n  \"title\": \"Weighed\",\n  \"type\": \"object\"\n}"
+     }
+    },
+    "most_tokens": 8192,
+    "temperature": 0.0
+   },
+   "body": "{\"model\": \"claude-opus-5-6\", \"max_tokens\": 8192, \"messages\": [{\"role\": \"user\", \"content\": \"C\"}, {\"role\": \"assistant\", \"content\": \"D\"}, {\"role\": \"user\", \"content\": \"E\"}, {\"role\": \"user\", \"content\": \"F\"}], \"system\": \"A\\n\\nB\", \"thinking\": {\"type\": \"disabled\"}, \"output_config\": {\"format\": {\"type\": \"json_schema\", \"schema\": {\"$defs\": {\"Ground\": {\"description\": \"One ground.\", \"properties\": {\"what\": {\"description\": \"What it says\", \"title\": \"What\", \"type\": \"string\"}, \"weight\": {\"default\": 0.5, \"title\": \"Weight\", \"type\": \"number\"}}, \"required\": [\"what\"], \"title\": \"Ground\", \"type\": \"object\", \"additionalProperties\": false}, \"Verdict\": {\"enum\": [\"yes\", \"no\"], \"title\": \"Verdict\", \"type\": \"string\"}}, \"additionalProperties\": false, \"description\": \"A question, weighed. Übergröße zählt.\", \"properties\": {\"reasons\": {\"description\": \"Why, before the verdict\", \"title\": \"Reasons\", \"type\": \"string\"}, \"grounds\": {\"items\": {\"$ref\": \"#/$defs/Ground\"}, \"title\": \"Grounds\", \"type\": \"array\"}, \"verdict\": {\"$ref\": \"#/$defs/Verdict\"}, \"also\": {\"anyOf\": [{\"type\": \"string\"}, {\"type\": \"null\"}], \"default\": null, \"title\": \"Also\"}}, \"required\": [\"reasons\", \"verdict\"], \"title\": \"Weighed\", \"type\": \"object\"}}}}"
+  },
+  {
+   "what": "claude-opus-5-6, a picture, Loose",
+   "model": "claude-opus-5-6",
+   "ask": {
+    "messages": [
+     {
+      "role": "system",
+      "content": "Look."
+     },
+     {
+      "role": "user",
+      "content": [
+       {
+        "part": "text",
+        "text": "What is this?"
+       },
+       {
+        "part": "picture",
+        "data": "data:image/png;base64,iVBORw0KGgo="
+       }
+      ]
+     }
+    ],
+    "form": {
+     "object": {
+      "name": "Loose",
+      "schema": "{\n  \"description\": \"Has an object of any members.\",\n  \"properties\": {\n    \"more\": {\n      \"additionalProperties\": {\n        \"type\": \"string\"\n      },\n      \"title\": \"More\",\n      \"type\": \"object\"\n    }\n  },\n  \"required\": [\n    \"more\"\n  ],\n  \"title\": \"Loose\",\n  \"type\": \"object\"\n}"
+     }
+    },
+    "most_tokens": 8192,
+    "temperature": 0.0
+   },
+   "body": "{\"model\": \"claude-opus-5-6\", \"max_tokens\": 8192, \"messages\": [{\"role\": \"user\", \"content\": [{\"type\": \"text\", \"text\": \"What is this?\"}, {\"type\": \"image\", \"source\": {\"type\": \"base64\", \"media_type\": \"image/png\", \"data\": \"iVBORw0KGgo=\"}}]}], \"system\": \"Look.\", \"thinking\": {\"type\": \"disabled\"}, \"tools\": [{\"name\": \"Loose\", \"description\": \"Has an object of any members.\", \"input_schema\": {\"description\": \"Has an object of any members.\", \"properties\": {\"more\": {\"additionalProperties\": {\"type\": \"string\"}, \"title\": \"More\", \"type\": \"object\"}}, \"required\": [\"more\"], \"title\": \"Loose\", \"type\": \"object\"}}], \"tool_choice\": {\"type\": \"tool\", \"name\": \"Loose\"}}"
+  },
+  {
+   "what": "claude-opus-5, neighbours of one role, Weighed",
+   "model": "claude-opus-5",
+   "ask": {
+    "messages": [
+     {
+      "role": "system",
+      "content": "A"
+     },
+     {
+      "role": "system",
+      "content": "B"
+     },
+     {
+      "role": "user",
+      "content": "C"
+     },
+     {
+      "role": "assistant",
+      "content": "D"
+     },
+     {
+      "role": "user",
+      "content": "E"
+     },
+     {
+      "role": "user",
+      "content": "F"
+     }
+    ],
+    "form": {
+     "object": {
+      "name": "Weighed",
+      "schema": "{\n  \"$defs\": {\n    \"Ground\": {\n      \"description\": \"One ground.\",\n      \"properties\": {\n        \"what\": {\n          \"description\": \"What it says\",\n          \"minLength\": 1,\n          \"title\": \"What\",\n          \"type\": \"string\"\n        },\n        \"weight\": {\n          \"default\": 0.5,\n          \"maximum\": 1.0,\n          \"minimum\": 0.0,\n          \"title\": \"Weight\",\n          \"type\": \"number\"\n        }\n      },\n      \"required\": [\n        \"what\"\n      ],\n      \"title\": \"Ground\",\n      \"type\": \"object\"\n    },\n    \"Verdict\": {\n      \"enum\": [\n        \"yes\",\n        \"no\"\n      ],\n      \"title\": \"Verdict\",\n      \"type\": \"string\"\n    }\n  },\n  \"additionalProperties\": false,\n  \"description\": \"A question, weighed. Übergröße zählt.\",\n  \"properties\": {\n    \"reasons\": {\n      \"description\": \"Why, before the verdict\",\n      \"title\": \"Reasons\",\n      \"type\": \"string\"\n    },\n    \"grounds\": {\n      \"items\": {\n        \"$ref\": \"#/$defs/Ground\"\n      },\n      \"maxItems\": 3,\n      \"title\": \"Grounds\",\n      \"type\": \"array\"\n    },\n    \"verdict\": {\n      \"$ref\": \"#/$defs/Verdict\"\n    },\n    \"also\": {\n      \"anyOf\": [\n        {\n          \"type\": \"string\"\n        },\n        {\n          \"type\": \"null\"\n        }\n      ],\n      \"default\": null,\n      \"title\": \"Also\"\n    }\n  },\n  \"required\": [\n    \"reasons\",\n    \"verdict\"\n  ],\n  \"title\": \"Weighed\",\n  \"type\": \"object\"\n}"
+     }
+    },
+    "most_tokens": 8192,
+    "temperature": 0.0
+   },
+   "body": "{\"model\": \"claude-opus-5\", \"max_tokens\": 8192, \"messages\": [{\"role\": \"user\", \"content\": \"C\"}, {\"role\": \"assistant\", \"content\": \"D\"}, {\"role\": \"user\", \"content\": \"E\"}, {\"role\": \"user\", \"content\": \"F\"}], \"system\": \"A\\n\\nB\", \"thinking\": {\"type\": \"disabled\"}, \"output_config\": {\"format\": {\"type\": \"json_schema\", \"schema\": {\"$defs\": {\"Ground\": {\"description\": \"One ground.\", \"properties\": {\"what\": {\"description\": \"What it says\", \"title\": \"What\", \"type\": \"string\"}, \"weight\": {\"default\": 0.5, \"title\": \"Weight\", \"type\": \"number\"}}, \"required\": [\"what\"], \"title\": \"Ground\", \"type\": \"object\", \"additionalProperties\": false}, \"Verdict\": {\"enum\": [\"yes\", \"no\"], \"title\": \"Verdict\", \"type\": \"string\"}}, \"additionalProperties\": false, \"description\": \"A question, weighed. Übergröße zählt.\", \"properties\": {\"reasons\": {\"description\": \"Why, before the verdict\", \"title\": \"Reasons\", \"type\": \"string\"}, \"grounds\": {\"items\": {\"$ref\": \"#/$defs/Ground\"}, \"title\": \"Grounds\", \"type\": \"array\"}, \"verdict\": {\"$ref\": \"#/$defs/Verdict\"}, \"also\": {\"anyOf\": [{\"type\": \"string\"}, {\"type\": \"null\"}], \"default\": null, \"title\": \"Also\"}}, \"required\": [\"reasons\", \"verdict\"], \"title\": \"Weighed\", \"type\": \"object\"}}}}"
+  },
+  {
+   "what": "claude-opus-5, a picture, Loose",
+   "model": "claude-opus-5",
+   "ask": {
+    "messages": [
+     {
+      "role": "system",
+      "content": "Look."
+     },
+     {
+      "role": "user",
+      "content": [
+       {
+        "part": "text",
+        "text": "What is this?"
+       },
+       {
+        "part": "picture",
+        "data": "data:image/png;base64,iVBORw0KGgo="
+       }
+      ]
+     }
+    ],
+    "form": {
+     "object": {
+      "name": "Loose",
+      "schema": "{\n  \"description\": \"Has an object of any members.\",\n  \"properties\": {\n    \"more\": {\n      \"additionalProperties\": {\n        \"type\": \"string\"\n      },\n      \"title\": \"More\",\n      \"type\": \"object\"\n    }\n  },\n  \"required\": [\n    \"more\"\n  ],\n  \"title\": \"Loose\",\n  \"type\": \"object\"\n}"
+     }
+    },
+    "most_tokens": 8192,
+    "temperature": 0.0
+   },
+   "body": "{\"model\": \"claude-opus-5\", \"max_tokens\": 8192, \"messages\": [{\"role\": \"user\", \"content\": [{\"type\": \"text\", \"text\": \"What is this?\"}, {\"type\": \"image\", \"source\": {\"type\": \"base64\", \"media_type\": \"image/png\", \"data\": \"iVBORw0KGgo=\"}}]}], \"system\": \"Look.\", \"thinking\": {\"type\": \"disabled\"}, \"tools\": [{\"name\": \"Loose\", \"description\": \"Has an object of any members.\", \"input_schema\": {\"description\": \"Has an object of any members.\", \"properties\": {\"more\": {\"additionalProperties\": {\"type\": \"string\"}, \"title\": \"More\", \"type\": \"object\"}}, \"required\": [\"more\"], \"title\": \"Loose\", \"type\": \"object\"}}], \"tool_choice\": {\"type\": \"tool\", \"name\": \"Loose\"}}"
+  },
+  {
+   "what": "claude-sonnet-5-5, neighbours of one role, Weighed",
+   "model": "claude-sonnet-5-5",
+   "ask": {
+    "messages": [
+     {
+      "role": "system",
+      "content": "A"
+     },
+     {
+      "role": "system",
+      "content": "B"
+     },
+     {
+      "role": "user",
+      "content": "C"
+     },
+     {
+      "role": "assistant",
+      "content": "D"
+     },
+     {
+      "role": "user",
+      "content": "E"
+     },
+     {
+      "role": "user",
+      "content": "F"
+     }
+    ],
+    "form": {
+     "object": {
+      "name": "Weighed",
+      "schema": "{\n  \"$defs\": {\n    \"Ground\": {\n      \"description\": \"One ground.\",\n      \"properties\": {\n        \"what\": {\n          \"description\": \"What it says\",\n          \"minLength\": 1,\n          \"title\": \"What\",\n          \"type\": \"string\"\n        },\n        \"weight\": {\n          \"default\": 0.5,\n          \"maximum\": 1.0,\n          \"minimum\": 0.0,\n          \"title\": \"Weight\",\n          \"type\": \"number\"\n        }\n      },\n      \"required\": [\n        \"what\"\n      ],\n      \"title\": \"Ground\",\n      \"type\": \"object\"\n    },\n    \"Verdict\": {\n      \"enum\": [\n        \"yes\",\n        \"no\"\n      ],\n      \"title\": \"Verdict\",\n      \"type\": \"string\"\n    }\n  },\n  \"additionalProperties\": false,\n  \"description\": \"A question, weighed. Übergröße zählt.\",\n  \"properties\": {\n    \"reasons\": {\n      \"description\": \"Why, before the verdict\",\n      \"title\": \"Reasons\",\n      \"type\": \"string\"\n    },\n    \"grounds\": {\n      \"items\": {\n        \"$ref\": \"#/$defs/Ground\"\n      },\n      \"maxItems\": 3,\n      \"title\": \"Grounds\",\n      \"type\": \"array\"\n    },\n    \"verdict\": {\n      \"$ref\": \"#/$defs/Verdict\"\n    },\n    \"also\": {\n      \"anyOf\": [\n        {\n          \"type\": \"string\"\n        },\n        {\n          \"type\": \"null\"\n        }\n      ],\n      \"default\": null,\n      \"title\": \"Also\"\n    }\n  },\n  \"required\": [\n    \"reasons\",\n    \"verdict\"\n  ],\n  \"title\": \"Weighed\",\n  \"type\": \"object\"\n}"
+     }
+    },
+    "most_tokens": 8192,
+    "temperature": 0.0
+   },
+   "body": "{\"model\": \"claude-sonnet-5-5\", \"max_tokens\": 8192, \"messages\": [{\"role\": \"user\", \"content\": \"C\"}, {\"role\": \"assistant\", \"content\": \"D\"}, {\"role\": \"user\", \"content\": \"E\"}, {\"role\": \"user\", \"content\": \"F\"}], \"system\": \"A\\n\\nB\", \"thinking\": {\"type\": \"between_tools\"}, \"output_config\": {\"format\": {\"type\": \"json_schema\", \"schema\": {\"$defs\": {\"Ground\": {\"description\": \"One ground.\", \"properties\": {\"what\": {\"description\": \"What it says\", \"title\": \"What\", \"type\": \"string\"}, \"weight\": {\"default\": 0.5, \"title\": \"Weight\", \"type\": \"number\"}}, \"required\": [\"what\"], \"title\": \"Ground\", \"type\": \"object\", \"additionalProperties\": false}, \"Verdict\": {\"enum\": [\"yes\", \"no\"], \"title\": \"Verdict\", \"type\": \"string\"}}, \"additionalProperties\": false, \"description\": \"A question, weighed. Übergröße zählt.\", \"properties\": {\"reasons\": {\"description\": \"Why, before the verdict\", \"title\": \"Reasons\", \"type\": \"string\"}, \"grounds\": {\"items\": {\"$ref\": \"#/$defs/Ground\"}, \"title\": \"Grounds\", \"type\": \"array\"}, \"verdict\": {\"$ref\": \"#/$defs/Verdict\"}, \"also\": {\"anyOf\": [{\"type\": \"string\"}, {\"type\": \"null\"}], \"default\": null, \"title\": \"Also\"}}, \"required\": [\"reasons\", \"verdict\"], \"title\": \"Weighed\", \"type\": \"object\"}}}}"
+  },
+  {
+   "what": "claude-sonnet-5-5, a picture, Loose",
+   "model": "claude-sonnet-5-5",
+   "ask": {
+    "messages": [
+     {
+      "role": "system",
+      "content": "Look."
+     },
+     {
+      "role": "user",
+      "content": [
+       {
+        "part": "text",
+        "text": "What is this?"
+       },
+       {
+        "part": "picture",
+        "data": "data:image/png;base64,iVBORw0KGgo="
+       }
+      ]
+     }
+    ],
+    "form": {
+     "object": {
+      "name": "Loose",
+      "schema": "{\n  \"description\": \"Has an object of any members.\",\n  \"properties\": {\n    \"more\": {\n      \"additionalProperties\": {\n        \"type\": \"string\"\n      },\n      \"title\": \"More\",\n      \"type\": \"object\"\n    }\n  },\n  \"required\": [\n    \"more\"\n  ],\n  \"title\": \"Loose\",\n  \"type\": \"object\"\n}"
+     }
+    },
+    "most_tokens": 8192,
+    "temperature": 0.0
+   },
+   "body": "{\"model\": \"claude-sonnet-5-5\", \"max_tokens\": 8192, \"messages\": [{\"role\": \"user\", \"content\": [{\"type\": \"text\", \"text\": \"What is this?\"}, {\"type\": \"image\", \"source\": {\"type\": \"base64\", \"media_type\": \"image/png\", \"data\": \"iVBORw0KGgo=\"}}]}], \"system\": \"Look.\", \"thinking\": {\"type\": \"between_tools\"}, \"tools\": [{\"name\": \"Loose\", \"description\": \"Has an object of any members.\", \"input_schema\": {\"description\": \"Has an object of any members.\", \"properties\": {\"more\": {\"additionalProperties\": {\"type\": \"string\"}, \"title\": \"More\", \"type\": \"object\"}}, \"required\": [\"more\"], \"title\": \"Loose\", \"type\": \"object\"}}], \"tool_choice\": {\"type\": \"auto\"}}"
+  },
+  {
+   "what": "claude-haiku-5-5, neighbours of one role, Weighed",
+   "model": "claude-haiku-5-5",
+   "ask": {
+    "messages": [
+     {
+      "role": "system",
+      "content": "A"
+     },
+     {
+      "role": "system",
+      "content": "B"
+     },
+     {
+      "role": "user",
+      "content": "C"
+     },
+     {
+      "role": "assistant",
+      "content": "D"
+     },
+     {
+      "role": "user",
+      "content": "E"
+     },
+     {
+      "role": "user",
+      "content": "F"
+     }
+    ],
+    "form": {
+     "object": {
+      "name": "Weighed",
+      "schema": "{\n  \"$defs\": {\n    \"Ground\": {\n      \"description\": \"One ground.\",\n      \"properties\": {\n        \"what\": {\n          \"description\": \"What it says\",\n          \"minLength\": 1,\n          \"title\": \"What\",\n          \"type\": \"string\"\n        },\n        \"weight\": {\n          \"default\": 0.5,\n          \"maximum\": 1.0,\n          \"minimum\": 0.0,\n          \"title\": \"Weight\",\n          \"type\": \"number\"\n        }\n      },\n      \"required\": [\n        \"what\"\n      ],\n      \"title\": \"Ground\",\n      \"type\": \"object\"\n    },\n    \"Verdict\": {\n      \"enum\": [\n        \"yes\",\n        \"no\"\n      ],\n      \"title\": \"Verdict\",\n      \"type\": \"string\"\n    }\n  },\n  \"additionalProperties\": false,\n  \"description\": \"A question, weighed. Übergröße zählt.\",\n  \"properties\": {\n    \"reasons\": {\n      \"description\": \"Why, before the verdict\",\n      \"title\": \"Reasons\",\n      \"type\": \"string\"\n    },\n    \"grounds\": {\n      \"items\": {\n        \"$ref\": \"#/$defs/Ground\"\n      },\n      \"maxItems\": 3,\n      \"title\": \"Grounds\",\n      \"type\": \"array\"\n    },\n    \"verdict\": {\n      \"$ref\": \"#/$defs/Verdict\"\n    },\n    \"also\": {\n      \"anyOf\": [\n        {\n          \"type\": \"string\"\n        },\n        {\n          \"type\": \"null\"\n        }\n      ],\n      \"default\": null,\n      \"title\": \"Also\"\n    }\n  },\n  \"required\": [\n    \"reasons\",\n    \"verdict\"\n  ],\n  \"title\": \"Weighed\",\n  \"type\": \"object\"\n}"
+     }
+    },
+    "most_tokens": 8192,
+    "temperature": 0.0
+   },
+   "body": "{\"model\": \"claude-haiku-5-5\", \"max_tokens\": 8192, \"messages\": [{\"role\": \"user\", \"content\": \"C\"}, {\"role\": \"assistant\", \"content\": \"D\"}, {\"role\": \"user\", \"content\": \"E\"}, {\"role\": \"user\", \"content\": \"F\"}], \"system\": \"A\\n\\nB\", \"thinking\": {\"type\": \"disabled\"}, \"output_config\": {\"format\": {\"type\": \"json_schema\", \"schema\": {\"$defs\": {\"Ground\": {\"description\": \"One ground.\", \"properties\": {\"what\": {\"description\": \"What it says\", \"title\": \"What\", \"type\": \"string\"}, \"weight\": {\"default\": 0.5, \"title\": \"Weight\", \"type\": \"number\"}}, \"required\": [\"what\"], \"title\": \"Ground\", \"type\": \"object\", \"additionalProperties\": false}, \"Verdict\": {\"enum\": [\"yes\", \"no\"], \"title\": \"Verdict\", \"type\": \"string\"}}, \"additionalProperties\": false, \"description\": \"A question, weighed. Übergröße zählt.\", \"properties\": {\"reasons\": {\"description\": \"Why, before the verdict\", \"title\": \"Reasons\", \"type\": \"string\"}, \"grounds\": {\"items\": {\"$ref\": \"#/$defs/Ground\"}, \"title\": \"Grounds\", \"type\": \"array\"}, \"verdict\": {\"$ref\": \"#/$defs/Verdict\"}, \"also\": {\"anyOf\": [{\"type\": \"string\"}, {\"type\": \"null\"}], \"default\": null, \"title\": \"Also\"}}, \"required\": [\"reasons\", \"verdict\"], \"title\": \"Weighed\", \"type\": \"object\"}}}}"
+  },
+  {
+   "what": "claude-haiku-5-5, a picture, Loose",
+   "model": "claude-haiku-5-5",
+   "ask": {
+    "messages": [
+     {
+      "role": "system",
+      "content": "Look."
+     },
+     {
+      "role": "user",
+      "content": [
+       {
+        "part": "text",
+        "text": "What is this?"
+       },
+       {
+        "part": "picture",
+        "data": "data:image/png;base64,iVBORw0KGgo="
+       }
+      ]
+     }
+    ],
+    "form": {
+     "object": {
+      "name": "Loose",
+      "schema": "{\n  \"description\": \"Has an object of any members.\",\n  \"properties\": {\n    \"more\": {\n      \"additionalProperties\": {\n        \"type\": \"string\"\n      },\n      \"title\": \"More\",\n      \"type\": \"object\"\n    }\n  },\n  \"required\": [\n    \"more\"\n  ],\n  \"title\": \"Loose\",\n  \"type\": \"object\"\n}"
+     }
+    },
+    "most_tokens": 8192,
+    "temperature": 0.0
+   },
+   "body": "{\"model\": \"claude-haiku-5-5\", \"max_tokens\": 8192, \"messages\": [{\"role\": \"user\", \"content\": [{\"type\": \"text\", \"text\": \"What is this?\"}, {\"type\": \"image\", \"source\": {\"type\": \"base64\", \"media_type\": \"image/png\", \"data\": \"iVBORw0KGgo=\"}}]}], \"system\": \"Look.\", \"thinking\": {\"type\": \"disabled\"}, \"tools\": [{\"name\": \"Loose\", \"description\": \"Has an object of any members.\", \"input_schema\": {\"description\": \"Has an object of any members.\", \"properties\": {\"more\": {\"additionalProperties\": {\"type\": \"string\"}, \"title\": \"More\", \"type\": \"object\"}}, \"required\": [\"more\"], \"title\": \"Loose\", \"type\": \"object\"}}], \"tool_choice\": {\"type\": \"tool\", \"name\": \"Loose\"}}"
+  },
+  {
+   "what": "claude-sonnet-4-6, neighbours of one role, Weighed",
+   "model": "claude-sonnet-4-6",
+   "ask": {
+    "messages": [
+     {
+      "role": "system",
+      "content": "A"
+     },
+     {
+      "role": "system",
+      "content": "B"
+     },
+     {
+      "role": "user",
+      "content": "C"
+     },
+     {
+      "role": "assistant",
+      "content": "D"
+     },
+     {
+      "role": "user",
+      "content": "E"
+     },
+     {
+      "role": "user",
+      "content": "F"
+     }
+    ],
+    "form": {
+     "object": {
+      "name": "Weighed",
+      "schema": "{\n  \"$defs\": {\n    \"Ground\": {\n      \"description\": \"One ground.\",\n      \"properties\": {\n        \"what\": {\n          \"description\": \"What it says\",\n          \"minLength\": 1,\n          \"title\": \"What\",\n          \"type\": \"string\"\n        },\n        \"weight\": {\n          \"default\": 0.5,\n          \"maximum\": 1.0,\n          \"minimum\": 0.0,\n          \"title\": \"Weight\",\n          \"type\": \"number\"\n        }\n      },\n      \"required\": [\n        \"what\"\n      ],\n      \"title\": \"Ground\",\n      \"type\": \"object\"\n    },\n    \"Verdict\": {\n      \"enum\": [\n        \"yes\",\n        \"no\"\n      ],\n      \"title\": \"Verdict\",\n      \"type\": \"string\"\n    }\n  },\n  \"additionalProperties\": false,\n  \"description\": \"A question, weighed. Übergröße zählt.\",\n  \"properties\": {\n    \"reasons\": {\n      \"description\": \"Why, before the verdict\",\n      \"title\": \"Reasons\",\n      \"type\": \"string\"\n    },\n    \"grounds\": {\n      \"items\": {\n        \"$ref\": \"#/$defs/Ground\"\n      },\n      \"maxItems\": 3,\n      \"title\": \"Grounds\",\n      \"type\": \"array\"\n    },\n    \"verdict\": {\n      \"$ref\": \"#/$defs/Verdict\"\n    },\n    \"also\": {\n      \"anyOf\": [\n        {\n          \"type\": \"string\"\n        },\n        {\n          \"type\": \"null\"\n        }\n      ],\n      \"default\": null,\n      \"title\": \"Also\"\n    }\n  },\n  \"required\": [\n    \"reasons\",\n    \"verdict\"\n  ],\n  \"title\": \"Weighed\",\n  \"type\": \"object\"\n}"
+     }
+    },
+    "most_tokens": 8192,
+    "temperature": 0.0
+   },
+   "body": "{\"model\": \"claude-sonnet-4-6\", \"max_tokens\": 8192, \"messages\": [{\"role\": \"user\", \"content\": \"C\"}, {\"role\": \"assistant\", \"content\": \"D\"}, {\"role\": \"user\", \"content\": \"E\"}, {\"role\": \"user\", \"content\": \"F\"}], \"system\": \"A\\n\\nB\", \"output_config\": {\"format\": {\"type\": \"json_schema\", \"schema\": {\"$defs\": {\"Ground\": {\"description\": \"One ground.\", \"properties\": {\"what\": {\"description\": \"What it says\", \"title\": \"What\", \"type\": \"string\"}, \"weight\": {\"default\": 0.5, \"title\": \"Weight\", \"type\": \"number\"}}, \"required\": [\"what\"], \"title\": \"Ground\", \"type\": \"object\", \"additionalProperties\": false}, \"Verdict\": {\"enum\": [\"yes\", \"no\"], \"title\": \"Verdict\", \"type\": \"string\"}}, \"additionalProperties\": false, \"description\": \"A question, weighed. Übergröße zählt.\", \"properties\": {\"reasons\": {\"description\": \"Why, before the verdict\", \"title\": \"Reasons\", \"type\": \"string\"}, \"grounds\": {\"items\": {\"$ref\": \"#/$defs/Ground\"}, \"title\": \"Grounds\", \"type\": \"array\"}, \"verdict\": {\"$ref\": \"#/$defs/Verdict\"}, \"also\": {\"anyOf\": [{\"type\": \"string\"}, {\"type\": \"null\"}], \"default\": null, \"title\": \"Also\"}}, \"required\": [\"reasons\", \"verdict\"], \"title\": \"Weighed\", \"type\": \"object\"}}}}"
+  },
+  {
+   "what": "claude-sonnet-4-6, a picture, Loose",
+   "model": "claude-sonnet-4-6",
+   "ask": {
+    "messages": [
+     {
+      "role": "system",
+      "content": "Look."
+     },
+     {
+      "role": "user",
+      "content": [
+       {
+        "part": "text",
+        "text": "What is this?"
+       },
+       {
+        "part": "picture",
+        "data": "data:image/png;base64,iVBORw0KGgo="
+       }
+      ]
+     }
+    ],
+    "form": {
+     "object": {
+      "name": "Loose",
+      "schema": "{\n  \"description\": \"Has an object of any members.\",\n  \"properties\": {\n    \"more\": {\n      \"additionalProperties\": {\n        \"type\": \"string\"\n      },\n      \"title\": \"More\",\n      \"type\": \"object\"\n    }\n  },\n  \"required\": [\n    \"more\"\n  ],\n  \"title\": \"Loose\",\n  \"type\": \"object\"\n}"
+     }
+    },
+    "most_tokens": 8192,
+    "temperature": 0.0
+   },
+   "body": "{\"model\": \"claude-sonnet-4-6\", \"max_tokens\": 8192, \"messages\": [{\"role\": \"user\", \"content\": [{\"type\": \"text\", \"text\": \"What is this?\"}, {\"type\": \"image\", \"source\": {\"type\": \"base64\", \"media_type\": \"image/png\", \"data\": \"iVBORw0KGgo=\"}}]}], \"system\": \"Look.\", \"tools\": [{\"name\": \"Loose\", \"description\": \"Has an object of any members.\", \"input_schema\": {\"description\": \"Has an object of any members.\", \"properties\": {\"more\": {\"additionalProperties\": {\"type\": \"string\"}, \"title\": \"More\", \"type\": \"object\"}}, \"required\": [\"more\"], \"title\": \"Loose\", \"type\": \"object\"}}], \"tool_choice\": {\"type\": \"tool\", \"name\": \"Loose\"}}"
+  },
+  {
+   "what": "claude-fable-5-2, neighbours of one role, Weighed",
+   "model": "claude-fable-5-2",
+   "ask": {
+    "messages": [
+     {
+      "role": "system",
+      "content": "A"
+     },
+     {
+      "role": "system",
+      "content": "B"
+     },
+     {
+      "role": "user",
+      "content": "C"
+     },
+     {
+      "role": "assistant",
+      "content": "D"
+     },
+     {
+      "role": "user",
+      "content": "E"
+     },
+     {
+      "role": "user",
+      "content": "F"
+     }
+    ],
+    "form": {
+     "object": {
+      "name": "Weighed",
+      "schema": "{\n  \"$defs\": {\n    \"Ground\": {\n      \"description\": \"One ground.\",\n      \"properties\": {\n        \"what\": {\n          \"description\": \"What it says\",\n          \"minLength\": 1,\n          \"title\": \"What\",\n          \"type\": \"string\"\n        },\n        \"weight\": {\n          \"default\": 0.5,\n          \"maximum\": 1.0,\n          \"minimum\": 0.0,\n          \"title\": \"Weight\",\n          \"type\": \"number\"\n        }\n      },\n      \"required\": [\n        \"what\"\n      ],\n      \"title\": \"Ground\",\n      \"type\": \"object\"\n    },\n    \"Verdict\": {\n      \"enum\": [\n        \"yes\",\n        \"no\"\n      ],\n      \"title\": \"Verdict\",\n      \"type\": \"string\"\n    }\n  },\n  \"additionalProperties\": false,\n  \"description\": \"A question, weighed. Übergröße zählt.\",\n  \"properties\": {\n    \"reasons\": {\n      \"description\": \"Why, before the verdict\",\n      \"title\": \"Reasons\",\n      \"type\": \"string\"\n    },\n    \"grounds\": {\n      \"items\": {\n        \"$ref\": \"#/$defs/Ground\"\n      },\n      \"maxItems\": 3,\n      \"title\": \"Grounds\",\n      \"type\": \"array\"\n    },\n    \"verdict\": {\n      \"$ref\": \"#/$defs/Verdict\"\n    },\n    \"also\": {\n      \"anyOf\": [\n        {\n          \"type\": \"string\"\n        },\n        {\n          \"type\": \"null\"\n        }\n      ],\n      \"default\": null,\n      \"title\": \"Also\"\n    }\n  },\n  \"required\": [\n    \"reasons\",\n    \"verdict\"\n  ],\n  \"title\": \"Weighed\",\n  \"type\": \"object\"\n}"
+     }
+    },
+    "most_tokens": 8192,
+    "temperature": 0.0
+   },
+   "body": "{\"model\": \"claude-fable-5-2\", \"max_tokens\": 8192, \"messages\": [{\"role\": \"user\", \"content\": \"C\"}, {\"role\": \"assistant\", \"content\": \"D\"}, {\"role\": \"user\", \"content\": \"E\"}, {\"role\": \"user\", \"content\": \"F\"}], \"system\": \"A\\n\\nB\", \"output_config\": {\"effort\": \"low\", \"format\": {\"type\": \"json_schema\", \"schema\": {\"$defs\": {\"Ground\": {\"description\": \"One ground.\", \"properties\": {\"what\": {\"description\": \"What it says\", \"title\": \"What\", \"type\": \"string\"}, \"weight\": {\"default\": 0.5, \"title\": \"Weight\", \"type\": \"number\"}}, \"required\": [\"what\"], \"title\": \"Ground\", \"type\": \"object\", \"additionalProperties\": false}, \"Verdict\": {\"enum\": [\"yes\", \"no\"], \"title\": \"Verdict\", \"type\": \"string\"}}, \"additionalProperties\": false, \"description\": \"A question, weighed. Übergröße zählt.\", \"properties\": {\"reasons\": {\"description\": \"Why, before the verdict\", \"title\": \"Reasons\", \"type\": \"string\"}, \"grounds\": {\"items\": {\"$ref\": \"#/$defs/Ground\"}, \"title\": \"Grounds\", \"type\": \"array\"}, \"verdict\": {\"$ref\": \"#/$defs/Verdict\"}, \"also\": {\"anyOf\": [{\"type\": \"string\"}, {\"type\": \"null\"}], \"default\": null, \"title\": \"Also\"}}, \"required\": [\"reasons\", \"verdict\"], \"title\": \"Weighed\", \"type\": \"object\"}}}}"
+  },
+  {
+   "what": "claude-fable-5-2, a picture, Loose",
+   "model": "claude-fable-5-2",
+   "ask": {
+    "messages": [
+     {
+      "role": "system",
+      "content": "Look."
+     },
+     {
+      "role": "user",
+      "content": [
+       {
+        "part": "text",
+        "text": "What is this?"
+       },
+       {
+        "part": "picture",
+        "data": "data:image/png;base64,iVBORw0KGgo="
+       }
+      ]
+     }
+    ],
+    "form": {
+     "object": {
+      "name": "Loose",
+      "schema": "{\n  \"description\": \"Has an object of any members.\",\n  \"properties\": {\n    \"more\": {\n      \"additionalProperties\": {\n        \"type\": \"string\"\n      },\n      \"title\": \"More\",\n      \"type\": \"object\"\n    }\n  },\n  \"required\": [\n    \"more\"\n  ],\n  \"title\": \"Loose\",\n  \"type\": \"object\"\n}"
+     }
+    },
+    "most_tokens": 8192,
+    "temperature": 0.0
+   },
+   "body": "{\"model\": \"claude-fable-5-2\", \"max_tokens\": 8192, \"messages\": [{\"role\": \"user\", \"content\": [{\"type\": \"text\", \"text\": \"What is this?\"}, {\"type\": \"image\", \"source\": {\"type\": \"base64\", \"media_type\": \"image/png\", \"data\": \"iVBORw0KGgo=\"}}]}], \"system\": \"Look.\", \"output_config\": {\"effort\": \"low\"}, \"tools\": [{\"name\": \"Loose\", \"description\": \"Has an object of any members.\", \"input_schema\": {\"description\": \"Has an object of any members.\", \"properties\": {\"more\": {\"additionalProperties\": {\"type\": \"string\"}, \"title\": \"More\", \"type\": \"object\"}}, \"required\": [\"more\"], \"title\": \"Loose\", \"type\": \"object\"}}], \"tool_choice\": {\"type\": \"auto\"}}"
+  },
+  {
+   "what": "claude-3-5-haiku-latest, neighbours of one role, Weighed",
+   "model": "claude-3-5-haiku-latest",
+   "ask": {
+    "messages": [
+     {
+      "role": "system",
+      "content": "A"
+     },
+     {
+      "role": "system",
+      "content": "B"
+     },
+     {
+      "role": "user",
+      "content": "C"
+     },
+     {
+      "role": "assistant",
+      "content": "D"
+     },
+     {
+      "role": "user",
+      "content": "E"
+     },
+     {
+      "role": "user",
+      "content": "F"
+     }
+    ],
+    "form": {
+     "object": {
+      "name": "Weighed",
+      "schema": "{\n  \"$defs\": {\n    \"Ground\": {\n      \"description\": \"One ground.\",\n      \"properties\": {\n        \"what\": {\n          \"description\": \"What it says\",\n          \"minLength\": 1,\n          \"title\": \"What\",\n          \"type\": \"string\"\n        },\n        \"weight\": {\n          \"default\": 0.5,\n          \"maximum\": 1.0,\n          \"minimum\": 0.0,\n          \"title\": \"Weight\",\n          \"type\": \"number\"\n        }\n      },\n      \"required\": [\n        \"what\"\n      ],\n      \"title\": \"Ground\",\n      \"type\": \"object\"\n    },\n    \"Verdict\": {\n      \"enum\": [\n        \"yes\",\n        \"no\"\n      ],\n      \"title\": \"Verdict\",\n      \"type\": \"string\"\n    }\n  },\n  \"additionalProperties\": false,\n  \"description\": \"A question, weighed. Übergröße zählt.\",\n  \"properties\": {\n    \"reasons\": {\n      \"description\": \"Why, before the verdict\",\n      \"title\": \"Reasons\",\n      \"type\": \"string\"\n    },\n    \"grounds\": {\n      \"items\": {\n        \"$ref\": \"#/$defs/Ground\"\n      },\n      \"maxItems\": 3,\n      \"title\": \"Grounds\",\n      \"type\": \"array\"\n    },\n    \"verdict\": {\n      \"$ref\": \"#/$defs/Verdict\"\n    },\n    \"also\": {\n      \"anyOf\": [\n        {\n          \"type\": \"string\"\n        },\n        {\n          \"type\": \"null\"\n        }\n      ],\n      \"default\": null,\n      \"title\": \"Also\"\n    }\n  },\n  \"required\": [\n    \"reasons\",\n    \"verdict\"\n  ],\n  \"title\": \"Weighed\",\n  \"type\": \"object\"\n}"
+     }
+    },
+    "most_tokens": 8192,
+    "temperature": 0.0
+   },
+   "body": "{\"model\": \"claude-3-5-haiku-latest\", \"max_tokens\": 8192, \"messages\": [{\"role\": \"user\", \"content\": \"C\"}, {\"role\": \"assistant\", \"content\": \"D\"}, {\"role\": \"user\", \"content\": \"E\"}, {\"role\": \"user\", \"content\": \"F\"}], \"system\": \"A\\n\\nB\", \"tools\": [{\"name\": \"Weighed\", \"description\": \"A question, weighed. Übergröße zählt.\", \"input_schema\": {\"$defs\": {\"Ground\": {\"description\": \"One ground.\", \"properties\": {\"what\": {\"description\": \"What it says\", \"minLength\": 1, \"title\": \"What\", \"type\": \"string\"}, \"weight\": {\"default\": 0.5, \"maximum\": 1.0, \"minimum\": 0.0, \"title\": \"Weight\", \"type\": \"number\"}}, \"required\": [\"what\"], \"title\": \"Ground\", \"type\": \"object\"}, \"Verdict\": {\"enum\": [\"yes\", \"no\"], \"title\": \"Verdict\", \"type\": \"string\"}}, \"additionalProperties\": false, \"description\": \"A question, weighed. Übergröße zählt.\", \"properties\": {\"reasons\": {\"description\": \"Why, before the verdict\", \"title\": \"Reasons\", \"type\": \"string\"}, \"grounds\": {\"items\": {\"$ref\": \"#/$defs/Ground\"}, \"maxItems\": 3, \"title\": \"Grounds\", \"type\": \"array\"}, \"verdict\": {\"$ref\": \"#/$defs/Verdict\"}, \"also\": {\"anyOf\": [{\"type\": \"string\"}, {\"type\": \"null\"}], \"default\": null, \"title\": \"Also\"}}, \"required\": [\"reasons\", \"verdict\"], \"title\": \"Weighed\", \"type\": \"object\"}}], \"tool_choice\": {\"type\": \"tool\", \"name\": \"Weighed\"}}"
+  },
+  {
+   "what": "claude-3-5-haiku-latest, a picture, Loose",
+   "model": "claude-3-5-haiku-latest",
+   "ask": {
+    "messages": [
+     {
+      "role": "system",
+      "content": "Look."
+     },
+     {
+      "role": "user",
+      "content": [
+       {
+        "part": "text",
+        "text": "What is this?"
+       },
+       {
+        "part": "picture",
+        "data": "data:image/png;base64,iVBORw0KGgo="
+       }
+      ]
+     }
+    ],
+    "form": {
+     "object": {
+      "name": "Loose",
+      "schema": "{\n  \"description\": \"Has an object of any members.\",\n  \"properties\": {\n    \"more\": {\n      \"additionalProperties\": {\n        \"type\": \"string\"\n      },\n      \"title\": \"More\",\n      \"type\": \"object\"\n    }\n  },\n  \"required\": [\n    \"more\"\n  ],\n  \"title\": \"Loose\",\n  \"type\": \"object\"\n}"
+     }
+    },
+    "most_tokens": 8192,
+    "temperature": 0.0
+   },
+   "body": "{\"model\": \"claude-3-5-haiku-latest\", \"max_tokens\": 8192, \"messages\": [{\"role\": \"user\", \"content\": [{\"type\": \"text\", \"text\": \"What is this?\"}, {\"type\": \"image\", \"source\": {\"type\": \"base64\", \"media_type\": \"image/png\", \"data\": \"iVBORw0KGgo=\"}}]}], \"system\": \"Look.\", \"tools\": [{\"name\": \"Loose\", \"description\": \"Has an object of any members.\", \"input_schema\": {\"description\": \"Has an object of any members.\", \"properties\": {\"more\": {\"additionalProperties\": {\"type\": \"string\"}, \"title\": \"More\", \"type\": \"object\"}}, \"required\": [\"more\"], \"title\": \"Loose\", \"type\": \"object\"}}], \"tool_choice\": {\"type\": \"tool\", \"name\": \"Loose\"}}"
+  }
+ ]
+}

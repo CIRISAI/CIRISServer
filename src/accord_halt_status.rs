@@ -195,10 +195,59 @@ fn spawn_held_reader(engine: &Arc<Engine>, held: &Arc<HeldReading>) {
     }
 }
 
+/// The readings the reader threads of this process keep, each with the engine
+/// it is of. A node has one; a test binary has many.
+static READINGS: std::sync::Mutex<Vec<(std::sync::Weak<Engine>, std::sync::Weak<HeldReading>)>> =
+    std::sync::Mutex::new(Vec::new());
+
+fn note_reading(engine: &Arc<Engine>, held: &Arc<HeldReading>) {
+    let mut g = READINGS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    g.retain(|(e, h)| e.strong_count() > 0 && h.strong_count() > 0);
+    g.push((Arc::downgrade(engine), Arc::downgrade(held)));
+}
+
+/// What the reader thread of `engine` has read within [`HELD_READ_FRESH`].
+fn read_already(engine: &Arc<Engine>) -> Option<Result<Option<Value>, String>> {
+    let held = {
+        let g = READINGS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.iter().rev().find(|(e, _)| std::ptr::eq(e.as_ptr(), Arc::as_ptr(engine))).and_then(|(_, h)| h.upgrade())
+    };
+    held.and_then(|h| h.fresh()).map(|(_, r)| r)
+}
+
+/// **Does a halt stand here, for a host that is about to let a unit act?**
+/// (CC 2.7.11: "the host reads the latch before every effect".) Both places a
+/// halt can stand in are read: the file ([`crate::halt_gate`]) and the held row,
+/// which is how one comes over the mesh.
+///
+/// The row is answered from the reader thread, at most three seconds old and
+/// read again at once when accord traffic arrives. The store is asked only where
+/// that has nothing fresh, and then for at most `within`: a read before each act
+/// with a limit of one second timed out on a busy phone, and an assistant stood
+/// still 68 times under no halt at all.
+///
+/// # Errors
+/// It could not be told. That is no "no": the caller lets nothing act.
+pub(crate) async fn stands(engine: &Arc<Engine>, within: std::time::Duration) -> Result<bool, String> {
+    if crate::halt_gate::in_effect() {
+        return Ok(true);
+    }
+    let read = match read_already(engine) {
+        Some(r) => r,
+        None => match tokio::time::timeout(within, held_halt(engine)).await {
+            Ok(r) => r,
+            // The store was busy. The thread may have got through meanwhile.
+            Err(_) => read_already(engine).unwrap_or_else(|| Err("the store did not answer in time".to_owned())),
+        },
+    };
+    Ok(read?.is_some())
+}
+
 /// The route, for [`crate::accord::router_with_halt`].
 pub fn router(engine: Arc<Engine>, home: Option<PathBuf>) -> Router {
     let held = Arc::new(HeldReading::default());
     spawn_held_reader(&engine, &held);
+    note_reading(&engine, &held);
     Router::new()
         .route("/v1/accord/halt-status", axum::routing::get(halt_status))
         .route("/v1/accord/rows", axum::routing::post(put_accord_row))

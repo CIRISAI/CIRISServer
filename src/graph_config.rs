@@ -349,6 +349,8 @@ pub struct ConfigSnapshot {
     /// a recant out of the live set, so a plain `scores` after a recant is
     /// refused; a `supersedes` naming the dead row is admitted.
     heads: std::collections::HashMap<String, ChainHead>,
+    /// The keys for which claims stand and none is in force ([`Self::undecided`]).
+    undecided: std::collections::HashSet<String>,
     loaded_at: std::time::Instant,
     /// Ordinal of the scan that produced this snapshot (see [`SCANS`]).
     pub scan: u64,
@@ -365,6 +367,15 @@ impl ConfigSnapshot {
     #[must_use]
     pub fn rows(&self) -> usize {
         self.rows.len()
+    }
+
+    /// Whether something was said for `key` that gives no single answer: two
+    /// claims stand, or the row in force does not read. [`Self::get`] answers as
+    /// if nothing had been said, which is right for a default and wrong for a
+    /// switch somebody may have thrown (see [`value_strict`]).
+    #[must_use]
+    pub fn undecided(&self, key: &str) -> bool {
+        self.undecided.contains(key)
     }
 
     /// The newest live entry for `key`, unless it is a tombstone.
@@ -799,11 +810,13 @@ async fn live_rows_62(engine: &Arc<Engine>, node_key_id: &str, scan: u64) -> Res
     let live = live_config_settled(engine, node_key_id).await?;
     let mut rows = Vec::new();
     let mut heads = std::collections::HashMap::new();
+    let mut undecided = std::collections::HashSet::new();
     for (key, state) in &live.live {
         match state {
             ConfigLive::InForce { row, .. } => {
                 let Some((_, entry, asserted_at)) = config_row_62(engine, row).await else {
                     tracing::warn!(key, row = %row.hex(), "config: the row in force does not read as a config entry; the default applies");
+                    undecided.insert(key.clone());
                     continue;
                 };
                 heads.insert(
@@ -815,6 +828,7 @@ async fn live_rows_62(engine: &Arc<Engine>, node_key_id: &str, scan: u64) -> Res
             ConfigLive::Unset => {}
             ConfigLive::Undecided(claims) => {
                 tracing::warn!(key, claims = claims.len(), "config: no single claim is in force for this key; the default applies");
+                undecided.insert(key.clone());
             }
         }
     }
@@ -822,6 +836,7 @@ async fn live_rows_62(engine: &Arc<Engine>, node_key_id: &str, scan: u64) -> Res
         node_key_id: node_key_id.to_owned(),
         rows,
         heads,
+        undecided,
         loaded_at: std::time::Instant::now(),
         scan,
     })
@@ -994,6 +1009,7 @@ async fn live_config_rows(engine: &Arc<Engine>) -> Result<ConfigSnapshot> {
         node_key_id: node_key_id.to_owned(),
         rows: out,
         heads,
+        undecided: std::collections::HashSet::new(),
         loaded_at: std::time::Instant::now(),
         scan,
     })

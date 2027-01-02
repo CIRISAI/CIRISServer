@@ -125,10 +125,10 @@ pub enum Row {
 pub enum Unsigned {
     /// The owner's setting for this kind says not to sign.
     SwitchedOff,
-    /// Nothing came back, and the node's store has no form for a row that says
-    /// so.
+    /// No whole answer came back, so there are no bytes to describe, and the
+    /// node's store has no form for a row that says so.
     NothingCameBack,
-    /// The store refused the row, or it did not read back.
+    /// The store refused the row, or it did not read back, or not in time.
     Refused,
 }
 
@@ -196,6 +196,21 @@ pub struct Refusal {
     /// signed row too.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub captures: Vec<Capture>,
+}
+
+impl Refusal {
+    /// With nothing beyond who, why and the words for a person.
+    #[must_use]
+    pub fn new(whose: Whose, reason: impl Into<String>, text: impl Into<String>) -> Self {
+        Self { whose, reason: reason.into(), text: text.into(), detail: None, retry_after_ms: None, captures: Vec::new() }
+    }
+
+    /// With `detail` for a log.
+    #[must_use]
+    pub fn detail(mut self, detail: impl Into<String>) -> Self {
+        self.detail = Some(detail.into());
+        self
+    }
 }
 
 impl fmt::Display for Refusal {

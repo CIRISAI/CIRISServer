@@ -1,0 +1,4 @@
+# The digest that names an adapter is taken over the bytes of its files
+# (`tools/gen_units.py`), so these are the same on every system.
+src/units/** text eol=lf
+python/ciris_server/units/*.cbor -text

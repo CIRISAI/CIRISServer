@@ -193,7 +193,9 @@ base64     = "0.22"
 image      = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif"] }
 thumbhash  = "0.1"
 serde      = { version = "1", features = ["derive"] } # holonomic scoreboard model (benchmarks::)
-serde_json = "1"
+# raw_value: a model writes an object's members in the order it reads them, so a
+# form for its answer keeps its order (`src/units/model/json.rs`).
+serde_json = { version = "1", features = ["raw_value"] }
 # glibc's own allocator accounting (`mallinfo2`), for the one question no read
 # of /proc/<pid> can answer: live (`uordblks`) vs freed-but-held (`fordblks`).
 # Runtime-gated behind `--diagnostics` and loopback-only; the same instrument
@@ -233,6 +235,8 @@ pbkdf2     = { version = "0.12", default-features = false }
 hmac       = "0.12"  # CIRISServer#394 — the session-token MAC (the agent bcrypt-verifies its API keys; a self-verifying MAC is the stateless analogue)
 subtle     = "2"     # constant-time password-hash compare (the agent's hmac.compare_digest)
 ed25519-dalek = "2"
+# A call to a service outside the mesh, as the node and whoever asks it say it.
+ciris-units   = { path = "crates/ciris-units" }
 # Already in the locked graph transitively (ed25519-dalek, the ML-KEM/DSA stack and
 # rustls all pull it); a DIRECT dep so the transient authorizer open in identity.rs
 # can WIPE the portable seeds it read rather than trusting the optimizer not to

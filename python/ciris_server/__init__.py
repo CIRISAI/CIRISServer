@@ -23,6 +23,11 @@ submodule ``ciris_server._native`` (``[tool.maturin] module-name``). This
 * ``agent_who_decides(what, asked_ms)`` and ``agent_has_decided(what, asked_ms,
   outcome, why=None)``: what the agent decides once for all those places, its
   wakeup and its shutdown;
+* ``units()``, ``unit_ask(ask)``, ``unit_keep(unit, name, setting, secret=None)``
+  and ``unit_forget(unit, name)``: the adapters the node runs to ask services
+  outside the mesh, as JSON. The node holds the keys, makes the call and signs
+  what was answered (``crates/ciris-units``). ``unit_ask`` returns when the call
+  is over: never call it on an event loop;
 * (rev 16) the agent's remaining day-one names: ``resolve_bearer``,
   ``egress_scrub``, ``consent_disclosure``; and ``main`` (the node's command
   line, what the ``ciris-server`` scripts and ``python -m ciris_server`` run);
@@ -148,6 +153,10 @@ __all__ = [
     "agent_graph_changes",
     "agent_who_decides",
     "agent_has_decided",
+    "units",
+    "unit_ask",
+    "unit_keep",
+    "unit_forget",
     "reset_engine",
     "engine_teardown_wait",
     "engine_teardowns_in_flight",

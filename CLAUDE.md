@@ -159,6 +159,27 @@ $P down   --work W                                # the home is kept; `up` start
   `NOT_ON_READ_API` in `tools/gen_routes.py`, because the table is checked
   against a node booted without them.
 
+## The adapters the node runs (`src/units`, `crates/ciris-units`)
+
+An adapter asks a service outside the mesh (a model, a search service). The
+node runs it, holds its key and signs what it was answered (CC 3.1.9.4).
+`src/units/mod.rs` says how the door works and how an adapter is added.
+
+- **After any edit below `src/units/<id>/`, run `python3 tools/gen_units.py`**,
+  before compiling: the manifest (`python/ciris_server/units/<id>.cbor`) is
+  compiled in, and its digest names the adapter in every row it gets. Tests and
+  fixtures stand outside the folder, so that they make no other adapter.
+- An adapter reaches the outside through `Outside::ask` alone. The halt is read
+  there, before each request and whoever asks, and a secret is opened only
+  after that. Give an adapter no client of its own.
+- What an adapter sends to a model is compared with what the agent's Python
+  client sent (`tests/fixtures/model_requests.json`). A change of a prompt's
+  words or of a member's order is a change of behaviour: models were tried with
+  the old ones.
+- No text of a question, an answer or a key goes into a row, a log line or a
+  refusal. Refusals carry the status and the service's code words; serde's
+  errors quote what they read, so they are never passed on.
+
 ## Rows a released client already decodes
 
 - A member added to such a row is LEFT OUT when the node has no value for
