@@ -771,6 +771,7 @@ KNOWN_UNLOCALIZED: Tuple[str, ...] = (
     "units.keys_unreadable",
     "units.late",
     "units.no_model",
+    "units.no_service",
     "units.no_such_model",
     "units.no_such_tool",
     "units.no_such_unit",

@@ -84,7 +84,10 @@ struct Here {
 
 impl Here {
     fn of(node: Node) -> Self {
-        let door = NodeDoor::open(Arc::clone(&node.engine), &node.home.join("data")).expect("the door");
+        let data = node.home.join("data");
+        // As a boot does before it opens anything.
+        std::fs::create_dir_all(&data).expect("the data folder");
+        let door = NodeDoor::open(Arc::clone(&node.engine), &data).expect("the door");
         let routes = ciris_server::units::router(Arc::clone(&door));
         Self { node, door, routes }
     }
@@ -490,4 +493,69 @@ async fn two_claims(engine: &Arc<Engine>, key: &str) {
         engine.put_edition2_statement(&statement, None).await.expect("put");
     }
     ciris_server::graph_config::invalidate();
+}
+
+/// A page as SearXNG gives it, and an article as the encyclopaedia does.
+const PAGES: &str = r#"{"results":[{"title":"A PAGE","url":"https://example.org/a","content":"What stands on it"}]}"#;
+const ARTICLES: &str = r#"{"query":{"pages":[{"index":1,"title":"An ARTICLE","fullurl":"https://de.wikipedia.org/wiki/A","extract":"Its first sentence."}]}}"#;
+
+fn the_search() -> Call {
+    Call::tool("web:search", json!({ "query": "SOUGHT words" }).as_object().cloned().expect("arguments"), "")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_search_asks_the_owners_services_and_the_node_signs_for_each() {
+    let here = Here::of(node("units-search", 0x6a, None).await);
+    let (engine, book) = (Service::start().await, Service::start().await);
+    engine.says(&[(200, PAGES)]);
+    book.says(&[(200, ARTICLES)]);
+    // The one in the world is left out: a test asks nobody outside.
+    for (name, setting) in [
+        ("searxng", json!({ "address": engine.at })),
+        ("mwmbl", json!({ "address": "" })),
+        ("wikipedia", json!({ "address": format!("{}/{{language}}", book.at) })),
+        ("language", json!({ "code": "de" })),
+    ] {
+        let said = here.owner("PUT", &format!("/v1/units/search/settings/{name}"), Some(json!({ "setting": setting }))).await;
+        assert_eq!(said, (StatusCode::OK, json!({ "kept": true })), "{name}");
+    }
+    let reviewed = by(Purpose::Act { reviewed: the_search().fingerprint().unwrap() });
+
+    let answer = ask(&here.door, the_search(), reviewed.clone()).await.expect("found");
+    assert_eq!(answer.said["results"][0]["title"]["untrusted_text"], "A PAGE", "{}", answer.said);
+    assert_eq!(answer.said["encyclopedia"][0]["title"]["untrusted_text"], "An ARTICLE", "{}", answer.said);
+    let (asked, looked_up) = (engine.got(), book.got());
+    assert_eq!((asked.len(), asked[0].path.as_str()), (1, "/search?q=SOUGHT+words&format=json&language=de"));
+    assert!(looked_up.len() == 1 && looked_up[0].path.starts_with("/de/w/api.php?action=query&"), "{looked_up:?}");
+
+    // A row for each that answered. What was looked for stands in none.
+    let rows = here.rows().await;
+    let text = |row: &AdmittedRow, name: &str| row.payload.get_text(name).and_then(|v| v.as_text()).map(str::to_owned).unwrap_or_default();
+    let mut endpoints: Vec<_> = rows.iter().map(|(r, _)| text(r, "endpoint")).collect();
+    endpoints.sort();
+    let host = |s: &Service| s.at.trim_start_matches("http://").to_owned();
+    let mut want = vec![format!("{}/search", host(&engine)), format!("{}/de/w/api.php", host(&book))];
+    want.sort();
+    assert_eq!(endpoints, want);
+    for (row, bytes) in &rows {
+        assert_eq!((text(row, "dimension").as_str(), text(row, "status").as_str()), ("observation:result:search:v1", "answered"));
+        assert!(!holds(bytes, "SOUGHT") && !holds(bytes, "A PAGE") && !holds(bytes, "ARTICLE"));
+    }
+
+    // One that wants no more questions is signed for, named, and left alone.
+    engine.says(&[(429, "")]);
+    for asked in [1, 0] {
+        let answer = ask(&here.door, the_search(), reviewed.clone()).await.expect("the encyclopaedia still answers");
+        assert_eq!(answer.said["left_out"], json!(["your own SearXNG takes no more questions from here for now"]), "{}", answer.said);
+        assert_eq!(engine.got().len(), asked);
+    }
+    assert_eq!(here.rows().await.len(), 2 + 1 + 2);
+    book.got();
+
+    // Under a halt neither is asked, and it is the halt that is told.
+    let family = ciris_server::accord_halt_status::ACCORD_FAMILY_KEY_ID;
+    here.node.engine.federation_directory().set_active_halt(family, "ab12", None).await.expect("a halt");
+    let no = ask(&here.door, the_search(), Asker::Person).await.expect_err("halted");
+    assert_eq!((no.whose, no.reason.as_str()), (Whose::Node, "admission_halted"));
+    assert!(engine.got().is_empty() && book.got().is_empty());
 }

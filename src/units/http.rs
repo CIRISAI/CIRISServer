@@ -236,6 +236,13 @@ pub(super) fn allowed(address: &Url, owners_own: bool) -> bool {
         }
 }
 
+/// `path` below the base address of a service.
+pub(super) fn below(base: &Url, path: &str) -> Url {
+    let mut address = base.clone();
+    address.set_path(&format!("{}/{path}", base.path().trim_end_matches('/')));
+    address
+}
+
 /// The body without its coding, never more than `most` bytes of it: a small
 /// answer can unfold into a very long one.
 fn unfold(coding: &str, body: Vec<u8>, most: usize) -> Result<Vec<u8>, NoReply> {

@@ -39,6 +39,7 @@ mod http;
 mod model;
 mod observation;
 mod routes;
+mod search;
 mod secrets;
 
 pub use door::{current, NodeDoor};
@@ -109,5 +110,5 @@ struct Given<'a> {
 
 /// The adapters of this build.
 fn built_in() -> Vec<Box<dyn Unit>> {
-    vec![Box::new(model::Model::new())]
+    vec![Box::new(model::Model::new()), Box::new(search::Search::new())]
 }

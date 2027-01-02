@@ -264,6 +264,15 @@ scenario is `names`; with a device, use the field peer above.
 - Every entry point called from Python releases the GIL and blocks its
   caller with no timeout. A host must not call one on its event loop.
 
+## A test that starts a node in its own process
+
+- One at a time: CI runs the suites with the default number of threads, and a
+  process keeps one node key. Take a lock for the whole test
+  (`ONE_AT_A_TIME` in `tests/local_brain.rs`).
+- A second serve is a restart. It needs the first one's home (another is
+  refused, `node_key_conflict`) and answers at the first one's address (of
+  `set_listen_override` the first call wins).
+
 ## Reporting a check
 
 - `cmd | grep … | head` reports the exit code of `head`, and a `head` can cut

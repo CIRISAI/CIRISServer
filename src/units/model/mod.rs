@@ -23,7 +23,7 @@ use reqwest::Url;
 use serde_json::{json, Value};
 
 use super::door::Outside;
-use super::http::{allowed, near, Request, Secret};
+use super::http::{allowed, below, near, Request, Secret};
 use super::{About, Given, Unit};
 
 mod anthropic;
@@ -241,13 +241,6 @@ fn read(setting: &Value) -> Result<(OwnersModel, Url), &'static str> {
         return Err("`more` cannot set `messages` or `stream`");
     }
     Ok((m, address))
-}
-
-/// `path` below the base address of a service.
-fn below(base: &Url, path: &str) -> Url {
-    let mut address = base.clone();
-    address.set_path(&format!("{}/{path}", base.path().trim_end_matches('/')));
-    address
 }
 
 /// Whether each picture of `m` comes with its bytes. An address would have the

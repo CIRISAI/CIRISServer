@@ -2,14 +2,13 @@
 //!
 //! | test | what it proves |
 //! |---|---|
-//! | `a_brain_in_this_process_is_served_as_a_brain_at_an_address_is` | the real `serve_with_adapter` on a fresh home, the adapter naming a brain in this process. The home's key is registered as an agent's and the node takes a key of its own. `GET /v1/system/health` carries the brain's half. A request the node does not serve, a method the node does not serve on one of its own paths, the `/v1/memory` writes and the drawn graph all reach the brain's router with method, path, query, headers and body; the node's own routes still answer from the node. The conformance word says the agent's routes are on this port. On a stop the brain is told first, while the read API still answers; `stop()` runs after. |
-//! | `the_wait_for_the_brain_before_a_stop_ends_at_the_time_it_named` | a second serve in the same process, whose brain never returns from `before_stop`: the stop goes on when the brain's time is over. |
+//! | `a_brain_in_this_process_is_served_as_a_brain_at_an_address_is` | the real `serve_with_adapter` on a fresh home, the adapter naming a brain in this process. The home's key is registered as an agent's and the node takes a key of its own. `GET /v1/system/health` carries the brain's half. A request the node does not serve, a method the node does not serve on one of its own paths, the `/v1/memory` writes and the drawn graph all reach the brain's router with method, path, query, headers and body; the node's own routes still answer from the node. The conformance word says the agent's routes are on this port. On a stop the brain is told first, while the read API still answers; `stop()` runs after. Then the node starts again in the same process on the same home, as an agent's restart does, with a brain that never returns from `before_stop`: the stop goes on when the brain's time is over. |
 //! | `a_brain_here_and_a_brain_at_an_address_together_are_a_named_boot_error` | both named: refused before anything is opened. |
 //! | `the_door_keeps_what_the_proxy_refuses` | a request that carries the forwarded-by header, or hides a plain character in its path, reaches no brain; the headers that name a signed-in person are removed. |
 //! | `health_folds_the_brain_in_this_process_as_it_folds_an_upstream` | the router alone: the brain's cognitive fields and its degradation are folded in, `node` stays the node's, a brain that says nothing or takes longer than three seconds is reported attached and not reachable. |
 //! | `memory_writes_and_the_drawn_graph_go_to_the_brain_here` | the memory router on a real Engine: the four write methods on the memory paths and `GET /v1/memory/visualize/graph` reach the brain's router; the reads stay the node's. |
 //!
-//! `timeout 900 cargo test --test local_brain -- --test-threads=1`
+//! `timeout 900 cargo test --test local_brain`
 
 mod rooms_support;
 
@@ -24,6 +23,10 @@ use axum::http::{HeaderValue, Request, StatusCode};
 use http_body_util::BodyExt as _;
 use serde_json::{json, Value};
 use tower::ServiceExt as _;
+
+/// The listen address, the bootstrap and `CIRIS_HOME` are the process's: two
+/// nodes that start side by side take each other's.
+static ONE_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 fn free_port() -> u16 {
     // The mesh takes the port, the read API the next one: both must be free.
@@ -182,7 +185,7 @@ fn brain_health() -> Value {
     }})
 }
 
-async fn wait_for_health(http: &reqwest::Client, api: &str, serve: &tokio::task::JoinHandle<anyhow::Result<()>>) -> Value {
+async fn wait_for_health(http: &reqwest::Client, api: &str, serve: &mut tokio::task::JoinHandle<anyhow::Result<()>>) -> Value {
     let t0 = std::time::Instant::now();
     loop {
         if let Ok(r) = http.get(format!("{api}/v1/health")).send().await {
@@ -190,7 +193,9 @@ async fn wait_for_health(http: &reqwest::Client, api: &str, serve: &tokio::task:
                 return r.json().await.unwrap();
             }
         }
-        assert!(!serve.is_finished(), "the serve ended before it answered");
+        if serve.is_finished() {
+            panic!("the serve ended before it answered: {:?}", serve.await);
+        }
         assert!(t0.elapsed() < Duration::from_secs(240), "the node never answered /v1/health");
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
@@ -198,6 +203,7 @@ async fn wait_for_health(http: &reqwest::Client, api: &str, serve: &tokio::task:
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_brain_in_this_process_is_served_as_a_brain_at_an_address_is() {
+    let _one = ONE_AT_A_TIME.lock().await;
     let home = rooms_support::temp_home("local-brain");
     let port = free_port();
     ciris_server::set_listen_override(SocketAddr::from(([127, 0, 0, 1], port)));
@@ -213,10 +219,10 @@ async fn a_brain_in_this_process_is_served_as_a_brain_at_an_address_is() {
     });
     let key_id = ciris_server::home_key_id(&home);
     let cfg = ciris_server::ServerConfig::from_home(home.clone(), key_id).unwrap();
-    let serve = tokio::spawn(ciris_server::serve_with_adapter(cfg, Arc::new(WithBrain { brain, upstream: None })));
+    let mut serve = tokio::spawn(ciris_server::serve_with_adapter(cfg, Arc::new(WithBrain { brain, upstream: None })));
 
     let http = reqwest::Client::builder().timeout(Duration::from_secs(20)).build().unwrap();
-    let health = wait_for_health(&http, &api, &serve).await;
+    let health = wait_for_health(&http, &api, &mut serve).await;
     // `start()` runs after the listener answers: wait for it.
     let t0 = std::time::Instant::now();
     while seen.started.load(Ordering::SeqCst) == 0 {
@@ -346,15 +352,14 @@ async fn a_brain_in_this_process_is_served_as_a_brain_at_an_address_is() {
     assert!(!seen.stop_ran_before_the_brain_was_asked.load(Ordering::SeqCst), "stop() runs after the brain was asked");
     assert_eq!(seen.stopped.load(Ordering::SeqCst), 1, "stop() ran once");
     assert!(TcpListener::bind(("127.0.0.1", port + 1)).is_ok(), "the read-API port is bindable");
+
+    the_wait_for_the_brain_ends_at_the_time_it_named(home, api).await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn the_wait_for_the_brain_before_a_stop_ends_at_the_time_it_named() {
-    let home = rooms_support::temp_home("local-brain-bound");
-    let port = free_port();
-    ciris_server::set_listen_override(SocketAddr::from(([127, 0, 0, 1], port)));
-    ciris_server::set_bootstrap_override(Vec::new());
-    let api = format!("http://127.0.0.1:{}", port + 1);
+/// The same process, a second serve: a restart, so it has the first one's home
+/// and address. (A process keeps the node key it took, and refuses another
+/// home; of `set_listen_override` the first call wins.)
+async fn the_wait_for_the_brain_ends_at_the_time_it_named(home: std::path::PathBuf, api: String) {
     let seen = Arc::new(Seen::default());
     let brain = Arc::new(Brain {
         seen: Arc::clone(&seen),
@@ -365,9 +370,9 @@ async fn the_wait_for_the_brain_before_a_stop_ends_at_the_time_it_named() {
     });
     let key_id = ciris_server::home_key_id(&home);
     let cfg = ciris_server::ServerConfig::from_home(home.clone(), key_id).unwrap();
-    let serve = tokio::spawn(ciris_server::serve_with_adapter(cfg, Arc::new(WithBrain { brain, upstream: None })));
+    let mut serve = tokio::spawn(ciris_server::serve_with_adapter(cfg, Arc::new(WithBrain { brain, upstream: None })));
     let http = reqwest::Client::builder().timeout(Duration::from_secs(20)).build().unwrap();
-    wait_for_health(&http, &api, &serve).await;
+    wait_for_health(&http, &api, &mut serve).await;
     let t0 = std::time::Instant::now();
     while seen.started.load(Ordering::SeqCst) == 0 {
         assert!(!serve.is_finished(), "the serve ended before start()");
@@ -393,6 +398,7 @@ async fn the_wait_for_the_brain_before_a_stop_ends_at_the_time_it_named() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_brain_here_and_a_brain_at_an_address_together_are_a_named_boot_error() {
+    let _one = ONE_AT_A_TIME.lock().await;
     let home = rooms_support::temp_home("local-brain-both");
     let seen = Arc::new(Seen::default());
     let brain = Arc::new(Brain {
@@ -537,6 +543,7 @@ async fn health_folds_the_brain_in_this_process_as_it_folds_an_upstream() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn memory_writes_and_the_drawn_graph_go_to_the_brain_here() {
+    let _one = ONE_AT_A_TIME.lock().await;
     let n = rooms_support::node("local-brain-mem", 0x32, None).await;
     let seen = Arc::new(Seen::default());
     let door = ciris_server::proxy::BrainDoor::here(echo_router(Arc::clone(&seen)));
