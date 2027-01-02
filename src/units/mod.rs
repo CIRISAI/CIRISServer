@@ -26,6 +26,9 @@
 //! in [`built_in`], and its manifest (`python3 tools/gen_units.py`). The digest
 //! that names it in every row is that of its folder, so tests and fixtures stand
 //! outside it: another test makes no other adapter.
+//!
+//! An adapter that is NOT of this build is code from outside. This node runs
+//! none; the agent does, where the owner let it in ([`admission`]).
 
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -34,14 +37,17 @@ use ciris_units::{Digest, Kind, Refusal, ToolInfo};
 use reqwest::Url;
 use serde_json::{Map, Value};
 
+mod admission;
 mod door;
 mod http;
+mod log;
 mod model;
 mod observation;
 mod routes;
 mod search;
 mod secrets;
 
+pub use admission::{admissions, admitted_rows, AdmittedRow};
 pub use door::{current, NodeDoor};
 pub use routes::router;
 
@@ -97,8 +103,6 @@ trait Unit: Send + Sync {
 
 /// What an adapter is given for one call.
 struct Given<'a> {
-    /// One of its tools.
-    tool: &'a str,
     arguments: &'a Map<String, Value>,
     /// What the owner has set for it, by name.
     settings: &'a BTreeMap<String, Value>,

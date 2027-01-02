@@ -28,6 +28,9 @@ submodule ``ciris_server._native`` (``[tool.maturin] module-name``). This
   outside the mesh, as JSON. The node holds the keys, makes the call and signs
   what was answered (``crates/ciris-units``). ``unit_ask`` returns when the call
   is over: never call it on an event loop;
+* ``admission_unit_rows(sub, owner_key_id=None)``: who let one unit of code from
+  outside run on this device (CC 2.7.11), as JSON. The owner lets it run with
+  ``POST /v1/units/admitted``;
 * (rev 16) the agent's remaining day-one names: ``resolve_bearer``,
   ``egress_scrub``, ``consent_disclosure``; and ``main`` (the node's command
   line, what the ``ciris-server`` scripts and ``python -m ciris_server`` run);
@@ -157,6 +160,7 @@ __all__ = [
     "unit_ask",
     "unit_keep",
     "unit_forget",
+    "admission_unit_rows",
     "reset_engine",
     "engine_teardown_wait",
     "engine_teardowns_in_flight",

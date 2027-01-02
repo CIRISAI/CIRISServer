@@ -378,7 +378,7 @@ fn a_model_that_did_not_answer_is_asked_last_for_a_while() {
             (name.to_owned(), v)
         })
         .into();
-    let given = Given { tool: MODEL_TOOL, arguments: &serde_json::Map::new(), settings: &settings, work: None };
+    let given = Given { arguments: &serde_json::Map::new(), settings: &settings, work: None };
     let order = |wanted: Option<&str>| unit.to_ask(&given, wanted).into_iter().map(|(name, ..)| name).collect::<Vec<_>>().join(" ");
     assert_eq!((order(None).as_str(), order(Some("c")).as_str(), order(Some("no")).as_str()), ("a b c", "c", ""));
     let no = |why: &str| Err(Refusal::new(Whose::Unreachable, why, ""));

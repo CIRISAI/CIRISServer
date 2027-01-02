@@ -73,7 +73,7 @@ impl NodeDoor {
     }
 
     /// The engine of the node it belongs to.
-    pub(super) fn engine(&self) -> &Arc<Engine> {
+    pub(crate) fn engine(&self) -> &Arc<Engine> {
         &self.engine
     }
 
@@ -238,7 +238,6 @@ impl Door for NodeDoor {
         let out = Outside { door: self, about, call: fingerprint, until: Instant::now() + patience, seen: Mutex::default() };
         let one_call = fingerprint.hex();
         let given = Given {
-            tool: &call.tool,
             arguments: &call.arguments,
             settings: &of_unit(&settings, about.id),
             work: match &asker {

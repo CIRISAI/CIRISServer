@@ -12,6 +12,7 @@ use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
+use ciris_persist::prelude::Engine;
 use ciris_units::{Ask, Asker, Call, Door, Refusal, Whose, Zeroizing, CALL_ARGUMENT_UNREPRESENTABLE};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
@@ -53,17 +54,17 @@ struct Kept {
 }
 
 async fn list(State(door): State<Arc<NodeDoor>>, headers: HeaderMap) -> Response {
-    if let Err(r) = owner(&door, &headers, true).await {
+    if let Err(r) = owner(door.engine(), &headers, true).await {
         return r;
     }
     answer(door.units().await.map(|units| json!({ "units": units })))
 }
 
 async fn ask(State(door): State<Arc<NodeDoor>>, headers: HeaderMap, body: Result<Json<Asked>, JsonRejection>) -> Response {
-    if let Err(r) = owner(&door, &headers, false).await {
+    if let Err(r) = owner(door.engine(), &headers, false).await {
         return r;
     }
-    let Ok(Json(a)) = body else { return unread() };
+    let Ok(Json(a)) = body else { return refused(unread()) };
     let call = Call::tool(a.tool, a.arguments, "");
     answer(door.ask(Ask { call, asker: Asker::Person, patience_ms: a.patience_ms }).await.map(|a| json!(a)))
 }
@@ -74,25 +75,27 @@ async fn keep(
     headers: HeaderMap,
     body: Result<Json<Kept>, JsonRejection>,
 ) -> Response {
-    let owner = match owner(&door, &headers, false).await {
+    let owner = match owner(door.engine(), &headers, false).await {
         Ok(o) => o,
         Err(r) => return r,
     };
-    let Ok(Json(k)) = body else { return unread() };
+    let Ok(Json(k)) = body else { return refused(unread()) };
     let secret = k.secret.map(Zeroizing::new);
     answer(door.keep_for(&owner.owner_key_id, &unit, &name, k.setting, secret).await.map(|()| json!({ "kept": true })))
 }
 
 async fn forget(State(door): State<Arc<NodeDoor>>, Path((unit, name)): Path<(String, String)>, headers: HeaderMap) -> Response {
-    match owner(&door, &headers, false).await {
+    match owner(door.engine(), &headers, false).await {
         Ok(owner) => answer(door.forget_for(&owner.owner_key_id, &unit, &name).await.map(|()| json!({ "forgotten": true }))),
         Err(r) => r,
     }
 }
 
+/// The owner, by their session; where it only reads, somebody they let act for
+/// them too.
 #[allow(clippy::result_large_err)]
-async fn owner(door: &NodeDoor, headers: &HeaderMap, a_delegate_too: bool) -> Result<OwnerCaller, Response> {
-    owner_caller(door.engine(), headers, a_delegate_too).await.map_err(|e| match e {
+pub(super) async fn owner(engine: &Engine, headers: &HeaderMap, a_delegate_too: bool) -> Result<OwnerCaller, Response> {
+    owner_caller(engine, headers, a_delegate_too).await.map_err(|e| match e {
         GateRefusal::NoSession if headers.contains_key(header::AUTHORIZATION) => invalid_session(),
         GateRefusal::NoSession => missing_bearer(),
         GateRefusal::NotOwner | GateRefusal::Delegated | GateRefusal::Unowned => not_owner("Only this device's owner can do this."),
@@ -102,22 +105,22 @@ async fn owner(door: &NodeDoor, headers: &HeaderMap, a_delegate_too: bool) -> Re
 
 /// A body that is none. What was wrong with it is not told: the words for that
 /// can hold what was in it, a key among them, and a refusal goes to the log.
-fn unread() -> Response {
-    refused(Refusal::new(Whose::Node, super::ARGUMENTS_UNREADABLE, "The request does not read."))
+pub(super) fn unread() -> Refusal {
+    Refusal::new(Whose::Node, super::ARGUMENTS_UNREADABLE, "The request does not read.")
 }
 
-fn answer(said: Result<Value, Refusal>) -> Response {
+pub(super) fn answer(said: Result<Value, Refusal>) -> Response {
     match said {
         Ok(v) => Json(v).into_response(),
         Err(r) => refused(r),
     }
 }
 
-fn refused(r: Refusal) -> Response {
+pub(super) fn refused(r: Refusal) -> Response {
     let code = match (r.whose, r.reason.as_str()) {
         (Whose::Service | Whose::Unreachable, _) => StatusCode::BAD_GATEWAY,
         (_, super::ARGUMENTS_UNREADABLE | super::SETTING_REFUSED | CALL_ARGUMENT_UNREPRESENTABLE) => StatusCode::BAD_REQUEST,
-        (_, super::NO_SUCH_UNIT | super::NO_SUCH_TOOL) => StatusCode::NOT_FOUND,
+        (_, super::NO_SUCH_UNIT | super::NO_SUCH_TOOL | super::admission::NO_SUCH_ROW) => StatusCode::NOT_FOUND,
         (Whose::Node, _) => StatusCode::CONFLICT,
     };
     let wait = r.retry_after_ms.map(|ms| HeaderValue::from(ms.div_ceil(1000)));

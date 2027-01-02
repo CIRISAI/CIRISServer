@@ -216,7 +216,8 @@ fn read_already(engine: &Arc<Engine>) -> Option<Result<Option<Value>, String>> {
 }
 
 /// **Does a halt stand here, for a host that is about to let a unit act?**
-/// (CC 2.7.11: "the host reads the latch before every effect".) Both places a
+/// (CC 2.7.11: "the host reads the latch before every effect".) The node's own
+/// adapters ask it, and a brain in this process before each act. Both places a
 /// halt can stand in are read: the file ([`crate::halt_gate`]) and the held row,
 /// which is how one comes over the mesh.
 ///
@@ -228,7 +229,7 @@ fn read_already(engine: &Arc<Engine>) -> Option<Result<Option<Value>, String>> {
 ///
 /// # Errors
 /// It could not be told. That is no "no": the caller lets nothing act.
-pub(crate) async fn stands(engine: &Arc<Engine>, within: std::time::Duration) -> Result<bool, String> {
+pub async fn stands(engine: &Arc<Engine>, within: std::time::Duration) -> Result<bool, String> {
     if crate::halt_gate::in_effect() {
         return Ok(true);
     }

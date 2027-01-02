@@ -179,6 +179,16 @@ node runs it, holds its key and signs what it was answered (CC 3.1.9.4).
 - No text of a question, an answer or a key goes into a row, a log line or a
   refusal. Refusals carry the status and the service's code words; serde's
   errors quote what they read, so they are never passed on.
+- Code that is NOT of this build (a skill the agent imported, an adapter its
+  owner wrote) is never run by the node. The agent runs it, where the owner let
+  it in: `src/units/admission.rs` writes, registers and reads those rows
+  (CC 2.7.11), and `admission_unit_rows` tells the agent before every call. Its
+  model (`UnitAdmissionRow`) refuses a member it does not know, and has no word
+  for a receipt that is missing: such a row is left out of the answer.
+- The node's own log (`src/units/log.rs`) lies beside the node's key,
+  `<home>/identity/unit_log.jsonl`. Never move it into the data folder and never
+  begin another under a key that is kept: a receipt binds the service to one
+  tree for good (CC 5.3.1.1).
 
 ## Rows a released client already decodes
 

@@ -1445,6 +1445,20 @@ fn unit_forget(py: Python<'_>, unit: &str, name: &str) -> PyResult<String> {
     block(py, async move { said("forgotten", ciris_units::Door::forget(door.as_ref(), unit, name).await) })
 }
 
+/// `admission_unit_rows(sub, owner_key_id=None) -> str`: the rows that admit the
+/// unit of code `sub` (`canonical:sha256:…`), as JSON: a list of what the agent's
+/// host decides by (CC 2.7.11). `owner_key_id` is whom the host takes for this
+/// device's owner. A row that waits for its receipt is not among them.
+#[pyfunction]
+#[pyo3(signature = (sub, owner_key_id=None))]
+fn admission_unit_rows(py: Python<'_>, sub: String, owner_key_id: Option<String>) -> PyResult<String> {
+    let door = units_door()?;
+    block(py, async move {
+        let rows = crate::units::admitted_rows(door.engine(), &sub, owner_key_id.as_deref()).await;
+        as_json(&rows.map_err(|e| PyRuntimeError::new_err(format!("{e:#}")))?)
+    })
+}
+
 /// The compiled extension, `ciris_server._native` (pyproject `module-name`);
 /// `python/ciris_server/__init__.py` re-exports it.
 #[pymodule]
@@ -1518,6 +1532,7 @@ fn _native(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(unit_ask, m)?)?;
     m.add_function(wrap_pyfunction!(unit_keep, m)?)?;
     m.add_function(wrap_pyfunction!(unit_forget, m)?)?;
+    m.add_function(wrap_pyfunction!(admission_unit_rows, m)?)?;
     #[cfg(feature = "test-anchor")]
     m.add_function(wrap_pyfunction!(py_test_claim, m)?)?;
     // Whether this build carries the test-only surface (a release wheel: False).

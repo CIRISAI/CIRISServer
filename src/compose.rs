@@ -1727,6 +1727,13 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
                     // The adapters this node runs, for the owner: what there
                     // is, what is set for each, and a call of their own.
                     .merge(crate::units::router(Arc::clone(&units)))
+                    // Code from outside, which the agent runs: what the owner
+                    // lets in, and the logs they trust to have registered it.
+                    .merge(crate::units::admissions(
+                        Arc::clone(&engine),
+                        &cfg.identity_dir,
+                        crate::user_seed_dir(&cfg),
+                    ))
                     // Memory READS (0.6 rev 21, CIRISServer#916): GET on the node
                     // over persist 62's graph reads; writes go to the folded
                     // brain (its upstream, CIRISServer#917, or its router in

@@ -6,6 +6,9 @@
 //! adapter (`src/units/model_tests.rs`). Here: who may ask, the switches, the
 //! halt, the key and its place, the row, and the order of the owner's models.
 //!
+//! And what the node keeps for code it does not hold, which the agent runs: who
+//! let it in, and the log that registered it (`src/units/admission.rs`).
+//!
 //! `cargo test --features test-anchor --test units`
 
 mod rooms_support;
@@ -558,4 +561,251 @@ async fn a_search_asks_the_owners_services_and_the_node_signs_for_each() {
     let no = ask(&here.door, the_search(), Asker::Person).await.expect_err("halted");
     assert_eq!((no.whose, no.reason.as_str()), (Whose::Node, "admission_halted"));
     assert!(engine.got().is_empty() && book.got().is_empty());
+}
+
+/// A unit of code from outside, as the agent names it.
+const CODE: &str = "canonical:sha256:c18101ef41741fae70bf454ebe233c5669f48fe4b6d71031a0aefd04a9b5b6ff";
+const HOUR: u64 = 3_600_000;
+
+fn now_ms() -> u64 {
+    chrono::Utc::now().timestamp_millis() as u64
+}
+
+/// What the owner lets in, on the home of `here`.
+struct Admissions<'a> {
+    here: &'a Here,
+    routes: axum::Router,
+}
+
+impl<'a> Admissions<'a> {
+    fn of(here: &'a Here) -> Self {
+        let home = &here.node.home;
+        let routes = ciris_server::units::admissions(Arc::clone(&here.node.engine), &home.join("identity"), home.join("user_seeds"));
+        Self { here, routes }
+    }
+
+    fn log(&self) -> std::path::PathBuf {
+        self.here.node.home.join("identity/unit_log.jsonl")
+    }
+
+    async fn owner(&self, method: &str, path: &str, body: Option<Value>) -> (StatusCode, Value) {
+        call(&self.routes, method, path, Some(&self.here.node.token), body).await
+    }
+
+    /// Let `unit` in for an hour.
+    async fn admit(&self, unit: &str) -> (StatusCode, Value) {
+        self.owner("POST", "/v1/units/admitted", Some(json!({ "unit": unit, "capabilities": ["compute"], "hours": 1 }))).await
+    }
+
+    /// Trust this device's own log: the row that says so.
+    async fn trust(&self) -> String {
+        let (status, said) = self.owner("POST", "/v1/units/transparency", None).await;
+        assert_eq!(status, StatusCode::OK, "{said}");
+        said["row_id"].as_str().expect("a row").to_owned()
+    }
+
+    /// What each row does, by its id.
+    async fn stand(&self) -> std::collections::BTreeMap<String, String> {
+        let (status, said) = self.owner("GET", "/v1/units/admitted", None).await;
+        assert_eq!(status, StatusCode::OK, "{said}");
+        let state = |r: &Value| [&r["state"], &r["waits_for"]].iter().filter_map(|v| v.as_str()).collect::<Vec<_>>().join(": ");
+        said["admitted"].as_array().expect("rows").iter().map(|r| (r["row_id"].as_str().expect("an id").to_owned(), state(r))).collect()
+    }
+
+    /// What the agent's host is told of `CODE`, where it takes `owner` for the
+    /// owner of this device.
+    async fn told(&self, owner: &str) -> Value {
+        json!(ciris_server::units::admitted_rows(&self.here.node.engine, CODE, Some(owner)).await.expect("read"))
+    }
+
+    async fn put(&self, statement: &[u8]) -> String {
+        self.here.node.engine.put_edition2_statement(statement, None).await.expect("kept");
+        ciris_persist::federation::edition2::names::RowId::of_statement(statement).expect("a row").hex()
+    }
+}
+
+/// A row that lets `CODE` in, as `pen` signs it. Nobody registered it.
+async fn an_admission(pen: &ciris_server::rooms::Writer, from_ms: u64, until_ms: u64) -> Vec<u8> {
+    use ciris_verify_core::cde::{digest_value, Value as Cbor};
+    let text = |s: &str| Cbor::Text(s.to_owned());
+    let unit: [u8; 32] = hex::decode(CODE.rsplit(':').next().unwrap()).unwrap().try_into().unwrap();
+    let says = Cbor::Map(vec![
+        (text("author"), text(pen.iss())),
+        (text("dimension"), text("admission:unit:v1")),
+        (text("cohort_scope"), text("self")),
+        (text("asserted_at"), Cbor::Uint(from_ms)),
+        (text("valid_until"), Cbor::Uint(until_ms)),
+        (text("unit"), digest_value(&unit)),
+        (text("capabilities"), Cbor::Array(vec![text("compute")])),
+    ]);
+    let draft = ciris_persist::federation::edition2::emit::draft_row(&pen.pen.kid, pen.iss(), CODE, "scores", "admission:unit", &says);
+    pen.sign(&draft.expect("a draft")).await.expect("signed")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn code_from_outside_runs_where_its_owner_let_it_in() {
+    let here = Here::of(node("units-admit", 0x6b, None).await);
+    let (a, me) = (Admissions::of(&here), here.node.person.clone());
+    let wish = json!({ "unit": CODE, "capabilities": ["net_send", "read", "read"], "hours": 2 });
+
+    // Nobody but the owner. And not before they trust a log, which is said.
+    assert_eq!(call(&a.routes, "POST", "/v1/units/admitted", None, Some(wish.clone())).await.0, StatusCode::UNAUTHORIZED);
+    let guest = a_session(&here.node.engine, "wa-units-guest", ciris_persist::wa_cert::WaRole::Observer).await;
+    for (method, path) in [("GET", "/v1/units/admitted"), ("POST", "/v1/units/admitted"), ("GET", "/v1/units/transparency"), ("POST", "/v1/units/transparency")] {
+        let body = (method == "POST").then(|| wish.clone());
+        assert_eq!(call(&a.routes, method, path, Some(&guest), body).await.0, StatusCode::FORBIDDEN, "{method} {path}");
+    }
+    let (status, said) = a.owner("POST", "/v1/units/admitted", Some(wish.clone())).await;
+    assert_eq!((status, &said["reason_id"]), (StatusCode::CONFLICT, &json!("units.no_log_trusted")), "{said}");
+    assert!(a.stand().await.is_empty());
+
+    // They trust the one of this device. To say so twice says it once.
+    let (_, said) = a.owner("GET", "/v1/units/transparency", None).await;
+    let log = said["own"]["service"].clone();
+    assert_eq!(said, json!({ "own": { "service": log, "registered": 0, "trusted": false }, "trusted": [] }));
+    let trust = a.trust().await;
+    assert_eq!(a.trust().await, trust);
+
+    let (status, row) = a.owner("POST", "/v1/units/admitted", Some(wish)).await;
+    assert_eq!(status, StatusCode::OK, "{row}");
+    let (id, from) = (row["row_id"].clone(), row["from_ms"].as_u64().expect("an instant"));
+    let may = json!(["read", "net_send"]);
+    assert_eq!(row, json!({ "row_id": id, "unit": CODE, "author": me, "capabilities": may, "from_ms": from, "until_ms": from + 2 * HOUR, "state": "admits" }));
+    let mut told = json!([{
+        "row_id": id, "sub": CODE, "author": { "key_id": me, "identity_type": "user" }, "capabilities": may,
+        "asserted_at_ms": from, "valid_until_ms": from + 2 * HOUR, "standing": true, "withdrawn": false,
+    }]);
+    assert_eq!(a.told(&me).await, told);
+    let (_, said) = a.owner("GET", "/v1/units/transparency", None).await;
+    assert_eq!(said, json!({ "own": { "service": log, "registered": 1, "trusted": true }, "trusted": [{ "row_id": trust, "service": log }] }));
+
+    // They take it back. To take it back twice is no mistake.
+    let path = format!("/v1/units/admitted/{}", id.as_str().unwrap());
+    for _ in 0..2 {
+        assert_eq!(a.owner("DELETE", &path, None).await, (StatusCode::OK, json!({ "withdrawn": true })));
+    }
+    told[0]["withdrawn"] = json!(true);
+    assert_eq!(a.told(&me).await, told);
+    assert_eq!(a.stand().await[id.as_str().unwrap()], "withdrawn");
+
+    // What is no unit, no capability, no time of at most a day, or no row of theirs.
+    for (unit, may, hours) in [(&CODE[17..], "read", 1), (&CODE[..70], "read", 1), (CODE, "fly", 1), (CODE, "read", 0), (CODE, "read", 25)] {
+        let (status, said) = a.owner("POST", "/v1/units/admitted", Some(json!({ "unit": unit, "capabilities": [may], "hours": hours }))).await;
+        assert_eq!((status, &said["reason_id"]), (StatusCode::BAD_REQUEST, &json!("units.arguments_unreadable")), "{unit} {may} {hours}");
+    }
+    for path in [format!("/v1/units/admitted/{trust}"), format!("/v1/units/transparency/{}", id.as_str().unwrap()), "/v1/units/transparency/x".to_owned()] {
+        let (status, said) = a.owner("DELETE", &path, None).await;
+        assert_eq!((status, &said["reason_id"]), (StatusCode::NOT_FOUND, &json!("units.no_such_row")), "{path}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_no_trusted_log_registered_does_not_run() {
+    let here = Here::of(node("units-receipt", 0x6c, None).await);
+    let (a, me, now) = (Admissions::of(&here), here.node.person.clone(), now_ms());
+    let engine = &here.node.engine;
+    let roots = || async { ciris_persist::ask::accord_root::node_reader(engine.federation_directory().as_ref(), &here.node.node_key).await.expect("read").map(|r| format!("{r:?}")) };
+    // This node accepted the mesh's root with its own key, and its owner has signed none.
+    for bundle in ciris_persist::federation::edition2::genesis::bundles_in_force(engine.federation_directory().as_ref()).await.expect("the roots") {
+        assert!(engine.accept_root(&bundle.family_key_id).await.expect("accepted").landed);
+    }
+    let before = roots().await;
+    assert!(before.is_some());
+
+    // Signed by the owner, and seen by nobody else: the agent is not told of it,
+    // because its model has no word for what is missing.
+    let unseen = a.put(&an_admission(&here.node.pen, now, now + HOUR).await).await;
+    assert_eq!((a.stand().await[&unseen].as_str(), a.told(&me).await), ("waits: none", json!([])));
+
+    // Registered with a log the owner trusts, and then no longer trusts.
+    let trust = a.trust().await;
+    // (Their first own trust is about a log. The roots this node goes by stay.)
+    assert_eq!(roots().await, before);
+    let (status, row) = a.admit(CODE).await;
+    assert_eq!(status, StatusCode::OK, "{row}");
+    let seen = row["row_id"].as_str().unwrap().to_owned();
+    let path = format!("/v1/units/transparency/{trust}");
+    assert_eq!(a.owner("DELETE", &path, None).await, (StatusCode::OK, json!({ "withdrawn": true })));
+    assert_eq!((a.stand().await[&seen].as_str(), a.told(&me).await), ("waits: untrusted_service", json!([])));
+    assert_ne!(a.trust().await, trust);
+    assert_eq!((a.stand().await[&seen].as_str(), a.stand().await[&unseen].as_str()), ("admits", "waits: none"));
+    assert_eq!(a.told(&me).await.as_array().map(Vec::len), Some(1));
+
+    // Before its time and after it a row admits nothing either, and it lasts a day
+    // at most after this device first held it. (The store takes no row of more than
+    // five minutes ahead of its clock, and proves none from before its signer's key.)
+    let (now, soon) = (now_ms(), now_ms() + 4 * HOUR / 60);
+    let over = a.put(&an_admission(&here.node.pen, now, now + 1).await).await;
+    let early = a.put(&an_admission(&here.node.pen, soon, soon + 24 * HOUR).await).await;
+    let stand = a.stand().await;
+    assert_eq!((stand[&over].as_str(), stand[&early].as_str()), ("ended", "not_yet"));
+    let told = a.told(&me).await;
+    let told = told.as_array().unwrap().iter().find(|r| r["row_id"] == early.as_str()).expect("told of").clone();
+    assert!(told["valid_until_ms"].as_u64().unwrap() <= now_ms() + 24 * HOUR, "{told}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_somebody_else_signed_admits_nothing() {
+    let here = Here::of(node("units-mine", 0x6d, None).await);
+    let theirs = Here::of(node("units-theirs", 0x6e, None).await);
+    let (a, b) = (Admissions::of(&here), Admissions::of(&theirs));
+    let (me, other) = (here.node.person.clone(), theirs.node.person.clone());
+    a.trust().await;
+    b.trust().await;
+    let (status, row) = b.admit(CODE).await;
+    assert_eq!(status, StatusCode::OK, "{row}");
+    let id = row["row_id"].as_str().unwrap();
+    assert_eq!(b.told(&other).await.as_array().map(Vec::len), Some(1));
+
+    // The row with its receipt, and whose key signed it, come to this device.
+    let from = theirs.node.engine.federation_directory();
+    let keys = from.edition2_statements_about("key:record", &other).await.expect("their key");
+    let rows = from.edition2_statements_about("admission:unit", CODE).await.expect("their row");
+    assert!(!keys.is_empty() && rows.len() == 1);
+    for statement in keys.iter().chain(&rows) {
+        here.node.engine.put_edition2_statement(statement, None).await.expect("kept");
+    }
+    assert_eq!(a.stand().await[id], "not_the_owners");
+    let told = a.told(&me).await;
+    assert_eq!((told[0]["standing"].clone(), told[0]["author"]["key_id"].clone()), (json!(false), json!(other)));
+    // An agent that still takes the other for the owner is not told of it: by the
+    // owner's own row it goes whether the node says that it stands or not.
+    assert_eq!(a.told(&other).await, json!([]));
+    let (status, said) = a.owner("DELETE", &format!("/v1/units/admitted/{id}"), None).await;
+    assert_eq!((status, &said["reason_id"]), (StatusCode::NOT_FOUND, &json!("units.no_such_row")));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_log_that_is_not_whole_registers_nothing_more() {
+    let here = Here::of(node("units-log", 0x6f, None).await);
+    let a = Admissions::of(&here);
+    let unit = |n: u8| format!("canonical:sha256:{}", hex::encode([n; 32]));
+    a.trust().await;
+    assert_eq!(a.admit(&unit(1)).await.0, StatusCode::OK);
+    let first = std::fs::read(a.log()).expect("the log");
+
+    // A write that was cut off is no leaf: no receipt counts on it.
+    std::fs::write(a.log(), [&first[..], b"{\"leaf\":\"ab"].concat()).unwrap();
+    assert_eq!(a.admit(&unit(2)).await.0, StatusCode::OK);
+    let both = std::fs::read_to_string(a.log()).expect("the log");
+    assert!(both.as_bytes().starts_with(&first) && both.lines().count() == 2 && both.ends_with('\n'), "{both}");
+
+    // An older copy of it, another one, and none: receipts are held that it does
+    // not bear out. It is left as it is.
+    let another = both.lines().rev().map(|line| format!("{line}\n")).collect::<String>();
+    for found in [Some(String::from_utf8(first).unwrap()), Some(another), None] {
+        match &found {
+            Some(text) => std::fs::write(a.log(), text).unwrap(),
+            None => std::fs::remove_file(a.log()).unwrap(),
+        }
+        let (status, said) = a.admit(&unit(3)).await;
+        assert_eq!((status, &said["reason_id"]), (StatusCode::CONFLICT, &json!("units.log_not_whole")), "{said}");
+        assert_eq!(std::fs::read_to_string(a.log()).ok(), found);
+    }
+    assert_eq!(a.stand().await.into_values().collect::<Vec<_>>(), ["admits", "admits"]);
+
+    std::fs::write(a.log(), &both).unwrap();
+    assert_eq!(a.admit(&unit(3)).await.0, StatusCode::OK);
+    let (_, said) = a.owner("GET", "/v1/units/transparency", None).await;
+    assert_eq!(said["own"]["registered"], 3);
 }
