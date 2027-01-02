@@ -325,6 +325,7 @@ mod held;
 mod pass_steps;
 // 0.7.14: what a pass need not do twice.
 mod carried;
+mod reached;
 pub use carried::CarriedCounts;
 // 0.7.14: the device a person began with speaks with their first key alone.
 mod one_key;
@@ -1985,6 +1986,8 @@ pub struct RoomsHost {
     grants_in: Arc<Mutex<BTreeMap<RowId, KeyName>>>,
     /// What a mail pass need not do twice ([`carried`]).
     carried: Arc<carried::Carried>,
+    /// In which rooms nobody is without a key ([`reached`]).
+    reached: Arc<reached::Reached>,
     /// Since when a look at the reach of every room key is owed
     /// ([`strangers::look`]).
     reach_owed: Arc<Mutex<Option<std::time::Instant>>>,
@@ -3632,6 +3635,7 @@ impl RoomsHost {
             opened: Arc::default(),
             grants_in: Arc::default(),
             carried: Arc::default(),
+            reached: Arc::default(),
             reach_owed: Arc::default(),
             installed: Arc::default(),
             device_placed: Arc::default(),
@@ -4839,7 +4843,7 @@ impl RoomsHost {
             g.k().mint(&rid, &minter, e, at).await.map_err(keys_err)?
         };
         tracing::info!(room = %room.group, epoch = name.epoch, own_name = minter != w.iss(), "rooms: minted an epoch key");
-        self.grant_held(room, w, voice, &[(name, handle)]).await
+        self.grant_held(room, w, voice, &[(name, handle)]).await.map(|(without, _)| without)
     }
 
     /// [`Self::ensure_mint`] for somebody who writes: waits a little for the key of
@@ -4868,18 +4872,19 @@ impl RoomsHost {
     /// Until 0.7.9 every mint was asked about on its own, and each question
     /// read the room's whole roster: a room of six took minutes (#1121).
     ///
-    /// The answer: the keys whose record states no key to wrap to.
+    /// The answer: the keys whose record states no key to wrap to, and whether nobody
+    /// was without a key before this, as far as could be told.
     async fn grant_held(
         &self,
         room: &RoomView,
         w: &Writer,
         voice: &Voice,
         held: &[(KeyName, ciris_edge::rooms::keys::KeyHandle)],
-    ) -> Result<Vec<String>, Refusal> {
+    ) -> Result<(Vec<String>, bool), Refusal> {
         use ciris_persist::ask::key_grants as kg;
         let mut excluded = Vec::new();
         if held.is_empty() {
-            return Ok(excluded);
+            return Ok((excluded, false));
         }
         let dir = self.engine.federation_directory();
         let own = identity_ref(&w.pen.kid);
@@ -4890,8 +4895,11 @@ impl RoomsHost {
             .map_err(|e| said(503, "community.undecided", "The room has no member list yet.", format!("persist key_grants::grantable_all({}): {e}", room.group)))?;
         if !answer.signer_seated {
             tracing::debug!(room = %room.group, "rooms: this device's key has no seat here yet; it grants nothing");
-            return Ok(excluded);
+            return Ok((excluded, false));
         }
+        let done = answer.mints.iter().all(|m| {
+            m.pending.is_empty() && m.waiting.is_empty() && m.failed.is_empty() && m.to.iter().all(|r| r.to.key == own && m.entitling.is_some())
+        });
         let vhead = voice.head().map_err(store)?;
         for m in &answer.mints {
             let Some((name, handle)) = held.iter().find(|(n, _)| n.minter == m.minter && n.epoch == m.epoch) else { continue };
@@ -4911,7 +4919,7 @@ impl RoomsHost {
                 Err(e) => tracing::debug!(refusal = %e, room = %room.group, epoch = m.epoch, "rooms: a mint's reach waits"),
             }
         }
-        Ok(excluded)
+        Ok((excluded, done))
     }
 
     /// The grant rows of one mint, to the recipients Persist named.
@@ -4989,9 +4997,15 @@ impl RoomsHost {
     /// this voice's own later keys, so a person's new device reads what the
     /// other members wrote before it joined without waiting for them to be
     /// online.
-    async fn reach_room(&self, room: &RoomView, v: &Voice) -> Result<(), Refusal> {
+    ///
+    /// The whole look is taken where it can find somebody ([`reached`]). Answers
+    /// whether it was left out because the last one still stands: then another is owed.
+    async fn reach_room(&self, room: &RoomView, v: &Voice) -> Result<bool, Refusal> {
         let w = v.writer().await.map_err(store)?;
         let rid = RoomId(room.group.clone());
+        let own = identity_ref(&w.pen.kid);
+        let began = std::time::Instant::now();
+        let wrap = self.wrap_set(&room.group).await?;
         // The voice's FIRST key mints as soon as the voice has a further key
         // (a person's later device), not at this device's first write: the
         // further key never mints under the voice's name (`ensure_mint`), so
@@ -5005,17 +5019,9 @@ impl RoomsHost {
                 g.k().ensure_loaded(&rid).await.map_err(keys_err)?;
                 g.k().current_key(&rid, w.iss()).is_some()
             };
-            if !has_key {
-                let own = identity_ref(&w.pen.kid);
-                let sibling = self
-                    .wrap_set(&room.group)
-                    .await
-                    .map(|ws| ws.iter().any(|t| t.voice == w.iss() && t.key != own))
-                    .unwrap_or(false);
-                if sibling {
-                    if let Err(e) = self.ensure_mint(room, &w, v).await {
-                        tracing::debug!(refusal = %e, room = %room.group, "rooms: the voice's first mint for its further key waits");
-                    }
+            if !has_key && wrap.iter().any(|t| t.voice == w.iss() && t.key != own) {
+                if let Err(e) = self.ensure_mint(room, &w, v).await {
+                    tracing::debug!(refusal = %e, room = %room.group, "rooms: the voice's first mint for its further key waits");
                 }
             }
         }
@@ -5027,7 +5033,17 @@ impl RoomsHost {
             // keys.
             g.k().keys_of(&rid).into_iter().collect()
         };
-        self.grant_held(room, &w, v, &mine).await.map(drop)
+        let now = reached::State::new(own, mine.iter().map(|(n, _)| (n.minter.clone(), n.epoch)).collect(), wrap);
+        if mine.is_empty() || now.gives_nobody(w.iss()) {
+            return Ok(false);
+        }
+        if self.reached.stands(&room.group, &now, began) {
+            return Ok(true);
+        }
+        self.carried.keys_looked_at();
+        let (_, done) = self.grant_held(room, &w, v, &mine).await?;
+        self.reached.looked(&room.group, now, done, began);
+        Ok(false)
     }
 
     /// The wrap set: persist's `seats::wrap_set_to`, each key with its voice
@@ -8993,18 +9009,22 @@ impl RoomsHost {
     /// room this node holds a voice in, install the held grants and close the
     /// keys for every concluded removal or resignation not yet acted on.
     /// [`Self::reach_room`] over every private room this node holds a voice in.
-    async fn reach_all(&self) {
-        let Ok(voices) = self.voices().await else { return };
-        let Ok(all) = voices.all().await else { return };
+    /// Answers whether a whole look is owed in one of them.
+    async fn reach_all(&self) -> bool {
+        let Ok(voices) = self.voices().await else { return false };
+        let Ok(all) = voices.all().await else { return false };
+        let mut owed = false;
         for v in all {
             let Ok(Some(room)) = self.view(&v.group).await else { continue };
             if !room.private {
                 continue;
             }
-            if let Err(e) = self.reach_room(&room, &v).await {
-                tracing::debug!(refusal = %e, room = %room.group, "rooms: mints not reached");
+            match self.reach_room(&room, &v).await {
+                Ok(later) => owed |= later,
+                Err(e) => tracing::debug!(refusal = %e, room = %room.group, "rooms: mints not reached"),
             }
         }
+        owed
     }
 
     async fn membership_admitted(&self) -> Result<(), Refusal> {
@@ -9119,7 +9139,9 @@ impl RoomsHost {
                 std::time::Instant::now(),
             );
             if look {
-                self.reach_all().await;
+                if self.reach_all().await {
+                    self.reach_owed.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get_or_insert_with(std::time::Instant::now);
+                }
                 pass_steps::mark("admitted:reach");
             }
         }

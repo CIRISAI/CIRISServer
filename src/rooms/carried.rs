@@ -18,6 +18,7 @@ pub(super) struct Carried {
     put: AtomicU64,
     held: AtomicU64,
     grants: AtomicU64,
+    keys: AtomicU64,
     /// A row came that may name a node this one needs a link to.
     node_named: AtomicBool,
 }
@@ -31,6 +32,8 @@ pub struct CarriedCounts {
     pub held: u64,
     /// Key grants judged.
     pub grants: u64,
+    /// Whole looks at who in a room still needs a key.
+    pub keys: u64,
 }
 
 impl Carried {
@@ -55,11 +58,16 @@ impl Carried {
         self.grants.fetch_add(1, Ordering::Relaxed);
     }
 
+    pub(super) fn keys_looked_at(&self) {
+        self.keys.fetch_add(1, Ordering::Relaxed);
+    }
+
     pub(super) fn counts(&self) -> CarriedCounts {
         CarriedCounts {
             put: self.put.load(Ordering::Relaxed),
             held: self.held.load(Ordering::Relaxed),
             grants: self.grants.load(Ordering::Relaxed),
+            keys: self.keys.load(Ordering::Relaxed),
         }
     }
 }
@@ -120,6 +128,6 @@ mod tests {
         c.was_put(b"no row");
         c.was_put(b"no row");
         assert!(c.take_node_named() && !c.take_node_named());
-        assert_eq!(c.counts(), CarriedCounts { put: 2, held: 0, grants: 0 });
+        assert_eq!(c.counts(), CarriedCounts { put: 2, held: 0, grants: 0, keys: 0 });
     }
 }

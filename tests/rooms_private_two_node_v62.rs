@@ -770,10 +770,14 @@ async fn a_third_member_is_seated_on_a_second_voice() {
 
 /// CIRISServer#1121: B's yes decided, so B's node sent A all that was said, A's own
 /// yes included: A held that and did not put it again. And once its keys are in, a
-/// node judges no grant again, whatever else comes.
+/// node judges no grant again, whatever else comes. C wrote nothing and has one
+/// device, so it never looked for somebody to give a key to; A, who made the key, did.
 async fn nothing_is_judged_twice([a, b, c]: [&rooms_support::Node; 3], id: &str) {
     let at_a = a.rooms.carried_counts();
     assert!(at_a.held >= 1, "step 8: A put its own yes again: {at_a:?}");
+    let (looked, at_rest) = (c.rooms.carried_counts().keys, a.rooms.carried_counts().keys);
+    assert_eq!(looked, 0, "step 8: C looked for somebody to give A's key to");
+    assert!(at_rest >= 1, "step 8: A never looked who needs its key");
     let quiet = rooms_support::until(60, || async {
         let was = c.rooms.carried_counts();
         tokio::time::sleep(std::time::Duration::from_secs(3)).await;
