@@ -1010,6 +1010,11 @@ async fn read_moderators(State(st): State<ChatState>, headers: HeaderMap, Path(i
         Ok(m) => m,
         Err(r) => return answer(r),
     };
+    // Not read now: the app asks again, and nobody is asked for what may not be owed.
+    let owed = match &me {
+        Some(k) => st.rooms.statement_owed(&room, k).await.ok().flatten(),
+        None => None,
+    };
     match st.rooms.moderators(&room).await {
         Ok(m) => {
             let mine = |k: &String| Some(k) == me.as_ref();
@@ -1017,6 +1022,7 @@ async fn read_moderators(State(st): State<ChatState>, headers: HeaderMap, Path(i
                 "community_id": room.group,
                 "moderators": m.now,
                 "i_moderate": m.now.iter().any(mine),
+                "statement_owed": owed.as_ref().map(rooms::hex_of),
                 "locked": m.locked,
                 "locks_when_i_leave": m.now.len() == 1 && m.now.iter().any(mine) && room.roster.len() > 1,
                 "offers": m.offers.iter().map(|o| serde_json::json!({
@@ -1062,8 +1068,25 @@ async fn offer_moderating(State(st): State<ChatState>, headers: HeaderMap, Path(
 }
 
 /// `POST /v1/communities/{id}/moderators/{attestation_id}/accept`: the reader
-/// accepts. `i_moderate` is false while more moderators have to agree.
-async fn accept_moderating(State(st): State<ChatState>, headers: HeaderMap, Path((id, row)): Path<(String, String)>) -> Response {
+/// accepts. `{"adult": true}`: they said on the screen that they are an adult, and the
+/// acceptance states it (CIRISServer#1184); without it they are asked later
+/// (`statement_owed`). `i_moderate` is false while more moderators have to agree.
+async fn accept_moderating(State(st): State<ChatState>, headers: HeaderMap, Path((id, row)): Path<(String, String)>, body: axum::body::Bytes) -> Response {
+    #[derive(Deserialize, Default)]
+    struct Accept {
+        adult: Option<bool>,
+    }
+    let said: Accept = if body.is_empty() {
+        Accept::default()
+    } else {
+        match serde_json::from_slice(&body) {
+            Ok(a) => a,
+            Err(e) => return refuse(StatusCode::BAD_REQUEST, "community.malformed", e.to_string()),
+        }
+    };
+    if said.adult == Some(false) {
+        return answer(rooms::moderators::not_an_adult());
+    }
     let (owner, pen) = match writer(&st, &headers).await {
         Ok(x) => x,
         Err(r) => return r,
@@ -1075,7 +1098,7 @@ async fn accept_moderating(State(st): State<ChatState>, headers: HeaderMap, Path
     let Some(rid) = rooms::row_of_hex(&row) else {
         return refuse(StatusCode::NOT_FOUND, "community.no_such_offer", "That offer isn't there any more.");
     };
-    match st.rooms.accept_duty(&room, &pen, &rid).await {
+    match st.rooms.accept_duty(&room, &pen, &rid, said.adult == Some(true)).await {
         Ok(now) => Json(serde_json::json!({ "community_id": room.group, "attestation_id": row, "i_moderate": now })).into_response(),
         Err(r) => answer(r),
     }

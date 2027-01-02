@@ -165,6 +165,35 @@ async fn a_member_objects_to_what_a_moderator_did() {
     }
 }
 
+/// Who says at once that they are an adult is asked nothing more; who is a minor cannot
+/// say it, and is not asked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_an_adult_moderates() {
+    let (a, b, on_a, on_b) = pair().await;
+    let bob = b.rooms.speaker(&on_b, b.pen.iss()).await.unwrap().expect("B's key in the room");
+    let offer = a.rooms.offer_duty(&on_a, &a.pen, &bob).await.expect("A asks B to moderate");
+    rooms_support::until(120, || async {
+        let _ = b.rooms.read_mail(&b.pen).await;
+        b.rooms.waits_for_word(b.pen.iss()).await.ok().filter(|w| !w.is_empty())
+    })
+    .await
+    .expect("B never heard of it");
+
+    let now = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap();
+    let d = ciris_persist::ask::produce::age_self_declared(&b.pen.pen, "16_17", now, None).expect("B's age");
+    let st = b.pen.sign(&d).await.expect("sign");
+    b.engine.put_edition2_statement(&st, None).await.expect("kept");
+    for adult in [true, false] {
+        let no = b.rooms.accept_duty(&on_b, &b.pen, &offer, adult).await.expect_err("B is 16 or 17");
+        assert_eq!((no.status, no.reason), (403, "community.moderator_not_an_adult"), "{no:?}");
+    }
+    assert!(b.rooms.waits_for_word(b.pen.iss()).await.expect("B's list").is_empty());
+    assert!(!b.rooms.moderators(&on_b).await.expect("read").now.contains(&bob));
+    for n in [&a, &b] {
+        let _ = std::fs::remove_dir_all(&n.home);
+    }
+}
+
 /// An offer to moderate is told to whom it is made, until they accept it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_offer_to_moderate_waits_for_the_one_it_is_made_to() {
@@ -179,8 +208,21 @@ async fn an_offer_to_moderate_waits_for_the_one_it_is_made_to() {
     .expect("B never heard of it");
     assert_eq!((waits.len(), waits[0].what.as_str(), &waits[0].id, &waits[0].room), (1, "moderator_offer", &rooms::hex_of(&offer), &Some(on_b.group.clone())));
     assert!(a.rooms.waits_for_word(a.pen.iss()).await.expect("A's list").is_empty());
-    b.rooms.accept_duty(&on_b, &b.pen, &offer).await.expect("B accepts");
+    // B accepts as an app before 0.7.14 does, and moderates.
+    assert!(b.rooms.accept_duty(&on_b, &b.pen, &offer, false).await.expect("B accepts"));
+    // That they are an adult is asked for, under the same id, until they say it.
+    let waits = b.rooms.waits_for_word(b.pen.iss()).await.expect("B's list");
+    assert_eq!(waits.iter().map(|w| (w.what.as_str(), &w.id)).collect::<Vec<_>>(), [("moderator_statement", &rooms::hex_of(&offer))]);
+    assert!(b.rooms.accept_duty(&on_b, &b.pen, &offer, true).await.expect("B says it"));
     assert!(b.rooms.waits_for_word(b.pen.iss()).await.expect("B's list").is_empty());
+    // A has the statement as well, and still counts B among the moderators.
+    let there = rooms_support::until(120, || async {
+        let _ = a.rooms.read_mail(&a.pen).await;
+        let now = a.rooms.moderators(&on_a).await.ok()?.now;
+        (now.contains(&bob) && a.rooms.statement_owed(&on_a, &bob).await.ok()?.is_none()).then_some(())
+    })
+    .await;
+    assert!(there.is_some(), "A never had B's statement: {:?}", a.rooms.moderators(&on_a).await);
     for n in [&a, &b] {
         let _ = std::fs::remove_dir_all(&n.home);
     }

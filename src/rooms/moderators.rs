@@ -14,14 +14,22 @@
 //!   member ([`RoomsHost::offer_duty`]) and the member accepts
 //!   ([`RoomsHost::accept_duty`]). With two moderators or more, more than half of
 //!   them have to agree to a further one; each says so with the same offer.
+//! - **A moderator is an adult, and says so** (CIRISServer#1184): the acceptance is a
+//!   row of their own that states `adult`. Who accepted without it
+//!   holds the duty until the kernel asks for it, and is asked before that
+//!   ([`RoomsHost::statement_owed`]). It is their word: nothing signs it by itself, and
+//!   a device that holds a band of a minor for its person signs none.
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use ciris_persist::ask::produce::{self as pr, DutyConferral};
+use ciris_persist::ask::produce::{self as pr, DutyConferral, GroupKind};
 use ciris_persist::ask::seats;
 use ciris_persist::federation::edition2::names::RowId;
+use ciris_verify_core::cde::{self, Value};
 
 use super::{family_of_dimension, first_statement, now_ms, row_hex, rows, said, text_of, voice_entries, write_failed, Refusal, RoomView, RoomsHost, Writer, FOUNDING_DUTY};
+
+const ACCEPTANCE: &str = "membership:acceptance:v1";
 
 /// Each duty of a room, with the keys that hold it now.
 pub type Duties = BTreeMap<String, BTreeSet<String>>;
@@ -104,37 +112,90 @@ impl RoomsHost {
             .await
             .map_err(|e| undecided(format!("duty_holders({}): {e}", room.group)))?;
         let now = held.get(FOUNDING_DUTY).cloned().unwrap_or_default();
-        let Some(family) = family_of_dimension(ciris_persist::federation::self_at_login::DIMENSION_DELEGATES_TO) else {
-            return Err(undecided("the family of a conferral is not registered".to_owned()));
-        };
         let mut offers = Vec::new();
         for member in room.roster.iter().filter(|m| !now.contains(*m)) {
-            let about = dir.edition2_statements_about(&family, member).await.map_err(|e| undecided(e.to_string()))?;
-            let mut of_them: BTreeMap<RowId, BTreeSet<String>> = BTreeMap::new();
-            let mut ended = BTreeSet::new();
-            for st in &about {
-                let Ok(r) = rows::decode_statement(st) else { continue };
-                if text_of(&r.payload, "community_id").as_deref() != Some(room.group.as_str()) {
-                    continue;
-                }
-                if r.row_type == "withdraws" {
-                    ended.extend(r.names.iter().filter(|n| n.role == "target").map(|n| n.row));
-                } else if r.row_type == "delegates_to" && offers_moderating(&r.payload) {
-                    of_them.entry(r.row_id).or_default().insert(r.iss);
-                }
-            }
-            for (row, mut by) in of_them.into_iter().filter(|(row, _)| !ended.contains(row)) {
-                for v in dir.edition2_voices(&row).await.map_err(|e| undecided(e.to_string()))? {
-                    if let Ok(r) = rows::decode_statement(&v) {
-                        by.insert(r.iss);
-                    }
-                }
+            for (row, mut by) in self.offered_to(&room.group, member).await? {
                 let accepted = by.remove(member);
                 offers.push(DutyOffer { row, to: member.clone(), by, accepted });
             }
         }
         let locked = self.nobody_moderates(&room.group).await.map_err(|e| undecided(e.to_string()))?;
         Ok(Moderators { now, locked, offers })
+    }
+
+    /// The rows that give `member` the duty of `group` and were not taken back, each
+    /// with who signed it.
+    async fn offered_to(&self, group: &str, member: &str) -> Result<BTreeMap<RowId, BTreeSet<String>>, Refusal> {
+        let undecided = |e: String| said(503, "community.undecided", "The room has no member list yet.", e);
+        let Some(family) = family_of_dimension(ciris_persist::federation::self_at_login::DIMENSION_DELEGATES_TO) else {
+            return Err(undecided("the family of a conferral is not registered".to_owned()));
+        };
+        let dir = self.engine.federation_directory();
+        let about = dir.edition2_statements_about(&family, member).await.map_err(|e| undecided(e.to_string()))?;
+        let mut of_them: BTreeMap<RowId, BTreeSet<String>> = BTreeMap::new();
+        let mut ended = BTreeSet::new();
+        for st in &about {
+            let Ok(r) = rows::decode_statement(st) else { continue };
+            if text_of(&r.payload, "community_id").as_deref() != Some(group) {
+                continue;
+            }
+            if r.row_type == "withdraws" {
+                ended.extend(r.names.iter().filter(|n| n.role == "target").map(|n| n.row));
+            } else if r.row_type == "delegates_to" && offers_moderating(&r.payload) {
+                of_them.entry(r.row_id).or_default().insert(r.iss);
+            }
+        }
+        of_them.retain(|row, _| !ended.contains(row));
+        for (row, by) in &mut of_them {
+            for v in dir.edition2_voices(row).await.map_err(|e| undecided(e.to_string()))? {
+                if let Ok(r) = rows::decode_statement(&v) {
+                    by.insert(r.iss);
+                }
+            }
+        }
+        Ok(of_them)
+    }
+
+    /// **The offer that `me`, who moderates `room`, accepted without saying that they
+    /// are an adult**; `None` where they said it, or founded the room with the duty.
+    ///
+    /// # Errors
+    /// As [`Self::moderators`].
+    pub async fn statement_owed(&self, room: &RoomView, me: &str) -> Result<Option<RowId>, Refusal> {
+        if room.duty_holders.values().flatten().any(|k| k == me) {
+            return Ok(None);
+        }
+        let held = self.duties(&room.group).await.map_err(|e| said(503, "community.undecided", "The room has no member list yet.", format!("duty_holders({}): {e}", room.group)))?;
+        if !held.get(FOUNDING_DUTY).is_some_and(|k| k.contains(me)) {
+            return Ok(None);
+        }
+        let mut owed = None;
+        for (row, by) in self.offered_to(&room.group, me).await? {
+            if self.said_adult(&row, me).await? {
+                return Ok(None);
+            }
+            if owed.is_none() || by.contains(me) {
+                owed = Some(row);
+            }
+        }
+        Ok(owed)
+    }
+
+    async fn said_adult(&self, offer: &RowId, me: &str) -> Result<bool, Refusal> {
+        let Some(family) = family_of_dimension(ACCEPTANCE) else { return Ok(false) };
+        Ok(self.own_answers(&family, offer, me).await?.iter().any(|a| a.adult))
+    }
+
+    /// The acceptance of `offer` that states `adult`.
+    async fn say_adult(&self, room: &RoomView, w: &Writer, voice: Option<&super::Voice>, offer: &RowId) -> Result<(), Refusal> {
+        let what = "duty_acceptance";
+        let head = voice.map(super::Voice::head).transpose().map_err(super::store)?;
+        let speaks = self.speaks_as(w, head.as_ref()).await?;
+        let d = pr::accept_invitation(&w.pen, GroupKind::Community, &room.group, &offer.0, None, &speaks.room_voice(), &[], now_ms())
+            .map_err(|e| write_failed(what, e))?;
+        let d = states_adult(&w.pen, &d).map_err(|e| write_failed(what, e))?;
+        let (id, _) = self.sign_put(w, &d, what).await?;
+        self.take_round(room, w, &id).await
     }
 
     /// Offer `member` to moderate `room` with `person`'s key in it; where another
@@ -185,18 +246,31 @@ impl RoomsHost {
 
     /// Accept the offer `row` that `person` moderates `room`. Answers whether they
     /// do now: with several moderators more than half of them have to have offered.
+    /// `adult`: the person said on the screen that they are one. Who moderates already
+    /// and did not say it then says it with this, too.
     ///
     /// # Errors
-    /// 404 `community.no_such_offer`.
-    pub async fn accept_duty(&self, room: &RoomView, person: &Writer, row: &RowId) -> Result<bool, Refusal> {
-        let (w, _) = self.writer_in(room, person).await?;
+    /// 404 `community.no_such_offer`; 403 `community.moderator_not_an_adult` where this
+    /// device holds a band of a minor for them.
+    pub async fn accept_duty(&self, room: &RoomView, person: &Writer, row: &RowId, adult: bool) -> Result<bool, Refusal> {
+        if crate::self_age::holds_a_minors_band(&self.engine, person.iss()).await.map_err(|e| said(503, "self.age_unreadable", "Your age couldn't be read on this device right now.", e))? {
+            return Err(not_an_adult());
+        }
+        let (w, voice) = self.writer_in(room, person).await?;
         let there = self.moderators(room).await?;
         if there.now.contains(w.iss()) {
+            if adult && self.statement_owed(room, w.iss()).await? == Some(*row) {
+                self.say_adult(room, &w, voice.as_ref(), row).await?;
+            }
             return Ok(true);
         }
         let Some(offer) = there.offers.iter().find(|o| o.row == *row && o.to == w.iss()) else {
             return Err(said(404, "community.no_such_offer", "That offer isn't there any more.", format!("{} offers {} nothing in {}", row_hex(row), w.iss(), room.group)));
         };
+        if adult && !self.said_adult(row, w.iss()).await? {
+            self.say_adult(room, &w, voice.as_ref(), row).await?;
+        }
+        // Releases before 0.7.14 read the second signature on the offer.
         if !offer.accepted {
             self.voice_an_offer(room, &w, row).await?;
         }
@@ -220,6 +294,33 @@ impl RoomsHost {
         }
         Ok(())
     }
+}
+
+/// Only an adult moderates.
+pub(crate) fn not_an_adult() -> Refusal {
+    said(403, "community.moderator_not_an_adult", "Only an adult can moderate a group.", "a minor's band is held, or the person said that they are none")
+}
+
+/// `draft`, an acceptance, with `adult: true` among its members. An answer to a duty's
+/// offer names no `group_kind` and no `group`: those belong to an answer to an
+/// invitation (CIRISServer#1184).
+fn states_adult(pen: &pr::Pen, draft: &super::Draft) -> Result<super::Draft, String> {
+    let Value::Map(mut m) = cde::decode(&draft.payload).map_err(|e| e.to_string())? else {
+        return Err("the acceptance's payload is no map".into());
+    };
+    m.retain(|(k, _)| !matches!(k.as_text(), Some("group_kind" | "group")));
+    m.push((Value::Text("adult".into()), Value::Bool(true)));
+    m.sort_by_key(|(k, _)| cde::encode(k));
+    let family = family_of_dimension(ACCEPTANCE).ok_or("the family of an acceptance is not registered")?;
+    ciris_persist::federation::edition2::emit::draft_row(
+        &pen.kid,
+        &pen.iss,
+        &pen.iss,
+        ciris_persist::federation::types::attestation_type::SCORES,
+        &family,
+        &Value::Map(m),
+    )
+    .map_err(|e| e.to_string())
 }
 
 fn offers_moderating(p: &ciris_verify_core::cde::Value) -> bool {

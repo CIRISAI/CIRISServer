@@ -95,7 +95,7 @@ async fn read_band(State(st): State<ChatState>, headers: HeaderMap) -> Response 
             // by a later own adult statement). Persist 62.7 reads the newest
             // and reads an adult as `unknown`; with no own row its answer
             // stands. Reached only after persist's owner check passed.
-            let band = lowest_own_band(&engine, &owner.key_id).await.unwrap_or(b.as_str());
+            let band = lowest_own_band(&engine, &owner.key_id).await.ok().flatten().unwrap_or(b.as_str());
             (StatusCode::OK, Json(json!({ "band": band, "of": owner.key_id, "source": "self_declared" }))).into_response()
         }
         Err(e) => {
@@ -129,13 +129,15 @@ fn band_rank(band: &str) -> Option<(u8, &'static str)> {
 /// live adult statement. A minor band is never undone by the person's own
 /// word (a later adult statement, a withdrawal); only a witness's adult row
 /// lifts it, which is persist's reading and not this one. `None` with no
-/// such row, or when a read cannot conclude (the caller then keeps persist's
-/// answer).
-async fn lowest_own_band(engine: &ciris_persist::Engine, subject: &str) -> Option<&'static str> {
+/// such row.
+///
+/// # Errors
+/// A read does not conclude (the person's own read then keeps persist's answer).
+async fn lowest_own_band(engine: &ciris_persist::Engine, subject: &str) -> Result<Option<&'static str>, String> {
     use ciris_persist::ask::rows::{self, Loaded};
     let dir = engine.federation_directory();
     let now = chrono::Utc::now().timestamp_millis();
-    let ids = rows::rows_about(dir.as_ref(), subject).await.ok()?;
+    let ids = rows::rows_about(dir.as_ref(), subject).await.map_err(|e| format!("rows_about: {e:?}"))?;
     let mut lowest: Option<(u8, &'static str)> = None;
     for id in ids {
         let Ok(Loaded::Row(r)) = rows::load_row(dir.as_ref(), &id).await else { continue };
@@ -158,7 +160,7 @@ async fn lowest_own_band(engine: &ciris_persist::Engine, subject: &str) -> Optio
             match ciris_persist::ask::withdrawals::withdrawn_held(dir.as_ref(), &r).await {
                 Ok(Ok(None)) => {}
                 Ok(Ok(Some(_))) => continue,
-                _ => return None,
+                other => return Err(format!("whether an age statement was withdrawn: {other:?}")),
             }
             if let Some(ciris_verify_core::cde::Value::Uint(e)) = payload.get_text("expires_at") {
                 if !i64::try_from(*e).is_ok_and(|e| e > now) {
@@ -170,7 +172,16 @@ async fn lowest_own_band(engine: &ciris_persist::Engine, subject: &str) -> Optio
             lowest = Some(band);
         }
     }
-    lowest.map(|(_, name)| name)
+    Ok(lowest.map(|(_, name)| name))
+}
+
+/// Whether `person` stated here that they are under 18. Nothing is signed for them that
+/// says they are an adult (CC 3.2; CIRISServer#1184).
+///
+/// # Errors
+/// Their statements do not read now.
+pub(crate) async fn holds_a_minors_band(engine: &ciris_persist::Engine, person: &str) -> Result<bool, String> {
+    Ok(lowest_own_band(engine, person).await?.is_some_and(|b| b != "adult"))
 }
 
 pub(crate) fn routes() -> Router<ChatState> {

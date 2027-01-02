@@ -1,5 +1,6 @@
 //! **What waits for a person's own word in their rooms** (CIRISServer#1183, #1184): an
-//! open report nobody of theirs voted on, and an offer to moderate.
+//! open report nobody of theirs voted on, an offer to moderate, and the word that they
+//! are an adult, where they accepted one without it.
 //!
 //! Both stood in the lists of their room only, where nobody looks. A report nobody
 //! answers takes the message away for everybody after 48 hours, so each member has to
@@ -14,7 +15,7 @@ use ciris_persist::federation::self_at_login::DIMENSION_DELEGATES_TO;
 pub struct Waits {
     /// Its row, hex: the same on each of the person's devices.
     pub id: String,
-    /// `report` or `moderator_offer`; the accord's kinds keep their names
+    /// `report`, `moderator_offer` or `moderator_statement`; the accord's kinds keep their names
     /// (`crate::accord_waiting`).
     pub what: String,
     /// The room it is about.
@@ -86,13 +87,16 @@ impl RoomsHost {
         if !about.iter().any(here) {
             return Ok(Vec::new());
         }
-        Ok(self
-            .moderators(room)
-            .await?
-            .offers
-            .into_iter()
-            .filter(|o| o.to == me && !o.accepted)
-            .map(|o| Waits { id: super::row_hex(&o.row), what: "moderator_offer".to_owned(), room: Some(room.group.clone()), item: None, until_ms: None })
-            .collect())
+        // Nobody under 18 is asked to say that they are an adult.
+        let minor = crate::self_age::holds_a_minors_band(&self.engine, person).await;
+        if minor.map_err(|e| super::said(503, "self.age_unreadable", "Your age couldn't be read on this device right now.", e))? {
+            return Ok(Vec::new());
+        }
+        let waits = |row: &super::RowId, what: &str| Waits { id: super::row_hex(row), what: what.to_owned(), room: Some(room.group.clone()), item: None, until_ms: None };
+        if let Some(row) = self.statement_owed(room, &me).await? {
+            return Ok(vec![waits(&row, "moderator_statement")]);
+        }
+        let offers = self.moderators(room).await?.offers;
+        Ok(offers.iter().filter(|o| o.to == me && !o.accepted).map(|o| waits(&o.row, "moderator_offer")).collect())
     }
 }

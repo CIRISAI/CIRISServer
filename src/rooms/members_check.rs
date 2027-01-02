@@ -120,11 +120,13 @@ fn group_of(room: &RoomView) -> Result<seats::GroupId32, Refusal> {
 }
 
 /// A row somebody signed about another one, that they have not taken back.
-struct Own {
+pub(super) struct Own {
     row: RowId,
     choice: Option<String>,
     /// It names a head: a moderator's keep, no vote.
     by_duty: bool,
+    /// The signer says in it that they are an adult.
+    pub(super) adult: bool,
 }
 
 impl RoomsHost {
@@ -136,7 +138,7 @@ impl RoomsHost {
     }
 
     /// What `me` signed of `family` in answer to `to` and has not taken back.
-    async fn own_answers(&self, family: &str, to: &RowId, me: &str) -> Result<Vec<Own>, Refusal> {
+    pub(super) async fn own_answers(&self, family: &str, to: &RowId, me: &str) -> Result<Vec<Own>, Refusal> {
         let dir = self.engine.federation_directory();
         let family = ciris_verify_core::namespace_match::family_id(family);
         let mut out = Vec::new();
@@ -156,6 +158,7 @@ impl RoomsHost {
                     row: id,
                     choice: r.payload.get_text("choice").and_then(|c| c.as_text()).map(str::to_owned),
                     by_duty: r.names.iter().any(|n| n.role == "head"),
+                    adult: r.payload.get_text("adult") == Some(&ciris_verify_core::cde::Value::Bool(true)),
                 });
             }
         }
