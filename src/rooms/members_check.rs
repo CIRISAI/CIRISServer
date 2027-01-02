@@ -245,7 +245,7 @@ impl RoomsHost {
     /// `moderation.too_late_to_object` (409): it stands for good, or is over.
     pub async fn object(&self, room: &RoomView, person: &Writer, act: &RowId, why: Option<&str>) -> Result<RowId, Refusal> {
         let (w, voice) = self.writer_in(room, person).await?;
-        let s = self.standing_of(room, act).await?;
+        let s = self.act_standing(room, act).await?;
         if s.author == w.iss() {
             return Err(Refusal::new(409, "moderation.own_act", "You did this yourself. You can take it back.".to_owned()));
         }
@@ -286,7 +286,7 @@ impl RoomsHost {
         Ok(r.payload.get_text("community_id").and_then(|v| v.as_text()).map(str::to_owned))
     }
 
-    async fn standing_of(&self, room: &RoomView, act: &RowId) -> Result<pm::ActStanding, Refusal> {
+    async fn act_standing(&self, room: &RoomView, act: &RowId) -> Result<pm::ActStanding, Refusal> {
         pm::act_standing(self.engine.federation_directory().as_ref(), &group_of(room)?, act, now_i64())
             .await
             .map_err(|e| undecided("persist ask::moderation::act_standing", e))
@@ -301,7 +301,7 @@ impl RoomsHost {
         let mut out = Vec::new();
         for f in self.item_flags(room, item).await?.flags.iter().filter(|f| f.by_moderator && !f.cleared) {
             let Some(id) = super::row_of_hex(&f.flag_attestation_id) else { continue };
-            let s = self.standing_of(room, &id).await?;
+            let s = self.act_standing(room, &id).await?;
             out.push(ActView {
                 act_id: f.flag_attestation_id.clone(),
                 mine: s.author == me,
