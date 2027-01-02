@@ -1515,24 +1515,6 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
                         // itself never touches the runtime; this is just a signal.
                         None,
                     ))
-                    // The graded admin-op ladder (CIRISServer#346, tiers 0–4):
-                    // preview → annotate / throttle / quarantine / descend /
-                    // de-admit, each committing the hash its preview returned.
-                    // Owner-gated on the same spine as peering, and gated a
-                    // second time on a persist-side delegation scope
-                    // (`review` / `moderate` / `slash`) re-walked from this
-                    // node's own verified state.
-                    //
-                    // Plus the two rungs that do not act on someone else
-                    // (CIRISServer#345): tier S — /v1/admin/self, the three
-                    // self-directed standings and the six acts that move them,
-                    // the only rung reachable under partition — and tier R —
-                    // /v1/admin/reader/*, this reader's own accept/refuse
-                    // policy over other parties' judgements. Both take the
-                    // OWNER's own `infra:serve` grant, not a third party's.
-                    //
-                    // #372: takes no key id. The surface resolves the identity
-                    // its own signer uses; a CLI label cannot disagree with it.
                     // THE MESH CONFIGURATION SURFACE (CIRISServer#346, the
                     // fourth tab): GET /v1/mesh-config (effective values,
                     // provenance, counting-down TTLs, the closed key registry)

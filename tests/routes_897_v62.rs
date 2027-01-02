@@ -399,40 +399,12 @@ async fn the_897_routes_are_retired_or_answer() {
     }
     assert!(wrong.is_empty(), "routes.tsv lists {} route(s) this node does not mount as listed:\n{}", wrong.len(), wrong.join("\n"));
 
-    // THE OPERATIONS THE NODE LISTS ARE THE ONES IT SERVES (CIRISServer#1035
-    // step 0). From 0.6.0 to 0.7.3 `GET /v1/operations` listed eleven
-    // `/v1/admin/*` acts and every one answered 404 (#914). Both directions,
-    // asked of this node: a listed operation's route takes POST, and a route
-    // of the designed ladder that the node mounts is listed.
-    let ops = http.get(format!("{base}/v1/operations")).send().await.unwrap();
+    // No node-wide ladder is offered (CIRISServer#1183). From 0.6.0 to 0.7.3 the list named
+    // eleven `/v1/admin/*` acts, and every one answered 404 (#914).
+    let ops = http.get(format!("{base}{}", ciris_server::operations_catalogue::ROUTE)).send().await.unwrap();
     assert_eq!(ops.status().as_u16(), 200);
     let ops: serde_json::Value = ops.json().await.unwrap();
-    let listed_ops: Vec<(String, String)> = ops["operations"]
-        .as_array()
-        .expect("operations is a list")
-        .iter()
-        .map(|o| (o["op"].as_str().unwrap_or_default().to_owned(), o["route"].as_str().unwrap_or_default().to_owned()))
-        .collect();
-    println!("GET /v1/operations lists {} operation(s)", listed_ops.len());
-    let mut wrong: Vec<String> = Vec::new();
-    for o in ciris_server::operations_catalogue::OPERATIONS {
-        let r = http.request(probe.clone(), format!("{base}{}", o.route)).send().await.unwrap();
-        let status = r.status().as_u16();
-        let allow = r.headers().get("allow").and_then(|v| v.to_str().ok()).unwrap_or_default().to_owned();
-        let mounted = status == 405 && allow.split(',').any(|a| a.trim().eq_ignore_ascii_case("POST"));
-        let listed = listed_ops.iter().any(|(op, route)| op == o.op && route == o.route);
-        match (listed, mounted) {
-            (true, false) => wrong.push(format!("{} is listed and POST {} is not mounted ({status})", o.op, o.route)),
-            (false, true) => wrong.push(format!("POST {} is mounted and {} is not listed", o.route, o.op)),
-            _ => {}
-        }
-    }
-    for (op, route) in &listed_ops {
-        if !ciris_server::operations_catalogue::OPERATIONS.iter().any(|o| o.op == op && o.route == route) {
-            wrong.push(format!("{op} ({route}) is listed and is no row of the ladder"));
-        }
-    }
-    assert!(wrong.is_empty(), "GET /v1/operations and the mounted routes disagree:\n{}", wrong.join("\n"));
+    assert_eq!(ops["operations"], serde_json::json!([]));
 
     drop(_stop);
     let panics: Vec<String> = std::fs::read_to_string(root.join("node.log"))
