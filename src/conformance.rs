@@ -720,6 +720,8 @@ pub async fn declared(engine: &Arc<Engine>) -> DeclaredConformance {
                 crate::owner_requests::FEATURE_CAPACITY_ANALYSIS.to_owned(),
                 // How this device tells of messages and calls, decided here.
                 crate::notifications::FEATURE.to_owned(),
+                // 0.7.14 (#1183, #1184): what waits for the person's own word.
+                crate::notifications::FEATURE_TO_SIGN.to_owned(),
                 // However many ask to be a contact: pages and a number.
                 crate::contacts_chat::FEATURE_REQUESTS_PAGED.to_owned(),
                 // 0.7.14: a device is taken off by the person's others

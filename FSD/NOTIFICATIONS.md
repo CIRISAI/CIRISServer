@@ -120,6 +120,11 @@ sound. An app that finds no `tell` does what it does today.
 - `device_removal { request, key, this_device, asked_by, asked_here, since_ms,
   not_before_ms, again, tell }`: one of the person's devices is being removed
   (`FSD/OWN_DEVICES.md`), once for each request.
+- `to_sign { id, what, room, item, until_ms, waiting, tell }` (0.7.14): something waits
+  for the person's own word, once for each. `what` is `report` (a message was reported
+  in a room of theirs; they can vote until `until_ms`), `moderator_offer`, or one of the
+  accord's kinds as `GET /v1/accord/waiting` names them. The setting is the one of
+  `requests`; `waiting` is how many there are. `GET /v1/self/to-sign` lists them.
 - `waiting { waiting: [...] }`: what a push spoke of is waited for, or is here now; the
   list as `GET /v1/self/notifications/waiting` has it.
 - `resync {}`: more came than this reader took; the lists hold everything.

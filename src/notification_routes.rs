@@ -261,6 +261,39 @@ struct Reader {
     /// The requests to take a device of the person's off that were looked at;
     /// `None` until they were read once.
     removals: Option<std::collections::BTreeSet<String>>,
+    /// What waits for the person's own word, the same way.
+    words: Option<std::collections::BTreeSet<String>>,
+}
+
+/// **What waits for the person's own word**: an open report in a room of theirs, an
+/// offer to moderate, and what an accord holder or the owner of a pipeline's key has
+/// to answer. `Err` where the rooms do not read now.
+async fn waits_for_word(st: &ChatState, owner: &Owner) -> Result<Vec<crate::rooms::to_sign::Waits>, crate::rooms::Refusal> {
+    let mut out = st.rooms.waits_for_word(&owner.key_id).await?;
+    match crate::accord_waiting::waiting_for(&st.engine, Some(&owner.key_id), &std::collections::BTreeSet::new()).await {
+        Ok(rows) => out.extend(rows.iter().filter_map(|r| {
+            Some(crate::rooms::to_sign::Waits { id: r["row"].as_str()?.to_owned(), what: r["kind"].as_str()?.to_owned(), room: None, item: None, until_ms: None })
+        })),
+        Err(e) => tracing::debug!(error = ?e, "what waits for the owner in the accord does not read now"),
+    }
+    Ok(out)
+}
+
+/// `GET /v1/self/to-sign`: the same as a list, for the app's own page of them.
+async fn to_sign(State(st): State<ChatState>, headers: HeaderMap) -> Response {
+    let owner = match require_owner(&st, &headers).await {
+        Ok(o) => o,
+        Err(r) => return r,
+    };
+    match waits_for_word(&st, &owner).await {
+        Ok(w) => Json(json!({ "waiting": w })).into_response(),
+        Err(e) => refuse_detail(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "to_sign.not_readable_now",
+            "What is waiting for you can't be read right now. Try again.",
+            e,
+        ),
+    }
 }
 
 fn event(ty: &str, mut v: serde_json::Value, tell: serde_json::Value) -> SseEvent {
@@ -293,6 +326,26 @@ impl Reader {
             out.push(event(ty, v, tell));
         }
         out.extend(self.look_at_removals().await);
+        out.extend(self.look_at_words().await);
+        out
+    }
+
+    /// Something waits for the person's own word: each is said once, by the settings of
+    /// a request.
+    async fn look_at_words(&mut self) -> Vec<SseEvent> {
+        let Ok(now) = waits_for_word(&self.st, &self.owner).await else {
+            self.owed = true;
+            return Vec::new();
+        };
+        let Some(before) = self.words.replace(now.iter().map(|w| w.id.clone()).collect()) else { return Vec::new() };
+        let waiting = now.len();
+        let mut out = Vec::new();
+        for w in now.into_iter().filter(|w| !before.contains(&w.id)) {
+            let tell = tell(&self.st, &self.owner.key_id, What::Request, None, "", false).await;
+            let mut v = json!(w);
+            v["waiting"] = json!(waiting);
+            out.push(event("to_sign", v, tell));
+        }
         out
     }
 
@@ -356,7 +409,7 @@ async fn events(State(st): State<ChatState>, headers: HeaderMap) -> Response {
     // Listened for before what waits is read, so nothing falls between.
     let news = st.rooms.news();
     let mut reader =
-        Reader { st, owner, news, told: [None; 2], began: [false; 2], not_before: tokio::time::Instant::now(), owed: false, removals: None };
+        Reader { st, owner, news, told: [None; 2], began: [false; 2], not_before: tokio::time::Instant::now(), owed: false, removals: None, words: None };
     let _ = reader.look().await;
     let live = futures_util::stream::unfold(reader, |mut reader| async move { reader.next().await.map(|said| (futures_util::stream::iter(said), reader)) })
         .flatten()
@@ -426,4 +479,5 @@ pub(crate) fn routes() -> Router<ChatState> {
         .route("/v1/self/notifications/woken", axum::routing::post(woken))
         .route("/v1/self/notifications/waiting", axum::routing::get(read_waiting).delete(drop_waiting))
         .route("/v1/self/notifications/push/gateways", axum::routing::get(push_gateways))
+        .route("/v1/self/to-sign", axum::routing::get(to_sign))
 }

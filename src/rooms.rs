@@ -295,6 +295,8 @@ pub use group_seats::CallSeat;
 // 0.7.7: a moderator's flag, its clear, a member's reveal (CIRISServer#911).
 mod flags;
 pub mod members_check;
+/// 0.7.14: what waits for a person's own word (#1183, #1184).
+pub mod to_sign;
 pub use flags::{FlagView, ItemFlagsView, FLAG_CLASSES};
 pub(crate) use flags::flag_family;
 // 0.7.7: leaving a room never fails (CIRISServer#1071).
@@ -8798,7 +8800,7 @@ impl RoomsHost {
         );
         let mut ends: Vec<(RowId, String, String)> = Vec::new();
         let mut came = Vec::new();
-        if items.iter().any(|it| it.family.starts_with("ownership:") || it.family == "identity:occurrence_revocation") {
+        if items.iter().any(|it| it.family.starts_with("ownership:") || it.family == "identity:occurrence_revocation" || to_sign::may_ask(&it.family)) {
             self.tell_asked();
         }
         let chat_family = family_of_dimension(CHAT_DIMENSION);

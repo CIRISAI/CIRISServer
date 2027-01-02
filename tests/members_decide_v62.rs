@@ -70,6 +70,11 @@ async fn a_report_its_votes_and_a_moderators_keep() {
     assert!((DAY_MS..=2 * DAY_MS).contains(&left), "it closes in {left} ms");
     let on = reports(&a, &on_a, |r| r.reports.len() == 1).await;
     assert!(!on.reports[0].mine && on.i_moderate, "{on:?}");
+    // It waits for A's word and not for B's, who reported it.
+    let waits = a.rooms.waits_for_word(a.pen.iss()).await.expect("A's list");
+    assert_eq!(waits.iter().map(|w| (w.what.as_str(), &w.id)).collect::<Vec<_>>(), [("report", &rooms::hex_of(&report))]);
+    assert_eq!((&waits[0].item, waits[0].until_ms), (&Some(rooms::hex_of(&m)), Some(on.reports[0].closes_at_ms)));
+    assert!(b.rooms.waits_for_word(b.pen.iss()).await.expect("B's list").is_empty());
 
     // B votes, thinks again, and takes the vote back: one vote at any time.
     b.rooms.answer_report(&on_b, &b.pen, &report, Answer::Remove, false).await.expect("B votes");
@@ -85,6 +90,7 @@ async fn a_report_its_votes_and_a_moderators_keep() {
     // A moderates: one word settles it, on both devices, and nobody is asked any more.
     a.rooms.answer_report(&on_a, &a.pen, &report, Answer::Keep, false).await.expect("A keeps it");
     reports(&a, &on_a, |r| r.reports.is_empty() && r.not_readable_yet == 0).await;
+    assert!(a.rooms.waits_for_word(a.pen.iss()).await.expect("A's list").is_empty(), "A has said it");
     reports(&b, &on_b, |r| r.reports.is_empty() && r.not_readable_yet == 0).await;
     let late = b.rooms.answer_report(&on_b, &b.pen, &report, Answer::Remove, false).await.expect_err("it is over");
     assert_eq!((late.status, late.reason), (409, "moderation.report_closed"), "{late:?}");
@@ -154,6 +160,27 @@ async fn a_member_objects_to_what_a_moderator_did() {
     let seen = b.rooms.acts_on(&on_b, b.pen.iss(), &m).await.expect("read");
     assert_eq!((seen[0].objections, seen[0].still_needed, seen[0].i_objected), (1, 1, true), "{seen:?}");
     b.rooms.take_back(&on_b, &b.pen, &act).await.expect("B takes it back");
+    for n in [&a, &b] {
+        let _ = std::fs::remove_dir_all(&n.home);
+    }
+}
+
+/// An offer to moderate is told to whom it is made, until they accept it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_offer_to_moderate_waits_for_the_one_it_is_made_to() {
+    let (a, b, on_a, on_b) = pair().await;
+    let bob = b.rooms.speaker(&on_b, b.pen.iss()).await.unwrap().expect("B's key in the room");
+    let offer = a.rooms.offer_duty(&on_a, &a.pen, &bob).await.expect("A asks B to moderate");
+    let waits = rooms_support::until(120, || async {
+        let _ = b.rooms.read_mail(&b.pen).await;
+        b.rooms.waits_for_word(b.pen.iss()).await.ok().filter(|w| !w.is_empty())
+    })
+    .await
+    .expect("B never heard of it");
+    assert_eq!((waits.len(), waits[0].what.as_str(), &waits[0].id, &waits[0].room), (1, "moderator_offer", &rooms::hex_of(&offer), &Some(on_b.group.clone())));
+    assert!(a.rooms.waits_for_word(a.pen.iss()).await.expect("A's list").is_empty());
+    b.rooms.accept_duty(&on_b, &b.pen, &offer).await.expect("B accepts");
+    assert!(b.rooms.waits_for_word(b.pen.iss()).await.expect("B's list").is_empty());
     for n in [&a, &b] {
         let _ = std::fs::remove_dir_all(&n.home);
     }

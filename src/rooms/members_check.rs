@@ -320,7 +320,7 @@ impl RoomsHost {
     }
 
     /// The reports that name an item of a room, by room: every one this device holds.
-    async fn reports_by_room(&self) -> Result<BTreeMap<String, Vec<RowId>>, Refusal> {
+    pub(super) async fn reports_by_room(&self) -> Result<BTreeMap<String, Vec<RowId>>, Refusal> {
         let mut out: BTreeMap<String, Vec<RowId>> = BTreeMap::new();
         let dir = self.engine.federation_directory();
         for id in dir.edition2_rows_of_family(&super::flags::flag_family()).await.map_err(store)? {

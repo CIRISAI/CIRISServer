@@ -16,6 +16,8 @@ use serde::{Deserialize, Serialize};
 /// The word in `features` of `GET /v1/federation/conformance`: this node keeps the
 /// settings and says `tell` with what it announces.
 pub const FEATURE: &str = "self:notifications";
+/// The same for `to_sign` among the events and `GET /v1/self/to-sign`.
+pub const FEATURE_TO_SIGN: &str = "self:to-sign";
 /// The version of the settings document.
 pub const SETTINGS_V: u32 = 1;
 /// A second call from the same person within this time gets through do not

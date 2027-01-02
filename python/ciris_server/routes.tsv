@@ -278,6 +278,7 @@ POST	/v1/self/roster/proposals/{proposal_id}/object
 GET	/v1/self/sessions
 POST	/v1/self/this-device/seat
 POST	/v1/self/this-device/terms
+GET	/v1/self/to-sign
 POST	/v1/self/upgrade-owner
 DELETE	/v1/setup/add-device
 GET	/v1/setup/add-device
