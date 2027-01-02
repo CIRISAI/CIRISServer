@@ -2033,6 +2033,20 @@ fn file_row_room(payload: &Value) -> Option<String> {
     text_of(payload, "community_id").or_else(|| text_of(payload, "family_id"))
 }
 
+/// What this device said of an object it holds or held
+/// ([`RoomsHost::own_receipt_of`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct OwnWord {
+    /// It holds the bytes.
+    pub here: bool,
+    /// Their size, in a `here`.
+    pub size: Option<u64>,
+    /// When it said so (POSIX ms).
+    pub at_ms: u64,
+    /// The receipt.
+    pub row: RowId,
+}
+
 /// What a node holds in a room, for a person's device following the
 /// person's rooms ([`RoomsHost::device_room_key`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2630,6 +2644,41 @@ impl RoomsHost {
             return Err(why);
         }
         self.sign_blob_receipt_in(&group, row, Some(sha), here).await
+    }
+
+    /// What this device last said of the bytes `sha` in the room `group`: its own
+    /// newest receipt (`custody:ack:v1`), `None` where it signed none. Only the
+    /// rows of its key in that room are read, and its own key's.
+    ///
+    /// # Errors
+    /// A store that could not be read, in words.
+    pub(crate) async fn own_receipt_of(&self, group: &str, own: &str, sha: [u8; 32]) -> Result<Option<OwnWord>, String> {
+        use ciris_persist::federation::{custody_ack::CUSTODY_ACK_DIMENSION, edition2::index_reads::RowSelector};
+        let mut signers = vec![own.to_owned()];
+        if let Some(v) = self.voices().await.map_err(|r| r.to_string())?.get(group).await.map_err(|e| e.to_string())? {
+            signers.push(identity_ref(&v.writer().await.map_err(|e| e.to_string())?.pen.kid));
+        }
+        let Some(family) = family_of_dimension(CUSTODY_ACK_DIMENSION) else { return Ok(None) };
+        let dir = self.engine.federation_directory();
+        let mut newest: Option<OwnWord> = None;
+        for signer in signers {
+            for id in rows::select(dir.as_ref(), &RowSelector::Signer(signer)).await.map_err(|e| format!("own receipts: {e}"))? {
+                let Some(st) = first_statement(&self.engine, &id).await.map_err(|r| r.to_string())? else { continue };
+                let Ok(r) = rows::decode_statement(&st) else { continue };
+                if r.family != family || r.row_type != "scores" || receipted_object(&r.payload) != Some(sha) {
+                    continue;
+                }
+                if newest.as_ref().is_none_or(|n| r.asserted_at_ms >= n.at_ms) {
+                    newest = Some(OwnWord {
+                        here: text_of(&r.payload, "custody_state").as_deref() == Some("here"),
+                        size: r.payload.get_text("size").and_then(Value::as_u64),
+                        at_ms: r.asserted_at_ms,
+                        row: id,
+                    });
+                }
+            }
+        }
+        Ok(newest)
     }
 
     /// **Whether this device must not sign by itself in `group` now** (CC:

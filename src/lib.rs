@@ -303,7 +303,6 @@ pub mod emergency_compose;
 pub mod self_devices;
 /// Old self files open on a device claimed later: the re-wrap trigger
 /// (CIRISServer#678).
-pub mod self_rewrap;
 pub mod self_room_drive;
 /// **One device handles each exchange** (CC 3.1.3.1, CIRISPersist#782): the
 /// session-claim gate every autonomous act for the person passes, the

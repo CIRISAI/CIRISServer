@@ -48,7 +48,6 @@ before the act.
 |---|---|---|---|---|---|---|
 | self room: commit an ADD (and the add half of a Rejoin) | `src/self_room_drive.rs` | `drive_once` | `add_members(` | **gated** | the self room's `content_group_id` (`ciris_edge::self_room::room(owner)`) | `self_room:membership` |
 | self room: commit a REMOVE (and the remove half of a Rejoin) | `src/self_room_drive.rs` | `drive_once` | `remove_members(` | **gated** | the self room's `content_group_id` | `self_room:membership` |
-| re-wrap old self files for a new device | `src/self_rewrap.rs` | `rewrap_for_new_devices_with` | `rekey_self_occurrence_add(` | **gated** | the self room's `content_group_id` | `self_rewrap:<new occurrence key id>` |
 
 Why these session keys:
 

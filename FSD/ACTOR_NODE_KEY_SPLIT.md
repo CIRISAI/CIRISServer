@@ -81,8 +81,8 @@ This is why the transport identity must be the node key specifically:
 2. **The darknet gate.** `Rooted ∧ owns_key` (#393 item 1) plus a hybrid-verified
    `SignedTransportDestination` binding `(peer, dest)` (item 2), both resolved
    against the transport identity.
-3. **De-admission.** `arm_peer_deadmission_gate` compares writers to
-   `self_key_id()`.
+3. **De-admission** (0.5; taken out in 0.7.14, nothing read it since 0.6).
+   `arm_peer_deadmission_gate` compared writers to `self_key_id()`.
 
 Under the fused key an agency-bearing identity did the lightnet's most public
 work — and satisfied a gate keyed on `capability:infra:serve`, an `infra:*` scope

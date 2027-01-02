@@ -830,15 +830,22 @@ async fn standing_live_grant_for(
     for_key_id: Option<&str>,
 ) -> Result<Option<crate::gone::persist::federation::types::Attestation>> {
     use crate::gone::persist::federation::consent_by_humans::for_key_id_of;
-    let rows = engine
-        .federation_directory()
-        .list_live_consent_grants_by(node_key_id)
-        .await
-        .map_err(|e| anyhow::anyhow!("list_live_consent_grants_by({node_key_id}): {e}"))?;
-    Ok(rows.into_iter().find(|a| {
+    let _ = engine;
+    Ok(grants_of_0_5_by(node_key_id).into_iter().find(|a| {
         a.subject_key_ids.iter().any(|s| s == peer_key_id)
             && for_key_id.is_none_or(|k| for_key_id_of(&a.attestation_envelope) == Some(k))
     }))
+}
+
+/// The live consent grants of the form of 0.5 that `_author` signed: none.
+///
+/// Nothing has written one since 0.6 ([`emit_grant_row`] has no door to put it
+/// through), and no home goes back further than 0.7.0. Persist's old read of them
+/// (`list_live_consent_grants_by`) answers an empty table on SQLite and "not yet"
+/// on its own store, which made "there is none" an error there. What a person
+/// consents to today is read by `ciris_persist::ask::consent`.
+pub(crate) fn grants_of_0_5_by(_author: &str) -> Vec<crate::gone::persist::federation::types::Attestation> {
+    Vec::new()
 }
 
 /// Does `signer` hold the key registered as `key_id`?
@@ -1396,10 +1403,7 @@ pub async fn live_consent_grants_for_machine(
         .await
         .map_err(|e| anyhow::anyhow!("stewards_of({k}): {e}"))?;
     for steward in stewards {
-        let theirs = dir
-            .list_live_consent_grants_by(&steward)
-            .await
-            .map_err(|e| anyhow::anyhow!("list_live_consent_grants_by({steward}): {e}"))?;
+        let theirs = grants_of_0_5_by(&steward);
         rows.extend(
             theirs
                 .into_iter()
@@ -1408,11 +1412,7 @@ pub async fn live_consent_grants_for_machine(
     }
     // Then this machine's own — the legacy pen, and the only rows there are on
     // a node whose owner has not re-signed (or has no steward binding yet).
-    rows.extend(
-        dir.list_live_consent_grants_by(k)
-            .await
-            .map_err(|e| anyhow::anyhow!("list_live_consent_grants_by({k}): {e}"))?,
-    );
+    rows.extend(grants_of_0_5_by(k));
     Ok(rows)
 }
 

@@ -712,13 +712,11 @@ pub async fn serve_with_adapter(cfg: ServerConfig, adapter: Arc<dyn Adapter>) ->
         }
     }
 
-    // CIRISPersist#543 AV-77 (v22.0.0) — ARM the in-band peer de-admission gate.
-    // Until this node declares its OWN key id to persist, the gate is DORMANT:
-    // the `revocation:peer_admission:v1` refusal has no "me" to evaluate
-    // `attesting_key_id == self` against, so a de-admitted peer keeps writing.
-    // Called from BOTH composition entry points through one helper — see
-    // `arm_peer_deadmission_gate`.
-    arm_peer_deadmission_gate(&engine).await?;
+    // The backend learns its own key. (Until 0.7.13 a second value was set here,
+    // "the de-admission self", and the log called a gate armed by it. Nothing has
+    // read that value since Persist 62, CIRISPersist#1432: a peer is refused by
+    // `refuse_peer`, which asks for no such thing.)
+    arm_backend_node_key(&engine).await?;
     crate::compose_status::phase("substrate_identity");
     // ── The node-scoped `substrate_persist` producer identity (CIRISServer#181) ─
     // A SEPARATE hybrid key (identity_type = substrate_persist) the node uses to
@@ -3191,57 +3189,6 @@ async fn open_home_engine(
     Ok((engine, half))
 }
 
-pub(crate) async fn arm_peer_deadmission_gate(engine: &Arc<Engine>) -> Result<()> {
-    // Both boot paths (compose, and the agent-embedded delivery controller)
-    // pass through here, so the backend learns its own key on both.
-    arm_backend_node_key(engine).await?;
-    // THE WIRE IDENTITY, not the engine's signer (CIRISEdge#541 review).
-    //
-    // The de-admission self is a TRANSPORT-plane fact: the refusal predicate
-    // compares an inbound writer against `self_key_id()`, and the writer arrives
-    // over a link whose identity is the NODE key on a split node. Arming the
-    // ACTOR here would leave this node advertising an identity a sanction can
-    // name while being un-de-admittable through it — a gate that reports armed
-    // and refuses nothing, which is worse than one that is plainly off.
-    //
-    // Falls back to the engine's derived id when no split has happened, which is
-    // every standalone node and every pre-split boot — byte-identical to the
-    // previous behaviour there.
-    let key_id = match crate::node_key::wire_identity() {
-        Some(id) => id.to_owned(),
-        None => engine
-            .local_derived_key_id()
-            .await
-            .context("resolve the node's derived federation key_id to arm the AV-77 gate")?,
-    };
-    engine.set_self_key_id(Some(key_id.clone()));
-    // Prove it, do not assume it — this readback is the whole point.
-    match engine.self_key_id() {
-        Some(live) if live == key_id => {
-            tracing::info!(
-                self_key_id = %key_id,
-                "AV-77 peer de-admission gate ARMED (CIRISPersist#543) — a \
-                 `revocation:peer_admission:v1` row authored by this node now refuses \
-                 that peer's writes; readback confirms the gate is live"
-            );
-            Ok(())
-        }
-        other => {
-            // Loud and fatal: a silently-dormant sanction gate is strictly worse
-            // than no gate, because operators will believe de-admission works.
-            tracing::error!(
-                expected = %key_id,
-                readback = ?other,
-                "AV-77 peer de-admission gate FAILED TO ARM — set_self_key_id did not \
-                 stick, so de-admission is DORMANT and a de-admitted peer would keep \
-                 writing. Refusing to boot rather than serve with a sanction gate that \
-                 silently does nothing (history: CIRISPersist#543)"
-            );
-            anyhow::bail!("AV-77 arm failed: set_self_key_id({key_id}) read back as {other:?}")
-        }
-    }
-}
-
 /// **Tell the backend which key is THIS node** (edge v38.1.0, CIRISEdge#768 /
 /// #774; persist #607 / #916 / CIRISPersist#966).
 ///
@@ -3264,7 +3211,7 @@ pub(crate) async fn arm_peer_deadmission_gate(engine: &Arc<Engine>) -> Result<()
 /// as edge's fix uses. On a split home that is the node key, never the agent:
 /// every epoch is minted by `node_key::node_engine` (2026-10-28 — an
 /// agent-minted epoch is refused on the far side, `signer_not_active_member`).
-/// Read back through the directory, like the AV-77 arm: a node key that did
+/// Read back through the directory: a node key that did
 /// not stick is refused at boot rather than shipped silent.
 async fn arm_backend_node_key(engine: &Arc<Engine>) -> Result<()> {
     let key_id = crate::node_key::node_engine(engine)

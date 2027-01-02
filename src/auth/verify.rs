@@ -73,21 +73,27 @@ pub async fn verify_request(
     Err(VerifyError::AwaitsPersist)
 }
 
-/// True if `signer` may act for `identity_key_id`: it **is** the identity, or an
-/// **admitted, active occurrence** of it (§5.6.8.8). This is the corrected
-/// admission rule — a user device OR the user's agent both qualify (the §9
-/// as/on-behalf model), not just the root identity key.
+/// True if `signer` may act for `identity_key_id`: it **is** the identity, or a
+/// key that is on that person's list now (CC 3.3.6.4). A key that was taken off
+/// the list speaks for nobody, and so does one on two persons' lists.
+///
+/// Asked of the rows (`seats::person_of_key`). Until 0.7.13 this read a table of
+/// its own, which no device added since 0.6 is in, and which kept a device that
+/// came with a genesis bundle for good (CIRISPersist#1433).
 pub async fn signer_acts_for(engine: &Engine, signer: &str, identity_key_id: &str) -> bool {
     if signer == identity_key_id {
         return true;
     }
     let directory = engine.federation_directory();
-    match directory
-        .list_identity_occurrences_active(identity_key_id)
-        .await
-    {
-        Ok(occs) => occs.iter().any(|o| o.occurrence_key_id == signer),
-        Err(_) => false,
+    let own = crate::rooms::own_keys();
+    let reader = ciris_persist::ask::seats::Reader::of_keys(own.as_ref());
+    match ciris_persist::ask::seats::person_of_key(directory.as_ref(), &signer.to_owned(), reader).await {
+        Ok(person) => person.as_deref() == Some(identity_key_id),
+        Err(e) => {
+            // No answer is not "yes", and not silence either.
+            tracing::warn!(error = %e, "whose key a signer's is could not be read; the signer is not taken for the person");
+            false
+        }
     }
 }
 

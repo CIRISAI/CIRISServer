@@ -1344,11 +1344,7 @@ pub async fn migrate_consent_to_owner(
         return Ok(Vec::new());
     };
     // What the owner already consents to FOR EACH MACHINE: (for_key_id, peer).
-    let owner_rows = engine
-        .federation_directory()
-        .list_live_consent_grants_by(&owner.key_id)
-        .await
-        .map_err(|e| anyhow::anyhow!("list live consent grants by {}: {e}", owner.key_id))?;
+    let owner_rows = crate::peer::grants_of_0_5_by(&owner.key_id);
     let already: std::collections::BTreeSet<(String, String)> = owner_rows
         .iter()
         .filter_map(|g| {
@@ -1369,11 +1365,7 @@ pub async fn migrate_consent_to_owner(
     }
     let mut moved: Vec<String> = Vec::new();
     for from in &from_keys {
-        let grants = engine
-            .federation_directory()
-            .list_live_consent_grants_by(from)
-            .await
-            .map_err(|e| anyhow::anyhow!("list live consent grants by {from}: {e}"))?;
+        let grants = crate::peer::grants_of_0_5_by(from);
         for grant in &grants {
             let Some(peer) = grant.subject_key_ids.first().cloned() else {
                 continue;
@@ -2066,12 +2058,8 @@ pub async fn provision_node_identity(
 /// (the ACTOR's derived id) to edge's `local_named_dest_hash()` (the NODE's
 /// destination under `use_node_identity`), so a peer evaluating CIRISEdge#393
 /// item 2 would find the signed route naming a key that is not the one it is
-/// talking to, and never root. `arm_peer_deadmission_gate` had the twin: it armed
-/// the ACTOR as the de-admission self, so this node would advertise an identity a
-/// sanction can name while being un-de-admittable through it.
-///
-/// Both are the same mistake in the same direction — reaching for "the node's
-/// key" and getting whichever key happened to be at hand.
+/// talking to, and never root: reaching for "the node's key" and getting
+/// whichever key happened to be at hand.
 static WIRE_IDENTITY: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 /// The signer this process HOLDS for the node key, once the split has minted or
 /// adopted one. `None` on a standalone node, whose engine is the node and signs

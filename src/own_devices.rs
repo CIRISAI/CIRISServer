@@ -249,6 +249,43 @@ pub(crate) enum Is {
     Unclear,
 }
 
+/// The keys on a person's list, and those that were on it.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Listed {
+    /// Every live key, the person's first key among them.
+    pub live: BTreeSet<String>,
+    /// Keys a row names for the list that are not on it: taken off, or not on it
+    /// yet.
+    pub ended: BTreeSet<String>,
+    /// What the rows say of them, one entry for each row.
+    pub rows: Vec<ciris_persist::ask::seats::Device>,
+}
+
+impl Listed {
+    /// Whether a row names `key` for the list.
+    pub(crate) fn has(&self, key: &str) -> bool {
+        self.live.contains(key) || self.ended.contains(key)
+    }
+}
+
+/// The list of `person`, read now from the rows that put a key on it or took one
+/// off (CC 3.3.6.4). The one place that is asked whose device a key is: the
+/// tables of Persist's releases before 62 knew only devices that came with a
+/// genesis bundle, and never let one of those go (CIRISPersist#1433).
+///
+/// # Errors
+/// A read of the store.
+pub(crate) async fn listed(engine: &Engine, person: &str) -> Result<Listed, String> {
+    use ciris_persist::ask::seats::{devices_of, Reader};
+    let dir = engine.federation_directory();
+    let rows = devices_of(dir.as_ref(), &person.to_owned(), true, Reader::of_keys(crate::rooms::own_keys().as_ref()))
+        .await
+        .map_err(|e| format!("devices_of: {e}"))?;
+    let live: BTreeSet<String> = rows.iter().filter(|d| d.live).map(|d| d.key.clone()).collect();
+    let ended = rows.iter().map(|d| d.key.clone()).filter(|k| !live.contains(k)).collect();
+    Ok(Listed { live, ended, rows })
+}
+
 /// Read them. `this` is this node and its own device key; the person's first key
 /// where that is this device's.
 ///
@@ -257,12 +294,8 @@ pub(crate) enum Is {
 pub(crate) async fn read(engine: &Engine, person: &str, nodes: &[String], this: Option<(&str, &str)>) -> Result<OwnDevices, String> {
     let dir = engine.federation_directory();
     let whom = person.to_owned();
-    let listed = ciris_persist::ask::seats::devices_of(dir.as_ref(), &whom, true, ciris_persist::ask::seats::Reader::of_keys(crate::rooms::own_keys().as_ref()))
-        .await
-        .map_err(|e| format!("devices_of: {e}"))?;
-    let live: BTreeSet<String> = listed.iter().filter(|d| d.live).map(|d| d.key.clone()).collect();
+    let Listed { live, ended, rows: listed } = listed(engine, person).await?;
     let class: BTreeMap<String, String> = listed.iter().filter_map(|d| Some((d.key.clone(), d.device_class.clone()?))).collect();
-    let ended: BTreeSet<String> = listed.into_iter().map(|d| d.key).filter(|k| !live.contains(k)).collect();
     let occurrence = ciris_verify_core::namespace_match::family_id(ciris_persist::federation::edition2::occurrence::OCCURRENCE_FAMILY);
     let ownership = ciris_verify_core::namespace_match::family_id(crate::auth::ownership::OWNERSHIP_FAMILY);
     // The rows about `of` in `family` that the person signed with a key other
@@ -328,6 +361,45 @@ pub(crate) async fn read(engine: &Engine, person: &str, nodes: &[String], this: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The questions of Persist's releases before 62 that its own store does not
+    /// answer, or answers without looking: no code here asks one (a comment may
+    /// name it).
+    #[test]
+    fn no_code_asks_the_tables_of_before() {
+        const GONE: &[&str] = &[
+            "list_identity_occurrences_active",
+            "list_identity_occurrences_for",
+            "list_identity_occurrences_by_occurrence_key",
+            "list_signed_identity_occurrences_for",
+            "active_identities_for_occurrence",
+            "list_live_consent_grants_by",
+            "list_attestations_citing_by_dimension",
+        ];
+        fn files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            for e in std::fs::read_dir(dir).expect("src").flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    files(&p, out);
+                } else if p.extension().is_some_and(|x| x == "rs") {
+                    out.push(p);
+                }
+            }
+        }
+        let mut all = Vec::new();
+        files(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &mut all);
+        assert!(all.len() > 50, "the sources were not found");
+        let mut found = Vec::new();
+        for p in &all {
+            for (n, line) in std::fs::read_to_string(p).expect("a source").lines().enumerate() {
+                let code = line.split("//").next().unwrap_or_default();
+                if GONE.iter().any(|g| code.contains(&format!(".{g}(")) || code.trim_start().starts_with(&format!("{g}("))) {
+                    found.push(format!("{}:{}", p.display(), n + 1));
+                }
+            }
+        }
+        assert!(found.is_empty(), "ask `own_devices::listed`, `seats::person_of_key` or `ask::consent` instead: {found:?}");
+    }
 
     fn s(kid: u8, at_ms: u64, of: &str) -> SignedAt {
         SignedAt { kid: [kid; 32], at_ms, of: of.to_owned() }

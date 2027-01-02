@@ -378,42 +378,6 @@ async fn old_self_files_are_rewrapped_for_the_new_device_by_the_pen_holder() {
         "the self file sealed before the second device existed is wrapped to it at admission"
     );
 
-    // NO PEN HERE (yet): the pass names the pending device and does nothing.
-    let report = ciris_server::self_rewrap::rewrap_for_new_devices(&first, &first_key).await;
-    assert_eq!(report.owner.as_deref(), Some(owner.key_id.as_str()));
-    assert_eq!(report.pending, vec![occurrence.clone()], "{report:?}");
-    assert!(
-        report.no_pen_here && report.rewrapped.is_empty(),
-        "{report:?}"
-    );
-
-    // THE PEN OPENS HERE (what compose registers at boot): the re-wrap runs —
-    // on the device the person is ON (0.5.218, CC 3.1.3.1): the re-wrap for a
-    // new device is an exchange one device handles, claimed where the owner's
-    // session is. The drive requests above already made this process attended
-    // (`resolve_bearer`); said explicitly so the precondition is on the page.
-    ciris_server::session_claims::Attendance::global().note_presence();
-    ciris_server::node_key::set_user_seed_dir(owner.seed_dir.clone(), owner.alias.clone());
-    let report = ciris_server::self_rewrap::rewrap_for_new_devices(&first, &first_key).await;
-    assert!(!report.no_pen_here, "{report:?}");
-    assert_eq!(report.rewrapped.len(), 1, "{report:?}");
-    assert_eq!(report.rewrapped[0].0, occurrence);
-    assert_eq!(
-        report.rewrapped[0].1, 0,
-        "nothing left to grant — persist re-keyed the device at admission: {report:?}"
-    );
-    assert!(
-        recipients(Arc::clone(&first)).await.contains(&occurrence),
-        "the self file written before the claim is now wrapped to the second device"
-    );
-
-    // IDEMPOTENT: nothing pending on the next tick, and the door itself adds
-    // nothing a second time.
-    let again = ciris_server::self_rewrap::rewrap_for_new_devices(&first, &first_key).await;
-    assert!(
-        again.pending.is_empty() && again.rewrapped.is_empty(),
-        "{again:?}"
-    );
     let direct = first
         .rekey_self_occurrence_add(&owner.key_id, std::slice::from_ref(&occurrence))
         .await

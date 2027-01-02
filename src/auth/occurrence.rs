@@ -46,7 +46,6 @@ use axum::extract::{Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::{Json, Router};
-use crate::gone::persist::federation::types::IdentityOccurrence;
 use crate::gone::persist::prelude::{Engine, HybridPolicy};
 use serde::{Deserialize, Serialize};
 
@@ -116,13 +115,10 @@ struct OccurrenceView {
     /// `true` for an occurrence a revocation has taken out of the self. Only
     /// ever `true` under `include_revoked=true`.
     revoked: bool,
-    /// `true` when persist COUNTS this binding from the occurrence's side: the
-    /// identity is among `active_identities_for_occurrence(occurrence)`, so the
-    /// device's rows resolve to this person (authorization, consent, rooms).
-    /// A row can be active on the roster and still `false`: an identity-signed
-    /// binding the occurrence never agreed to resolves nothing
-    /// (CIRISPersist#932; CIRISServer#871, where an agent listed here was its
-    /// own key for every seat check). Always `false` for a revoked row.
+    /// `true` when the key agreed to be this person's. Every key on the list did
+    /// (a key that never said so is on no list), so it is `true` for each of
+    /// those and `false` for one that was taken off. Kept for the app, which
+    /// reads it since CIRISServer#871.
     agreed: bool,
     /// The owner's display label for this device (`POST /v1/self/occurrence/label`).
     /// Returned ONLY to the identity's own owner session. The roster is public
@@ -145,22 +141,36 @@ struct ListOccurrencesResponse {
     occurrences: Vec<OccurrenceView>,
 }
 
+/// One entry of the list. `at_ms`: when its row was stated.
 fn occurrence_view(
-    o: IdentityOccurrence,
-    revoked: bool,
-    agreed: bool,
+    d: ciris_persist::ask::seats::Device,
+    at_ms: Option<u64>,
     labels: &std::collections::HashMap<String, String>,
 ) -> OccurrenceView {
     OccurrenceView {
-        agreed,
-        label: labels.get(&o.occurrence_key_id).cloned(),
-        occurrence_key_id: o.occurrence_key_id,
-        device_class: o.device_class,
-        has_encryption_pubkeys: o.encryption_pubkeys.is_some(),
-        hardware_attestation: o.hardware_attestation,
-        asserted_at: o.asserted_at.to_rfc3339(),
-        revoked,
+        // A key is on the list only where it said so itself.
+        agreed: d.live,
+        label: labels.get(&d.key).cloned(),
+        device_class: d.device_class.unwrap_or_else(|| "unspecified".to_owned()),
+        has_encryption_pubkeys: d.ml_kem_768.is_some() && d.x25519.is_some(),
+        hardware_attestation: None,
+        asserted_at: at_ms
+            .and_then(|ms| i64::try_from(ms).ok())
+            .and_then(chrono::DateTime::from_timestamp_millis)
+            .unwrap_or_default()
+            .to_rfc3339(),
+        revoked: !d.live,
+        occurrence_key_id: d.key,
     }
+}
+
+/// When the row was stated (POSIX ms), by its own words.
+async fn stated_at(
+    dir: &(impl crate::gone::persist::federation::FederationDirectory + ?Sized),
+    row: Option<ciris_persist::federation::edition2::names::RowId>,
+) -> Option<u64> {
+    let voices = dir.edition2_voices(&row?).await.ok()?;
+    ciris_persist::ask::rows::decode_statement(voices.first()?).ok().map(|r| r.asserted_at_ms)
 }
 
 /// Who a roster read is served to (CIRISServer#655, the maintainer's ruling of
@@ -249,24 +259,14 @@ async fn list_occurrences(
             }
         }
     };
-    let visible = |o: &IdentityOccurrence| {
-        public_ids
-            .as_ref()
-            .is_none_or(|ids| ids.contains(&o.occurrence_key_id))
-    };
-    let active = match directory
-        .list_identity_occurrences_active(&q.identity_key_id)
-        .await
-    {
-        Ok(occs) => occs,
+    let visible = |key: &str| public_ids.as_ref().is_none_or(|ids| ids.contains(key));
+    let listed = match crate::own_devices::listed(&st.engine, &q.identity_key_id).await {
+        Ok(l) => l,
         Err(e) => {
             if public_ids.is_some() {
                 return empty();
             }
-            return err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("list_identity_occurrences_active: {e}"),
-            );
+            return err(StatusCode::INTERNAL_SERVER_ERROR, e);
         }
     };
     // Labels are the OWNER's, and only the owner reads them.
@@ -276,41 +276,31 @@ async fn list_occurrences(
         }
         _ => std::collections::HashMap::new(),
     };
-    let active_ids: std::collections::HashSet<String> =
-        active.iter().map(|o| o.occurrence_key_id.clone()).collect();
-    let mut occurrences: Vec<OccurrenceView> = Vec::new();
-    for o in active.into_iter().filter(|o| visible(o)) {
-        let agreed = directory
-            .active_identities_for_occurrence(&o.occurrence_key_id)
-            .await
-            .is_ok_and(|ids| ids.iter().any(|i| i == &q.identity_key_id));
-        occurrences.push(occurrence_view(o, false, agreed, &labels));
-    }
-    if q.include_revoked {
-        let all = match directory
-            .list_identity_occurrences_for(&q.identity_key_id)
-            .await
-        {
-            Ok(all) => all,
-            Err(e) => {
-                if public_ids.is_some() {
-                    return empty();
-                }
-                return err(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    format!("list_identity_occurrences_for: {e}"),
-                );
+    // A key has a row for each time it was put on the list or renewed there: the
+    // latest speaks for it. The devices first, then those that were taken off.
+    let latest: std::collections::BTreeMap<String, ciris_persist::ask::seats::Device> = listed
+        .rows
+        .into_iter()
+        .filter(|d| visible(&d.key) && (d.live || q.include_revoked))
+        .map(|d| (d.key.clone(), d))
+        .collect();
+    let mut occurrences: Vec<OccurrenceView> = Vec::with_capacity(latest.len());
+    for d in latest.into_values() {
+        // One that is not live was taken off only if it was ever on: an add that
+        // waits for the device's own word, or a stranger's, is neither.
+        if !d.live {
+            let was_on = match &d.occurrence_row {
+                Some(row) => ciris_persist::ask::seats::row_concluded(directory.as_ref(), row).await.unwrap_or(false),
+                None => false,
+            };
+            if !was_on {
+                continue;
             }
-        };
-        let mut seen = std::collections::HashSet::new();
-        occurrences.extend(
-            all.into_iter()
-                .filter(|o| !active_ids.contains(&o.occurrence_key_id))
-                .filter(|o| visible(o))
-                .filter(|o| seen.insert(o.occurrence_key_id.clone()))
-                .map(|o| occurrence_view(o, true, false, &labels)),
-        );
+        }
+        let at = stated_at(directory.as_ref(), d.occurrence_row).await;
+        occurrences.push(occurrence_view(d, at, &labels));
     }
+    occurrences.sort_by_key(|o| o.revoked);
     (
         StatusCode::OK,
         Json(ListOccurrencesResponse {

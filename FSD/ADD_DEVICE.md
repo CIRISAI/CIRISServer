@@ -171,8 +171,8 @@ JSON payloads, `op` discriminated: `join`, `status` and `withdraw` (B → A); an
   `auth::bootstrap` `setup_root` (PIN, NodeCode pin, Strict verify, ROOT, held session).
 - The signed occurrence: persist's content-only form (#851) via
   `produce_signed_identity_occurrence` + `put_identity_occurrence`.
-- The self-DEK grant: `Engine::rekey_self_occurrence_add` at approval; B's node also becomes a
-  content occurrence on its self-room tick and `self_rewrap` (#678) re-wraps to it.
+- The self-DEK grant: `Engine::rekey_self_occurrence_add` at approval. (The later re-wrap,
+  `self_rewrap`, #678, had no caller since 0.6 and was taken out in 0.7.14.)
 - The link: `replication_reconcile::own_device_peers` (no consent grant between one owner's nodes).
 
 ## 6. Not in this cut

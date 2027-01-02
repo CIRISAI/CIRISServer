@@ -2550,19 +2550,22 @@ async fn file_meta_by_row(State(st): State<ChatState>, headers: HeaderMap, Path(
     }
 }
 
-/// `GET /v1/files/{id}/custody` — who holds the file's bytes: the
-/// `custody:ack:v1` rows (persist `federation::custody_ack`) for the row's
-/// blob digest, folded per device at this node's clock. CIRIS has no blob
-/// without a receipt; a file no device has reported yet answers an empty
+/// `GET /v1/files/{id}/custody`: which of the person's devices keep a copy.
+///
+/// **This device only, for now.** In a private room a receipt is signed by the
+/// room key of the device that holds the bytes, and no row says which of the
+/// person's devices a room key lives on; a key with no name would tell the person
+/// nothing. Until 0.7.13 the answer was an empty list for every file: it read a
+/// table of 0.5 that nothing fills. A file no receipt stands for answers an empty
 /// `devices` list, never an invented one.
 async fn file_custody_by_row(State(st): State<ChatState>, headers: HeaderMap, Path(id): Path<String>) -> Response {
     use ciris_persist::ask::blobs::{self, FileAddress};
-    use ciris_persist::federation::custody_ack::{self as ca, CustodyState};
+    use ciris_persist::federation::custody_ack::CUSTODY_LIVE_SECS;
     let owner = match reader(&st, &headers).await {
         Ok(o) => o,
         Err(r) => return r,
     };
-    let (_, m) = match find_file(&st, &owner, &id).await {
+    let (room, m) = match find_file(&st, &owner, &id).await {
         Ok(x) => x,
         Err(r) => return r,
     };
@@ -2572,8 +2575,8 @@ async fn file_custody_by_row(State(st): State<ChatState>, headers: HeaderMap, Pa
         Ok(None) => return refuse(StatusCode::NOT_FOUND, "files.not_found", id),
         Err(e) => return refuse(StatusCode::SERVICE_UNAVAILABLE, "files.blob_plane_failed", e.to_string()),
     };
-    let sha = match f.address {
-        FileAddress::Digest(d) => hex::encode(d),
+    let digest = match f.address {
+        FileAddress::Digest(d) => d,
         FileAddress::Stream(_) => {
             return refuse(
                 StatusCode::CONFLICT,
@@ -2582,71 +2585,31 @@ async fn file_custody_by_row(State(st): State<ChatState>, headers: HeaderMap, Pa
             )
         }
     };
-    // persist 62: every device's `custody:ack:v1` claims about one blob, keyed
-    // by the blob's digest (`evidence_refs[0]`, V190).
-    let rows = match dir.list_attestations_citing_by_dimension(ca::CUSTODY_ACK_DIMENSION, &sha).await {
-        Ok(r) => r,
-        Err(e) if crate::auth::erasure::is_unsupported(&e) => {
-            return crate::auth::refusal::refuse_detail(
-                StatusCode::NOT_IMPLEMENTED,
-                "files.custody_awaits_persist",
-                "This device can't show who keeps copies of a file yet.",
-                e,
-            )
-        }
+    let said = match st.rooms.own_receipt_of(&room.group, &owner.node_key_id, digest).await {
+        Ok(s) => s,
         Err(e) => return crate::auth::refusal::refuse_detail(StatusCode::SERVICE_UNAVAILABLE, "files.custody_read_failed", "This device couldn't read who keeps copies of this file.", e),
     };
-    let mut acks: std::collections::BTreeMap<String, Vec<ca::CustodyAck>> = Default::default();
-    for row in &rows {
-        if let Ok(Some(a)) = ca::parse_custody_ack(row) {
-            if a.blob_sha256_hex == sha {
-                acks.entry(a.device_key_id.clone()).or_default().push(a);
-            }
-        }
-    }
-    // Only the asker's own devices: a report is found by the blob's digest,
-    // and the same bytes can stand in other people's rooms.
-    let mine: std::collections::BTreeSet<String> =
-        match ciris_persist::ask::seats::devices_of(dir.as_ref(), &owner.key_id, false, ciris_persist::ask::seats::Reader::of_keys(crate::rooms::own_keys().as_ref())).await {
-            Ok(d) => d.into_iter().map(|d| d.key).collect(),
-            Err(e) => {
-                return crate::auth::refusal::refuse_detail(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "files.custody_read_failed",
-                    "This device couldn't read who keeps copies of this file.",
-                    e,
-                )
-            }
-        };
-    acks.retain(|device, _| mine.contains(device) || *device == owner.node_key_id);
-    let now = chrono::Utc::now();
-    // persist 62.0.3 dropped its custody fold (the Kernel's blob gates read the
-    // receipts now). Per device: its newest report (row hash breaks a tie),
-    // live within CUSTODY_LIVE_SECS of now.
-    let devices: Vec<serde_json::Value> = acks
+    let now_ms = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or_default();
+    let devices: Vec<serde_json::Value> = said
         .iter()
-        .filter_map(|(d, a)| {
-            let newest = a.iter().max_by(|x, y| x.instant.cmp(&y.instant).then_with(|| x.row_hash.cmp(&y.row_hash)))?;
-            let live = (now - newest.instant).num_seconds() <= ca::CUSTODY_LIVE_SECS;
-            Some(serde_json::json!({
-                "device_key_id": d,
-                "state": if !live { "stale" } else { newest.state.as_str() },
-                "reported": newest.state.as_str(),
-                "size": newest.size,
-                "at": newest.instant.to_rfc3339(),
+        .map(|s| {
+            let live = now_ms.saturating_sub(s.at_ms) <= u64::try_from(CUSTODY_LIVE_SECS).unwrap_or_default() * 1000;
+            let reported = if s.here { "here" } else { "none" };
+            serde_json::json!({
+                "device_key_id": owner.node_key_id,
+                "state": if live { reported } else { "stale" },
+                "reported": reported,
+                "size": s.size,
+                "at": i64::try_from(s.at_ms).ok().and_then(chrono::DateTime::from_timestamp_millis).map(|t| t.to_rfc3339()),
                 "live": live,
-                "attestation_id": newest.attestation_id,
-            }))
+                "attestation_id": rooms::hex_of(&s.row),
+            })
         })
         .collect();
-    let here = acks
-        .values()
-        .filter_map(|a| a.iter().max_by(|x, y| x.instant.cmp(&y.instant).then_with(|| x.row_hash.cmp(&y.row_hash))))
-        .filter(|n| n.state == CustodyState::Here && (now - n.instant).num_seconds() <= ca::CUSTODY_LIVE_SECS)
-        .count();
+    let here = devices.iter().filter(|d| d["state"] == "here").count();
     Json(serde_json::json!({
         "attestation_id": rooms::hex_of(&m.id),
-        "sha256": sha,
+        "sha256": hex::encode(digest),
         "size": f.size,
         "devices": devices,
         "copies_here": here,

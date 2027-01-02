@@ -2487,33 +2487,18 @@ pub async fn announce_bundle(engine: &Engine, owner: &str, node_key_id: &str) ->
 /// The owner-binding (owner → node) held at the WIDEST cohort scope, federation
 /// preferred, from this node's inbound `delegates_to` rows.
 /// **The keys that sign as `owner`** (CC 3.3.6.3, CIRISServer#793): the fedID's
-/// own key and every LIVE roster key of it — a user-role occurrence key that
-/// persist's `signer_acts_for` resolves to the fedID. A device added by
+/// own key and every key that is on their list now. A device added by
 /// approval signs its owner-binding and its announce with its roster key, so
 /// every read of "the owner's binding" must accept that key as the owner. A
-/// node key is never a roster key (it may publish its own occurrence, it does
-/// not sign as the person), so only user-role keys are taken.
+/// node key is never on a person's list.
 pub(crate) async fn owner_signing_keys(
     engine: &Engine,
     owner: &str,
 ) -> std::collections::HashSet<String> {
     let mut keys = std::collections::HashSet::from([owner.to_owned()]);
-    let dir = engine.federation_directory();
-    let Ok(active) = dir.list_identity_occurrences_for(owner).await else {
-        return keys;
-    };
-    for occ in active {
-        let k = occ.occurrence_key_id;
-        if keys.contains(&k) {
-            continue;
-        }
-        let is_user = matches!(
-            dir.lookup_public_key(&k).await,
-            Ok(Some(rec)) if rec.identity_type == identity_type::USER
-        );
-        if is_user && crate::auth::verify::signer_acts_for(engine, &k, owner).await {
-            keys.insert(k);
-        }
+    match crate::own_devices::listed(engine, owner).await {
+        Ok(list) => keys.extend(list.live),
+        Err(e) => tracing::warn!(error = %e, "the owner's list of devices could not be read; only the owner's first key counts as theirs for now"),
     }
     keys
 }

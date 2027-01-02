@@ -239,22 +239,14 @@ pub struct EvictionReport {
     /// One entry per withdrawn owner-binding:
     /// `{node_key_id, binding, withdraws, cohort_scope}`.
     pub withdrawn: Vec<serde_json::Value>,
-    /// One entry per occurrence `withdraws` that LANDED:
-    /// `{occurrence_key_id, attesting_key_id, row, withdraws}`.
+    /// Empty here, as `occurrences_held`.
     pub occurrences_revoked: Vec<serde_json::Value>,
     /// Occurrences of the owner the eviction named that were already out of the
     /// active roster — nothing to sign for them.
     pub occurrences_already_revoked: Vec<String>,
-    /// persist v59: evictions the self roster's door HELD as proposals (CC
-    /// 3.3.6.3 — from two keys an eviction lands by the quorum or the lone
-    /// path): `{occurrence_key_id, door}`. Held is not failed; the occurrence
-    /// stays active until the proposal lands.
+    /// Empty here. The app reads it: a removal that waits for the person's other
+    /// devices is answered in the same shape ([`take_off`]).
     pub occurrences_held: Vec<serde_json::Value>,
-    /// Nodes whose owner-bindings were NOT withdrawn because the eviction is
-    /// held for the roster's quorum (steward, 2026-10-29: a release needs a
-    /// quorum of the self roster). Their bindings are withdrawn when the held
-    /// eviction lands ([`finish_landed_releases`]); until then they stay yours.
-    pub bindings_pending_quorum: Vec<String>,
     /// Every part that did not complete, by name. Empty on a full eviction.
     pub failed: Vec<EvictFailure>,
     /// `true` when a replication round was kicked NOW; `false` when this
@@ -278,123 +270,22 @@ impl EvictionReport {
     }
 }
 
-/// persist v59 (CIRISPersist#991 / the sealed-transport floor): an occurrence
-/// is revoked by the owner's signed `withdraws` of its `identity:occurrence:v1`
-/// row — the framed revocation door is gone. The row is re-derived from the
-/// held SIGNED occurrence (`key_plane::occurrence_row`, the same pure function
-/// the store used), so its `attestation_id` is the one every node holds.
+/// **End the person's ownership of `nodes`, in the form that was in use before
+/// 0.6**: the routes below reach it only where today's form does not go on
+/// ([`as_todays_rows_have_it`], [`take_off`]): for the node that answers, and for
+/// a key that is off the list already.
 ///
-/// Since persist v59 the self roster's door (CC 3.3.6.3, `self_roster::gate`)
-/// judges an eviction: at one key it lands at once; from two it is a PROPOSAL
-/// that lands by the quorum or the lone path (CIRISServer#794) and the door
-/// answers `federation_self_roster_not_landed` with the proposal. That is not a
-/// failure — the eviction is held, by the constitution's own rule — so it is
-/// returned as [`OccurrenceWithdrawal::Held`] with the door's words.
-async fn withdraw_occurrence(
-    engine: &Engine,
-    capsule: &OwnerSignerCapsule,
-    owner: &str,
-    occurrence: &str,
-) -> Result<OccurrenceWithdrawal, String> {
-    let dir = engine.federation_directory();
-    let held = dir
-        .list_signed_identity_occurrences_for(owner)
-        .await
-        .map_err(|e| format!("list_signed_identity_occurrences_for({owner}): {e:#}"))?;
-    let Some(signed) = held
-        .iter()
-        .filter(|o| o.identity_occurrence.occurrence_key_id == occurrence)
-        .max_by_key(|o| o.identity_occurrence.asserted_at)
-    else {
-        return Err(format!(
-            "{occurrence} is active under {owner} but no SIGNED occurrence row of it is held \
-             here — a trusted-local occurrence is this node's own write and has no plane row \
-             to withdraw"
-        ));
-    };
-    let row = crate::gone::persist::federation::key_plane::occurrence_row(signed)
-        .map_err(|e| format!("re-derive {occurrence}'s identity:occurrence:v1 row: {e:#}"))?;
-    let spec = crate::attest::Spec::new(
-        attestation_type::WITHDRAWS,
-        row.cohort_scope.clone(),
-        crate::gone::persist::federation::withdraws_attestation_envelope(
-            &row.attestation_id,
-            &row.attestation_type,
-        ),
-    )
-    .about(owner);
-    match emit_as_owner(engine, capsule, spec).await {
-        Ok(id) => Ok(OccurrenceWithdrawal::Landed {
-            withdraws: id,
-            row: row.attestation_id,
-        }),
-        Err(e) if e.contains("federation_self_roster_not_landed") => {
-            Ok(OccurrenceWithdrawal::Held { door: e })
-        }
-        Err(e) => Err(e),
-    }
-}
-
-/// What [`withdraw_occurrence`] did.
-enum OccurrenceWithdrawal {
-    /// The `withdraws` landed: the occurrence leaves the active roster.
-    Landed { withdraws: String, row: String },
-    /// The self roster's door HELD it as a proposal (CC 3.3.6.3); `door` is
-    /// persist's own answer, naming the proposal and what it needs.
-    Held { door: String },
-}
-
-/// **Evict a device from its owner's self — ONE act** (CSD-037, the
-/// stolen-device path; 0.5.218).
+/// A device key of the person's that is on the list is not taken off here, and
+/// the answer says so: that is asked for and agreed to by their other devices
+/// (`crate::device_removal`, CC 3.3.6.4).
 ///
-/// # Why one act
-///
-/// Until 0.5.218 there were two unconnected routes and neither finished the
-/// job. `release` withdrew the owner-binding, so the self room dropped the node
-/// on its next tick (edge `self_room::decide` reads `nodes_owned_by`) — but it
-/// left the node's content-KEM identity OCCURRENCE live, and persist wraps every
-/// new self file to `list_identity_occurrences_active(owner)`
-/// (`at_rest_cascade::resolve_recipients`), so the "released" machine kept being
-/// handed the key to every new file. `occurrence/revoke` wrote the revocation
-/// through the trusted-LOCAL door (`put_identity_occurrence_revocation_local`):
-/// unsigned, and EXCLUDED from replication by construction, so every other
-/// device of the owner went on wrapping to the stolen one; and it never touched
-/// the owner-binding, so the room kept it too. Each half looked done from the
-/// device that ran it.
-///
-/// # What it does
-///
-/// 1. **Revoke** each of `occurrences` that is still active: the owner's
-///    signed `withdraws` of its `identity:occurrence:v1` row
-///    ([`withdraw_occurrence`]; persist v59 retired the framed revocation). It
-///    replicates as a row. From two roster keys persist's roster door HOLDS it
-///    as a proposal (CC 3.3.6.3) — reported in `occurrences_held`, not as a
-///    failure.
-/// 2. **Withdraw** every live owner-binding the owner holds on each of `nodes`
-///    — the owner's signed `withdraws`, at the binding's own audience — but
-///    only when nothing was held. A release needs a quorum of the self roster
-///    (steward, 2026-10-29): while the eviction is held the device stays the
-///    owner's (`bindings_pending_quorum`), and its bindings are withdrawn when
-///    the eviction lands ([`finish_landed_releases`]). The released device then
-///    wipes itself and starts over unclaimed ([`crate::device_release`]); the
-///    owner's data belongs to the roster, never the device.
-/// 3. **Kick** replication so both ride this round, not the next cadence.
-/// 4. **Witness** each half from persist's own projections rather than from our
-///    writes: `nodes_owned_by(owner)` must no longer list the nodes, and
-///    `list_identity_occurrences_active(owner)` must no longer list the
-///    occurrences.
-///
-/// Every part is attempted even when an earlier one failed — a half-eviction
-/// that stops at the first error leaves the stolen device with the other half —
-/// and every failure is reported by part and target, never folded into an
-/// `Ok`.
+/// Every part is attempted even when an earlier one failed, and every failure is
+/// reported by part and target, never folded into an `Ok`. What it did is read
+/// back from the store, not assumed.
 ///
 /// # What it does not do
 ///
-/// [`EVICTION_HISTORY_NOTE`]: no DEK is rotated and nothing already shared is
-/// re-encrypted. Content the device was granted before the eviction stays
-/// readable to it. Only NEW content (new self files are wrapped to active
-/// occurrences only) and NEW self-room epochs are withheld.
+/// [`EVICTION_HISTORY_NOTE`]: nothing already shared is re-encrypted.
 pub(crate) async fn evict_device(
     engine: &Engine,
     capsule: &OwnerSignerCapsule,
@@ -410,59 +301,31 @@ pub(crate) async fn evict_device(
         ..EvictionReport::default()
     };
 
-    // (1) The occurrences — signed, so they replicate. FIRST: from two roster
-    // keys the door holds the eviction for the roster's quorum, and a held
-    // eviction must not have its node un-owned underneath it.
-    let active: Option<std::collections::HashSet<String>> =
-        match dir.list_identity_occurrences_active(owner).await {
-            Ok(v) => Some(v.into_iter().map(|o| o.occurrence_key_id).collect()),
-            Err(e) => {
-                for occ in occurrences {
+    // (1) The keys on the list.
+    match crate::own_devices::listed(engine, owner).await {
+        Ok(list) => {
+            for occ in occurrences {
+                if list.live.contains(occ) {
                     report.fail(
                         "occurrence_revocation",
                         occ,
-                        format!("list_identity_occurrences_active({owner}): {e:#}"),
+                        "it is on the person's list: their other devices take it off (`POST /v1/self/devices/{key}/remove`)".to_owned(),
                     );
+                } else {
+                    report.occurrences_already_revoked.push(occ.clone());
                 }
-                None
             }
-        };
-    if let Some(active) = &active {
-        for occ in occurrences {
-            if !active.contains(occ) {
-                report.occurrences_already_revoked.push(occ.clone());
-                continue;
-            }
-            match withdraw_occurrence(engine, capsule, owner, occ).await {
-                Ok(OccurrenceWithdrawal::Landed { withdraws, row }) => {
-                    report.occurrences_revoked.push(serde_json::json!({
-                        "occurrence_key_id": occ,
-                        "attesting_key_id": capsule.key_id(),
-                        "row": row,
-                        "withdraws": withdraws,
-                    }))
-                }
-                Ok(OccurrenceWithdrawal::Held { door }) => {
-                    report.occurrences_held.push(serde_json::json!({
-                        "occurrence_key_id": occ,
-                        "door": door,
-                    }))
-                }
-                Err(e) => report.fail("occurrence_revocation", occ, e),
+        }
+        Err(e) => {
+            for occ in occurrences {
+                report.fail("occurrence_revocation", occ, format!("the person's list of devices: {e}"));
             }
         }
     }
 
-    // (2) The owner-bindings — only once the eviction has landed. A release
-    // needs a quorum of the self roster (steward, 2026-10-29); while the door
-    // holds it the device stays the owner's, and the bindings are withdrawn
-    // when it lands ([`finish_landed_releases`]).
-    if !report.occurrences_held.is_empty() {
-        report.bindings_pending_quorum = nodes.to_vec();
-    } else {
-        for node in nodes {
-            withdraw_bindings(engine, capsule, owner, node, &mut report).await;
-        }
+    // (2) The ownerships.
+    for node in nodes {
+        withdraw_bindings(engine, capsule, owner, node, &mut report).await;
     }
 
     // (3) Make both halves cross now.
@@ -473,9 +336,6 @@ pub(crate) async fn evict_device(
     match (keys_owned_by(dir.as_ref(), owner).await, nodes_owned_by(dir.as_ref(), owner).await) {
         (Ok(still), Ok(owned)) => {
             for node in nodes {
-                if report.bindings_pending_quorum.contains(node) {
-                    continue; // held for the roster's quorum: still owned until it lands
-                }
                 if still.iter().any(|n| n == node) {
                     report.fail(
                         "owner_binding_witness",
@@ -494,34 +354,6 @@ pub(crate) async fn evict_device(
             format!("nodes_owned_by: {e:#}"),
         ),
     }
-    if !occurrences.is_empty() {
-        match dir.list_identity_occurrences_active(owner).await {
-            Ok(v) => {
-                let held: Vec<String> = report
-                    .occurrences_held
-                    .iter()
-                    .filter_map(|h| h["occurrence_key_id"].as_str().map(str::to_owned))
-                    .collect();
-                for occ in occurrences {
-                    if held.contains(occ) {
-                        continue; // held by the roster door: active until it lands
-                    }
-                    if v.iter().any(|o| &o.occurrence_key_id == occ) {
-                        report.fail(
-                            "occurrence_witness",
-                            occ,
-                            "list_identity_occurrences_active still lists it".to_owned(),
-                        );
-                    }
-                }
-            }
-            Err(e) => report.fail(
-                "occurrence_witness",
-                owner,
-                format!("list_identity_occurrences_active: {e:#}"),
-            ),
-        }
-    }
     tracing::info!(
         owner = %owner,
         nodes = ?nodes,
@@ -531,10 +363,9 @@ pub(crate) async fn evict_device(
         reason = ?reason,
         withdrawn = report.withdrawn.len(),
         revoked = report.occurrences_revoked.len(),
-        held = report.occurrences_held.len(),
         failed = report.failed.len(),
         replication_kicked = report.replication_kicked,
-        "self: a device eviction was tried; `withdrawn`, `revoked`, `held` and `failed` count what it \
+        "self: a device eviction was tried; `withdrawn`, `revoked` and `failed` count what it \
          did, and already-shared history stays readable to the device (no DEK rotation)"
     );
     report
@@ -581,63 +412,6 @@ async fn withdraw_bindings(
     }
 }
 
-/// **Finish every release the roster's quorum has landed.** A device of the
-/// owner's whose every occurrence under the owner is now revoked, and which is
-/// still owned, had its eviction held and then landed (by assent or by the lone
-/// path after `W_self`): withdraw its owner-bindings now. A node that never
-/// held an occurrence (a server or managed agent the owner owns) is not a
-/// roster device and is left alone.
-///
-/// Returns the nodes whose bindings this call withdrew.
-pub(crate) async fn finish_landed_releases(
-    engine: &Engine,
-    capsule: &OwnerSignerCapsule,
-    owner: &str,
-) -> Vec<String> {
-    let dir = engine.federation_directory();
-    let (Ok(owned), Ok(all), Ok(active)) = (
-        nodes_owned_by(dir.as_ref(), owner).await,
-        dir.list_identity_occurrences_for(owner).await,
-        dir.list_identity_occurrences_active(owner).await,
-    ) else {
-        return Vec::new();
-    };
-    let active: std::collections::HashSet<String> =
-        active.into_iter().map(|o| o.occurrence_key_id).collect();
-    let mut finished = Vec::new();
-    for node in owned {
-        let keys = occurrence_keys_of_node(engine, &node, false).await;
-        let held: Vec<&str> = all
-            .iter()
-            .map(|o| o.occurrence_key_id.as_str())
-            .filter(|k| keys.iter().any(|n| n == k))
-            .collect();
-        if held.is_empty() || held.iter().any(|k| active.contains(*k)) {
-            continue;
-        }
-        let mut report = EvictionReport::default();
-        withdraw_bindings(engine, capsule, owner, &node, &mut report).await;
-        tracing::info!(
-            owner = %owner,
-            node = %node,
-            withdrawn = report.withdrawn.len(),
-            failed = report.failed.len(),
-            "self: a release the roster's quorum LANDED is finished — the device's owner-bindings \
-             are withdrawn; the device wipes itself when it sees its eviction"
-        );
-        if !report.withdrawn.is_empty() {
-            finished.push(node);
-        }
-    }
-    if !finished.is_empty() {
-        crate::compose::kick_replication("self:release_landed");
-    }
-    finished
-}
-
-/// The answer an eviction route gives: 200 with the report when every part
-/// completed, else a refusal naming what did not — carrying the same report,
-/// so the caller sees what DID complete (it stays done).
 fn eviction_response(report: &EvictionReport, extra: serde_json::Value) -> Response {
     let mut body = serde_json::to_value(report).unwrap_or_else(|_| serde_json::json!({}));
     if let (Some(b), Some(x)) = (body.as_object_mut(), extra.as_object()) {
@@ -918,22 +692,15 @@ async fn release_node(
     // The node's content occurrence(s) of the owner: the keys it may hold one
     // under, filtered to those that ARE occurrences of the owner — a node that
     // never provisioned one has nothing to revoke, which is not a failure.
-    let occurrences = match dir
-        .list_identity_occurrences_for(&caller.owner_key_id)
-        .await
-    {
-        Ok(all) => {
-            let keys = occurrence_keys_of_node(&st.engine, &node_key_id, is_this_node).await;
-            let mut occ: Vec<String> = all
-                .into_iter()
-                .map(|o| o.occurrence_key_id)
-                .filter(|k| keys.contains(k))
-                .collect();
+    let occurrences = match crate::own_devices::listed(&st.engine, &caller.owner_key_id).await {
+        Ok(list) => {
+            let mut occ = occurrence_keys_of_node(&st.engine, &node_key_id, is_this_node).await;
+            occ.retain(|k| list.has(k));
             occ.sort();
             occ.dedup();
             occ
         }
-        Err(e) => return store_unavailable(format!("list_identity_occurrences_for: {e:#}")),
+        Err(e) => return store_unavailable(e),
     };
     let capsule = match pen(&st, &caller).await {
         Ok(c) => c,
@@ -1043,15 +810,10 @@ async fn revoke_occurrence(
     // One of the caller's occurrences, active or not: an occurrence revoked
     // under the old LOCAL door is still the owner's, and re-running the
     // eviction on it withdraws whatever owner-binding that door left behind.
-    match dir
-        .list_identity_occurrences_for(&caller.owner_key_id)
-        .await
-    {
-        Ok(v)
-            if v.iter()
-                .any(|o| o.occurrence_key_id == req.occurrence_key_id) => {}
+    match crate::own_devices::listed(&st.engine, &caller.owner_key_id).await {
+        Ok(list) if list.has(&req.occurrence_key_id) => {}
         Ok(_) => return not_yours(&req.occurrence_key_id),
-        Err(e) => return store_unavailable(format!("list_identity_occurrences_for: {e:#}")),
+        Err(e) => return store_unavailable(e),
     }
     // Is the device one of the owner's NODES? Directly (its occurrence is under
     // its node key), or as one of THIS node's keys (a split install's actor
@@ -1278,15 +1040,11 @@ async fn label_occurrence(
     // own: a server or a managed agent is named the same way, so the owner's
     // list of what they own reads in their own words (CSD-132).
     let dir = st.engine.federation_directory();
-    let mine = match dir
-        .list_identity_occurrences_for(&caller.owner_key_id)
-        .await
-    {
-        Ok(v) => v
-            .iter()
-            .any(|o| o.occurrence_key_id == req.occurrence_key_id),
-        Err(e) => return store_unavailable(format!("list_identity_occurrences_for: {e:#}")),
-    };
+    let mine = req.occurrence_key_id == caller.owner_key_id
+        || match crate::own_devices::listed(&st.engine, &caller.owner_key_id).await {
+            Ok(list) => list.has(&req.occurrence_key_id),
+            Err(e) => return store_unavailable(e),
+        };
     let mine = mine
         || match keys_owned_by(dir.as_ref(), &caller.owner_key_id).await {
             Ok(owned) => owned.iter().any(|n| n == &req.occurrence_key_id),
@@ -1553,15 +1311,9 @@ async fn roster_proposals(State(st): State<SelfState>, headers: HeaderMap) -> Re
         Ok(s) => s,
         Err(e) => return store_unavailable(format!("self_roster_standing: {e:#}")),
     };
-    // A held eviction can land with no route call (the lone path after
-    // `W_self`): the owner's devices finish it the next time they look.
-    let released = match pen(&st, &caller).await {
-        Ok(capsule) => finish_landed_releases(&st.engine, &capsule, owner).await,
-        Err(_) => Vec::new(),
-    };
     Json(serde_json::json!({
         "identity_key_id": owner,
-        "released_nodes": released,
+        "released_nodes": [],
         "roster": roster,
         "w_self_secs": crate::gone::persist::federation::self_roster::W_SELF_SECS,
         "proposals": standing.iter().map(standing_view).collect::<Vec<_>>(),
@@ -1643,9 +1395,6 @@ async fn answer_proposal(
         Err(e) => return store_unavailable(format!("emit roster answer: {e}")),
     };
     let _ = crate::compose::kick_replication("self:roster_answer");
-    // An eviction this answer landed is a release the quorum approved: finish
-    // it now, while the owner's pen is in hand.
-    let released = finish_landed_releases(&st.engine, &capsule, &owner).await;
     let after = match st.engine.self_roster_standing(&owner).await {
         Ok(s) => s,
         Err(e) => return store_unavailable(format!("self_roster_standing: {e:#}")),
@@ -1658,7 +1407,7 @@ async fn answer_proposal(
         "answer_attestation_id": answer_id,
         "settled": now.is_none(),
         "proposal": now.map(standing_view),
-        "released_nodes": released,
+        "released_nodes": [],
     }))
     .into_response()
 }

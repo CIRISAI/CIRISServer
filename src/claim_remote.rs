@@ -213,45 +213,14 @@ pub struct RosterProof {
     pub occurrences: Vec<crate::gone::persist::federation::types::SignedIdentityOccurrence>,
 }
 
-/// The [`RosterProof`] for `signer_key_id`, read from THIS node's directory —
-/// `None` when the signer IS its own self (a genesis key signs as the fedID, so
-/// there is nothing to prove) or this node holds no occurrence row for it.
+/// The [`RosterProof`] for a signer: none. It was made of the key records and
+/// list rows of 0.5; since 0.6 a person's list is read from its own rows, which
+/// travel by themselves. The field stays, for a node that still sends one.
 pub async fn roster_proof_for(
-    engine: &crate::gone::persist::prelude::Engine,
-    signer_key_id: &str,
+    _engine: &crate::gone::persist::prelude::Engine,
+    _signer_key_id: &str,
 ) -> Option<RosterProof> {
-    // 0.6: the v39 roster proof (a `SignedKeyRecord` + v39 occurrence rows) is
-    // not day one; a person's roster is persist's `identity:occurrence` rows,
-    // not ported in this rev. No proof is offered.
-    if !signer_key_id.is_empty() {
-        return None;
-    }
-    let dir = engine.federation_directory();
-    let me = crate::gone::persist::federation::self_roster::self_of_at(
-        dir.as_ref(),
-        signer_key_id,
-        chrono::Utc::now(),
-    )
-    .await
-    .ok()?;
-    if me == signer_key_id {
-        return None;
-    }
-    let record = dir.lookup_public_key(&me).await.ok()??;
-    let occurrences: Vec<_> = dir
-        .list_signed_identity_occurrences_for(&me)
-        .await
-        .ok()?
-        .into_iter()
-        .filter(|o| o.identity_occurrence.occurrence_key_id == signer_key_id)
-        .collect();
-    if occurrences.is_empty() {
-        return None;
-    }
-    Some(RosterProof {
-        identity_key_record: crate::gone::persist::federation::types::SignedKeyRecord { record },
-        occurrences,
-    })
+    None
 }
 
 /// The part of a [`RosterProof`] that speaks for `signer`: a USER record, and

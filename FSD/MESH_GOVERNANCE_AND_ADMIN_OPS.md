@@ -579,6 +579,11 @@ reaching the same conclusion independently.
 
 ### 9.2 What does not
 
+> **Not so since 0.6** (found 2027-01-01, CIRISPersist#1432): nothing reads the value that armed
+> this gate, and the `/v1/admin/*` acts have no routes. Until 0.7.13 the log still called the gate
+> armed. A peer is refused by `ask::moderation::refuse_peer` (`src/peer_block.rs`), which works.
+> What follows describes 0.5.
+
 **The recourse gap — CLOSED (CIRISServer#375).** AV-77 is the only primitive in
 the stack that stops a hostile admitted peer from writing. `src/compose.rs` arms
 it at boot, reads the value back, and refuses to serve if it did not stick —

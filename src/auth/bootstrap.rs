@@ -1746,11 +1746,10 @@ struct OwnedNode {
     /// The owner's own name for it (`device:label:v1`), when they gave one.
     #[serde(skip_serializing_if = "Option::is_none")]
     label: Option<String>,
-    /// Whether it is one of the owner's own devices (it holds an occurrence of
-    /// them) rather than a node they merely own (a server, a managed agent).
-    /// A device that joined by approval holds its occurrence under its own
-    /// roster key, which no row links to its node yet (CIRISPersist#1158), so
-    /// `false` here can mean "not known to be" for such a device.
+    /// Whether it is one of the owner's own devices (a key on their list lives
+    /// on it, `crate::own_devices`) rather than a node they merely own (a server,
+    /// a managed agent). No row says which key lives on which node, so `false`
+    /// can mean "not known to be".
     roster_member: bool,
     /// The agents that act on it, as the owner's standing capture grant about
     /// it names them (CC 3.3.1: node, owner, agent). ABSENT means unknown —
@@ -1775,11 +1774,13 @@ async fn owned_nodes_of(engine: &Engine, this_node: &str) -> (Option<String>, Ve
             let keys = super::ownership::nodes_stewarded_by(engine, user).await;
             let labels = crate::self_devices::labels_for(engine, user).await;
             let dir = engine.federation_directory();
-            let occurrences: std::collections::HashSet<String> = dir
-                .list_identity_occurrences_for(user)
+            // Which of them holds a key of the person's. Unread is "not known to".
+            let devices = crate::own_devices::read(engine, user, &keys, None)
                 .await
-                .map(|v| v.into_iter().map(|o| o.occurrence_key_id).collect())
-                .unwrap_or_default();
+                .unwrap_or_else(|e| {
+                    tracing::info!(error = %e, "which of the owner's nodes are their devices could not be read; none is called one");
+                    crate::own_devices::OwnDevices::default()
+                });
             let mut out = Vec::with_capacity(keys.len());
             for key_id in keys {
                 let announced = super::ownership::owner_binding_is_announced(engine, &key_id, user)
@@ -1804,7 +1805,7 @@ async fn owned_nodes_of(engine: &Engine, this_node: &str) -> (Option<String>, Ve
                     is_self: key_id == this_node,
                     announced,
                     label: labels.get(&key_id).cloned(),
-                    roster_member: occurrences.contains(&key_id),
+                    roster_member: devices.is(user, &key_id) == crate::own_devices::Is::Device,
                     agents,
                     key_id,
                 });

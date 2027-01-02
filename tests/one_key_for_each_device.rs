@@ -4,6 +4,7 @@
 //! |---|---|
 //! | `a_new_home_speaks_with_the_first_key_alone` | the device a person begins with puts no second key on their list, and an invitation can still be sealed to it |
 //! | `an_earlier_home_gives_its_second_key_up` | a home from 0.7.13 with a phone beside it: the second key is off the list at once, on the phone too, and what contacts seal to stays the same |
+//! | `who_acts_for_a_person_follows_their_list` | an added device's key acts for its person, on both devices; one that was taken off does not; the app's list of devices says the same |
 //! | `with_four_keys_nothing_is_given_up` | there the two are not more than half, so neither decides anything alone and nothing is begun that would take a day |
 //!
 //! `cargo test --test one_key_for_each_device -- --nocapture --test-threads=1`
@@ -118,4 +119,52 @@ async fn with_four_keys_nothing_is_given_up() {
     let held = a.engine.federation_directory().edition2_statement_ids_since(None, 100_000).await.unwrap().len();
     assert_eq!(a.rooms.give_up_second_key(&a.pen).await.unwrap(), SecondKey::Stays);
     assert_eq!(a.engine.federation_directory().edition2_statement_ids_since(None, 100_000).await.unwrap().len(), held, "something was signed");
+}
+
+/// CIRISPersist#1433: whose key a signer's is was read from a table that no added
+/// device is in. Until 0.7.13 the first two lines about the phone were `false`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn who_acts_for_a_person_follows_their_list() {
+    use ciris_server::auth::verify::signer_acts_for;
+    let _one = ONE_AT_A_TIME.lock().await;
+    let a = rooms_support::node("ada", 68, None).await;
+    let b = rooms_support::node_unclaimed("phone", 69, None).await;
+    let second = a.rooms.second_key_for_tests(&a.pen).await.expect("as 0.7.13 did");
+    let phone = add(&a, &b).await;
+    carry(&a.engine, &b.engine).await;
+    let stranger = ciris_server::rooms::Writer::of(rooms_support::signer_of(70, "someone")).await.expect("pen").iss().to_owned();
+    for (at, e) in [("the computer", &a.engine), ("the phone", &b.engine)] {
+        assert!(signer_acts_for(e, &a.person, &a.person).await, "{at}: the person themselves");
+        assert!(signer_acts_for(e, &phone, &a.person).await, "{at}: the added phone does not act for its person");
+        assert!(signer_acts_for(e, &second, &a.person).await, "{at}: the second key, still on the list");
+        assert!(!signer_acts_for(e, &stranger, &a.person).await, "{at}: a stranger acts for the person");
+        assert!(!signer_acts_for(e, &a.person, &phone).await, "{at}: the person acts for one of their keys as though it were one");
+    }
+
+    // The list as the app asks for it: the owner sees their devices, a stranger none.
+    let app = ciris_server::auth::occurrence::router(std::sync::Arc::clone(&a.engine), ciris_persist::prelude::HybridPolicy::Strict);
+    let ask = |more: &str| format!("/v1/self/occurrences?identity_key_id={}{more}", a.person);
+    let keys = |v: &serde_json::Value, revoked: bool| -> BTreeSet<String> {
+        v["occurrences"].as_array().expect("a list").iter().filter(|o| o["revoked"] == revoked).map(|o| o["occurrence_key_id"].as_str().unwrap().to_owned()).collect()
+    };
+    let (st, v) = rooms_support::call(&app, "GET", &ask(""), Some(&a.token), None).await;
+    assert_eq!((st.as_u16(), v["audience"].as_str()), (200, Some("owner")), "{v}");
+    assert!(keys(&v, false).is_superset(&BTreeSet::from([phone.clone(), second.clone()])), "{v}");
+    let of_phone = v["occurrences"].as_array().unwrap().iter().find(|o| o["occurrence_key_id"] == phone.as_str()).unwrap();
+    assert_eq!((of_phone["device_class"].as_str(), &of_phone["agreed"]), (Some("phone"), &serde_json::json!(true)), "{v}");
+    assert!(!of_phone["asserted_at"].as_str().unwrap().starts_with("1970"), "{v}");
+    let (st, v) = rooms_support::call(&app, "GET", &ask("&include_revoked=true"), None, None).await;
+    assert_eq!((st.as_u16(), v["audience"].as_str(), keys(&v, false).len()), (200, Some("public"), 0), "{v}");
+
+    // One is taken off.
+    assert_eq!(a.rooms.give_up_second_key(&a.pen).await.expect("given up"), SecondKey::GivenUp);
+    carry(&a.engine, &b.engine).await;
+    for (at, e) in [("the computer", &a.engine), ("the phone", &b.engine)] {
+        assert!(!signer_acts_for(e, &second, &a.person).await, "{at}: a key that was taken off still acts for the person");
+        assert!(signer_acts_for(e, &phone, &a.person).await, "{at}: the phone, which stayed");
+    }
+    let (_, v) = rooms_support::call(&app, "GET", &ask(""), Some(&a.token), None).await;
+    assert!(!keys(&v, false).contains(&second) && keys(&v, false).contains(&phone) && keys(&v, true).is_empty(), "{v}");
+    let (_, v) = rooms_support::call(&app, "GET", &ask("&include_revoked=true"), Some(&a.token), None).await;
+    assert_eq!(keys(&v, true), BTreeSet::from([second]), "{v}");
 }

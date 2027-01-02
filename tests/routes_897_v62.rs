@@ -181,6 +181,23 @@ async fn the_897_routes_are_retired_or_answer() {
     println!("GET /custody -> {st} {why} {v}");
     assert_eq!(st, 200, "{v}");
     assert!(v["devices"].is_array() && v["sha256"].is_string(), "{v}");
+    assert_eq!(v["devices"], serde_json::json!([]), "its bytes ride in the row: no receipt stands for them: {v}");
+
+    // A file with bytes of its own: this device signed that it holds them, and the
+    // answer says so. Until 0.7.13 it was an empty list for every file.
+    let bytes = vec![7u8; 60_000];
+    let data60 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &bytes);
+    let (st, _, v) = reason(http.post(format!("{base}/v1/files")).bearer_auth(&token).json(&serde_json::json!({"name": "b.bin", "format": "application/octet-stream", "data_base64": data60})).send().await.unwrap()).await;
+    assert_eq!(st, 201, "{v}");
+    let larger = v["attestation_id"].as_str().unwrap().to_owned();
+    let (st, _, v) = reason(get(&format!("/v1/files/{larger}/custody"), true).send().await.unwrap()).await;
+    println!("GET /custody of a larger one -> {st} {v}");
+    assert_eq!((st, v["copies_here"].as_u64(), v["devices"].as_array().map(Vec::len)), (200, Some(1), Some(1)), "{v}");
+    let here = &v["devices"][0];
+    assert_eq!((here["state"].as_str(), here["size"].as_u64(), &here["live"]), (Some("here"), Some(60_000), &serde_json::json!(true)), "{v}");
+    assert!(here["device_key_id"].as_str().is_some_and(|k| !k.is_empty()), "{v}");
+    let (st, _, v) = reason(http.delete(format!("{base}/v1/files/{larger}")).bearer_auth(&token).send().await.unwrap()).await;
+    assert_eq!(st, 200, "{v}");
     for p in ["/v1/notes", "/v1/drive", &format!("/v1/files/{file}"), &format!("/v1/files/{file}/meta"), &format!("/v1/files/{file}/custody")] {
         assert_eq!(get(p, false).send().await.unwrap().status().as_u16(), 401, "{p} without a session");
     }
