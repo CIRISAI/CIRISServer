@@ -73,6 +73,13 @@ pub const KIND_AGENT_BINDING: &str = "agent_binding";
 /// agent of its own that is what lets it read here what it wrote elsewhere; for
 /// a key added to another agent it makes this node a place of that agent.
 pub const KIND_AGENT_KEY: &str = "agent_key";
+/// The owner's word on the analysis of the traces of the agent that runs on this node
+/// (CIRISServer#1174): asked for only after they said it here, where their key is not.
+pub const KIND_CAPACITY_ANALYSIS: &str = "capacity_analysis";
+/// The conformance feature word for [`KIND_CAPACITY_ANALYSIS`], and for stating it on
+/// any device of the owner's that has their key
+/// (`/v1/self/consent/capacity-analysis?agent=`).
+pub const FEATURE_CAPACITY_ANALYSIS: &str = "owner-requests:capacity-analysis";
 /// The conformance feature word for both. A tool that carries a request hands
 /// it on as it got it, the members it does not know among them.
 pub const FEATURE_AGENT: &str = "owner-requests:agent";
@@ -107,6 +114,9 @@ pub struct OwnerRequest {
     /// The grant's projects.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub projects: Vec<String>,
+    /// What a `capacity_analysis` states for its `scope`: `granted`, or `revoked`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub consent: Option<String>,
     /// Where an `agent_key` is placed, and the content keys it states.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_key: Option<crate::agent_requests::AgentKey>,
@@ -136,6 +146,7 @@ impl OwnerRequest {
             subject_key_id: None,
             scope: None,
             projects: Vec::new(),
+            consent: None,
             agent_key: None,
             rows: Vec::new(),
             why: why.to_owned(),
@@ -163,7 +174,8 @@ pub struct SignedOwnerRequests {
     #[serde(default)]
     pub rows: Vec<SignedRequestRow>,
     /// The requests answered by an edition-2 statement (0.7.7: a
-    /// `grant_acceptance`; 0.7.11: an `agent_binding`, an `agent_key`), signed.
+    /// `grant_acceptance`; 0.7.11: an `agent_binding`, an `agent_key`; 0.7.14: a
+    /// `capacity_analysis`), signed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub statements: Vec<SignedRequestStatement>,
     /// Requests this device would not sign, and why.
@@ -344,6 +356,10 @@ pub async fn pending_on(engine: &Engine, node: &str) -> anyhow::Result<Vec<Owner
             tracing::info!(why = %why, "owner requests: what the agent that runs here needs can't be said yet");
         }
         Err(e) => anyhow::bail!("the agent that runs here: {e}"),
+    }
+    match crate::agent_requests::consent_asked(engine, node, &owner).await {
+        Ok(asked) => out.extend(asked),
+        Err(e) => tracing::info!(why = %e, "owner requests: the consent to analysis can't be asked for yet"),
     }
     Ok(out)
 }
@@ -528,7 +544,7 @@ pub async fn sign(
                 }),
                 Err(e) => out.refused.push(RequestOutcome::new(&r.id, "sign_failed", format!("{e:#}"))),
             },
-            KIND_AGENT_BINDING | KIND_AGENT_KEY => match crate::agent_requests::sign(engine, signer, r).await {
+            KIND_AGENT_BINDING | KIND_AGENT_KEY | KIND_CAPACITY_ANALYSIS => match crate::agent_requests::sign(engine, signer, r).await {
                 Ok(statement) => out.statements.push(SignedRequestStatement {
                     request_id: r.id.clone(),
                     kind: r.kind.clone(),
@@ -594,12 +610,18 @@ const ACCEPTANCE_DIMENSION: &str = "membership:acceptance:v1";
 /// against the grant and the key's owner binding. What the owner stated of the
 /// agent that runs here is taken by [`crate::agent_requests::take`].
 async fn apply_statement(engine: &Engine, owner: &str, st: &SignedRequestStatement) -> RequestOutcome {
-    if ![KIND_GRANT_ACCEPTANCE, KIND_AGENT_BINDING, KIND_AGENT_KEY].contains(&st.kind.as_str()) {
+    if ![KIND_GRANT_ACCEPTANCE, KIND_AGENT_BINDING, KIND_AGENT_KEY, KIND_CAPACITY_ANALYSIS].contains(&st.kind.as_str()) {
         return RequestOutcome::new(&st.request_id, "refused", format!("{} is answered by no statement", st.kind));
     }
     let Ok(bytes) = hex::decode(st.statement.trim()) else {
         return RequestOutcome::new(&st.request_id, "refused", "the statement is not hex");
     };
+    if st.kind == KIND_CAPACITY_ANALYSIS {
+        return match crate::traces::share::take_consent(engine, owner, &bytes).await {
+            Ok(row) => RequestOutcome::new(&st.request_id, "applied", row),
+            Err(e) => RequestOutcome::new(&st.request_id, "refused", format!("{}: {}", e.kind, e.detail)),
+        };
+    }
     if st.kind != KIND_GRANT_ACCEPTANCE {
         return match crate::agent_requests::take(engine, owner, &st.kind, &bytes).await {
             Ok(row) => {

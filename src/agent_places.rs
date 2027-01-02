@@ -274,7 +274,7 @@ impl<'a> Owner<'a> {
 }
 
 /// That `agent` is an agent and `person` owns it, as this node reads it.
-async fn owns(engine: &Engine, person: &str, agent: &str) -> Result<(), Refusal> {
+pub(crate) async fn owns(engine: &Engine, person: &str, agent: &str) -> Result<(), Refusal> {
     let dir = engine.federation_directory();
     let agents = ownership::is_agent_key(dir.as_ref(), agent).await.map_err(|e| failed("the agent's key", e))?;
     let owner = ownership::owner_of(dir.as_ref(), agent).await.map_err(|e| no_owner_read("the agent's owner", e))?;

@@ -142,32 +142,47 @@ pub async fn consent_to_analysis(
     consent_to_analysis_of(engine, scorer, &agent).await
 }
 
-async fn owner_consent_statement(
+/// The owner lets an agent's traces be analysed.
+const GRANTED: &str = "consent:state:granted:v1";
+/// The owner takes it back.
+const REVOKED: &str = "consent:state:revoked:v1";
+
+/// The families of both.
+pub(crate) fn consent_families() -> Vec<String> {
+    [GRANTED, REVOKED].into_iter().filter_map(ciris_persist::federation::edition2::emit::family_of_dimension).collect()
+}
+
+/// The owner's word on the analysis of `agent`'s traces, to be signed with `pen`:
+/// `grant` allows it, else it is taken back.
+///
+/// # Errors
+/// `consent_signer_not_owner` when the pen's person holds no owner binding over
+/// `agent`; the read's or the producer's refusal.
+pub(crate) async fn consent_draft(
     engine: &ciris_persist::Engine,
-    owner: &crate::rooms::Writer,
+    pen: &ciris_persist::ask::produce::Pen,
     agent: &str,
-    dimension: &str,
-    scope: Option<&str>,
-) -> Result<String, SealError> {
+    grant: bool,
+) -> Result<ciris_persist::federation::edition2::emit::Draft, SealError> {
     use ciris_persist::ask::produce::{consent_row, ClaimScope, ConsentStatement};
     let refs = engine
-        .consent_refs(owner.iss(), agent)
+        .consent_refs(&pen.iss, agent)
         .await
         .map_err(|e| refuse("consent_unreadable", e))?;
     let (head, voice, prev) = (refs.head.map(|h| h.0), refs.voice.map(|h| h.0), refs.prev.map(|h| h.0));
     if head.is_none() {
         return Err(refuse(
             "consent_signer_not_owner",
-            format!("{} holds no owner binding over {agent}: only the owner states this consent", owner.iss()),
+            format!("{} holds no owner binding over {agent}: only the owner states this consent", pen.iss),
         ));
     }
     let cites: Vec<[u8; 32]> = refs.cites.iter().map(|c| c.0).collect();
-    let draft = consent_row(
-        &owner.pen,
+    consent_row(
+        pen,
         &ConsentStatement {
-            dimension,
-            subject: owner.iss(),
-            consent_scope: scope,
+            dimension: if grant { GRANTED } else { REVOKED },
+            subject: &pen.iss,
+            consent_scope: grant.then_some(ANALYZE_SCOPE),
             for_key: Some(agent),
             body: None,
             scope: ClaimScope::SelfCollective,
@@ -180,16 +195,80 @@ async fn owner_consent_statement(
             asserted_at_ms: u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or(0),
         },
     )
-    .map_err(|e| refuse("consent_row_invalid", e))?;
-    let statement = owner.sign(&draft).await.map_err(|e| refuse("consent_sign_failed", e))?;
+    .map_err(|e| refuse("consent_row_invalid", e))
+}
+
+/// Keep the owner's signed word; its row id.
+async fn keep_consent(engine: &ciris_persist::Engine, statement: &[u8]) -> Result<String, SealError> {
     engine
-        .put_edition2_statement(&statement, None)
+        .put_edition2_statement(statement, None)
         .await
         .map_err(|e| refuse("consent_put_refused", format!("{e:?}")))?;
     crate::mesh_runtime::wake_store().await;
-    let id = ciris_persist::federation::edition2::names::RowId::of_statement(&statement)
+    let id = ciris_persist::federation::edition2::names::RowId::of_statement(statement)
         .ok_or_else(|| refuse("consent_row_invalid", "the signed row has no id"))?;
     Ok(id.hex())
+}
+
+async fn owner_consent_statement(
+    engine: &ciris_persist::Engine,
+    owner: &crate::rooms::Writer,
+    agent: &str,
+    grant: bool,
+) -> Result<String, SealError> {
+    let draft = consent_draft(engine, &owner.pen, agent, grant).await?;
+    let statement = owner.sign(&draft).await.map_err(|e| refuse("consent_sign_failed", e))?;
+    keep_consent(engine, &statement).await
+}
+
+/// **This node takes what its owner signed on another device** about the traces of
+/// the agent that runs here (CIRISServer#1174).
+///
+/// # Errors
+/// `consent_row_invalid` for a row that isn't `owner`'s own word on this agent's
+/// analysis; the door's refusal.
+pub(crate) async fn take_consent(engine: &ciris_persist::Engine, owner: &str, statement: &[u8]) -> Result<String, SealError> {
+    use ciris_verify_core::cde::Value as Cde;
+    let agent = trace_signer(engine).await?;
+    let row = ciris_persist::ask::rows::decode_statement(statement).map_err(|e| refuse("consent_row_invalid", e))?;
+    let text = |member: &str| row.payload.get_text(member).and_then(Cde::as_text);
+    let said = match text("dimension") {
+        Some(GRANTED) => text("scope") == Some(ANALYZE_SCOPE),
+        Some(REVOKED) => true,
+        _ => false,
+    };
+    if !said || row.iss != owner || text("for_key_id") != Some(agent.as_str()) {
+        return Err(refuse(
+            "consent_row_invalid",
+            format!("not the word of this node's owner on the analysis of the agent that runs here (signed by {})", row.iss),
+        ));
+    }
+    let id = keep_consent(engine, statement).await?;
+    crate::own_facts::kept::here().delete(crate::own_facts::kept::CONSENT_ASKED, &agent);
+    Ok(id)
+}
+
+/// The owner said on this node, where their key is not, that `agent`'s traces may be
+/// analysed (`grant`) or no longer. It is asked of them until it is signed.
+pub(crate) fn ask_owner(agent: &str, grant: bool) {
+    crate::own_facts::kept::here().put(crate::own_facts::kept::CONSENT_ASKED, agent, &grant);
+}
+
+/// What was said with [`ask_owner`] and is not signed yet: the agent, and what its
+/// owner wants.
+///
+/// # Errors
+/// The signer's or the consent read's refusal.
+pub(crate) async fn asked_of_owner(engine: &ciris_persist::Engine, scorer: &str) -> Result<Option<(String, bool)>, SealError> {
+    use ciris_persist::federation::hard_case::ConsentState;
+    let kept = crate::own_facts::kept::here();
+    let agent = trace_signer(engine).await?;
+    let Some(grant) = kept.get::<bool>(crate::own_facts::kept::CONSENT_ASKED, &agent) else { return Ok(None) };
+    if (consent_to_analysis_of(engine, scorer, &agent).await? == ConsentState::Granted) == grant {
+        kept.delete(crate::own_facts::kept::CONSENT_ASKED, &agent);
+        return Ok(None);
+    }
+    Ok(Some((agent, grant)))
 }
 
 /// **The owner grants `analyze:capacity` for `agent`**: the owner's
@@ -209,7 +288,7 @@ pub async fn grant_analysis(
     if consent_to_analysis_of(engine, scorer, agent).await? == ConsentState::Granted {
         return Ok(None);
     }
-    owner_consent_statement(engine, owner, agent, "consent:state:granted:v1", Some(ANALYZE_SCOPE)).await.map(Some)
+    owner_consent_statement(engine, owner, agent, true).await.map(Some)
 }
 
 /// **The owner withdraws it**: the owner's `consent:state:revoked:v1` row
@@ -227,7 +306,7 @@ pub async fn revoke_analysis(
     if consent_to_analysis_of(engine, scorer, agent).await? != ConsentState::Granted {
         return Ok(None);
     }
-    owner_consent_statement(engine, owner, agent, "consent:state:revoked:v1", None).await.map(Some)
+    owner_consent_statement(engine, owner, agent, false).await.map(Some)
 }
 
 /// What the trigger did with one kept trace.

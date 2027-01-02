@@ -21,6 +21,9 @@ pub const DEVICE_REMOVALS: &str = "device_removals";
 /// The refusals this device wrote because another one of its person's has them
 /// ([`crate::block_everywhere`]), by row id.
 pub const BLOCK_COPIES: &str = "block_copies";
+/// What the owner said of an agent's traces on a node that their key is not on, by the
+/// agent's key, until they sign it ([`crate::traces::share::ask_owner`]).
+pub const CONSENT_ASKED: &str = "consent_asked";
 /// The calls that are over.
 pub const CALLS_OVER: &str = "calls_over";
 /// The owner each node key was last confirmed to have.
@@ -36,7 +39,7 @@ pub const WAITING: &str = "waiting_message";
 /// The key of a kind that has one fact.
 pub const ALL: &str = "all";
 
-const KINDS: [&str; 8] = [DEVICE_REMOVALS, BLOCK_COPIES, CALLS_OVER, LAST_OWNERS, ARRIVALS, PHONE, PROPOSAL, WAITING];
+const KINDS: [&str; 9] = [DEVICE_REMOVALS, BLOCK_COPIES, CONSENT_ASKED, CALLS_OVER, LAST_OWNERS, ARRIVALS, PHONE, PROPOSAL, WAITING];
 /// A write that failed is tried again after this.
 const AGAIN: Duration = Duration::from_secs(5);
 

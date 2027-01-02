@@ -34,11 +34,16 @@ use serde::{Deserialize, Serialize};
 use crate::agent_places::{self as places, KeyAt, Owed, Refusal, StoreKeys};
 use crate::auth::ownership::{self, OWNERSHIP_FAMILY};
 use crate::gone::persist::prelude::{Engine, LocalSigner};
-use crate::owner_requests::{OwnerRequest, KIND_AGENT_BINDING, KIND_AGENT_KEY};
+use crate::owner_requests::{OwnerRequest, KIND_AGENT_BINDING, KIND_AGENT_KEY, KIND_CAPACITY_ANALYSIS};
+use crate::traces::share;
 
 /// The families that say whose a key is: all a request may carry.
 const KEY_FAMILIES: [&str; 4] =
     ["key:record", "identity:occurrence", "identity:occurrence_revocation", OWNERSHIP_FAMILY];
+
+/// The words of [`OwnerRequest::consent`].
+const ALLOW: &str = "granted";
+const TAKE_BACK: &str = "revoked";
 
 /// The most signed rows one request carries.
 const MOST_ROWS: usize = 128;
@@ -113,6 +118,53 @@ pub(crate) async fn asked(engine: &Engine, node: &str, owner: &str) -> Result<Ve
         }
     }
     Ok(out)
+}
+
+/// **What the owner said here of the traces of the agent that runs here**, and has
+/// still to sign on a device that has their key (CIRISServer#1174). Nothing that
+/// nobody said: whether traces are analysed is the owner's own decision.
+///
+/// # Errors
+/// [`Refusal::Waiting`] until the agent has its owner; a read.
+pub(crate) async fn consent_asked(engine: &Engine, node: &str, owner: &str) -> Result<Option<OwnerRequest>, Refusal> {
+    let Some((agent, grant)) = share::asked_of_owner(engine, node).await.map_err(no_consent)? else {
+        return Ok(None);
+    };
+    let kid = ciris_verify_core::edition2::identity_ref_thumbprint(owner)
+        .ok_or_else(|| Refusal::Failed(format!("{owner} is no key's reference")))?;
+    let pen = Pen { kid, iss: owner.to_owned() };
+    let draft = share::consent_draft(engine, &pen, &agent, grant).await.map_err(no_consent)?;
+    let word = if grant { ALLOW } else { TAKE_BACK };
+    let mut r = OwnerRequest::new(
+        KIND_CAPACITY_ANALYSIS,
+        node,
+        Some(&format!("{agent}:{word}")),
+        owner,
+        if grant {
+            "Let the records of how your AI assistant on this node decides be analysed. From then on \
+             a filtered copy of each new record goes to other nodes of the CIRIS network. You can \
+             take this back at any time; copies sent by then stay there."
+        } else {
+            "No longer let the records of how your AI assistant on this node decides be analysed. \
+             New records stay on this node."
+        },
+    );
+    r.agent_key_id = Some(agent.clone());
+    r.scope = Some(share::ANALYZE_SCOPE.to_owned());
+    r.consent = Some(word.to_owned());
+    r.rows = rows_of(engine, &draft).await?;
+    r.rows.extend(records_of(engine, &[&agent]).await?);
+    r.rows.sort_unstable();
+    r.rows.dedup();
+    Ok(Some(r))
+}
+
+fn no_consent(e: crate::traces::seal::SealError) -> Refusal {
+    match e.kind.as_str() {
+        // Whose the agent is comes first, and is asked of its own.
+        "consent_signer_not_owner" => Refusal::Waiting(e.detail),
+        _ => Refusal::Failed(format!("the consent: {} ({})", e.detail, e.kind)),
+    }
 }
 
 /// **What makes this home a place of `agent`**, another agent of `owner`'s,
@@ -254,8 +306,17 @@ pub(crate) async fn take(engine: &Engine, owner: &str, kind: &str, statement: &[
 pub(crate) async fn sign(engine: &Engine, signer: &LocalSigner, r: &OwnerRequest) -> Result<Vec<u8>, Refusal> {
     let none = |what: &str| Refusal::Failed(format!("the request names no {what}"));
     let agent = r.agent_key_id.as_deref().ok_or_else(|| none("agent"))?;
-    hold(engine, &r.rows).await?;
     let by = places::Owner::of(engine, signer).await?;
+    hold(engine, &r.rows, &by.pen.iss).await?;
+    if r.kind == KIND_CAPACITY_ANALYSIS {
+        let grant = match (r.consent.as_deref(), r.scope.as_deref()) {
+            (Some(ALLOW), Some(share::ANALYZE_SCOPE)) => true,
+            (Some(TAKE_BACK), Some(share::ANALYZE_SCOPE)) => false,
+            _ => return Err(none("consent this device knows")),
+        };
+        places::owns(engine, &by.pen.iss, agent).await?;
+        return by.sign(&share::consent_draft(engine, &by.pen, agent, grant).await.map_err(no_consent)?).await;
+    }
     if r.kind == KIND_AGENT_BINDING {
         let dir = engine.federation_directory();
         if !ownership::is_agent_key(dir.as_ref(), agent).await.map_err(|e| failed("the agent's key", e))? {
@@ -270,18 +331,23 @@ pub(crate) async fn sign(engine: &Engine, signer: &LocalSigner, r: &OwnerRequest
     by.sign(&places::key_draft(engine, &by.pen, &new).await?).await
 }
 
-/// Put the signed rows a request carries through the door. All of them are read
-/// before the first is put.
-async fn hold(engine: &Engine, rows: &[String]) -> Result<(), Refusal> {
+/// Put the signed rows a request carries through the door: those that say whose a key
+/// is, and what `me` said of an agent before. All of them are read before the first is
+/// put.
+async fn hold(engine: &Engine, rows: &[String], me: &str) -> Result<(), Refusal> {
     if rows.len() > 2 * MOST_ROWS {
         return Err(Refusal::Failed(format!("the request carries {} rows", rows.len())));
     }
     let families: Vec<String> = KEY_FAMILIES.iter().map(|f| family_id(f)).collect();
+    // What the owner said before of the same: the next word names it, and a device that
+    // is not in touch with the node may not have it.
+    let consents = share::consent_families();
     let mut signed = Vec::with_capacity(rows.len());
     for row in rows {
         let statement = hex::decode(row.trim()).map_err(|e| failed("a row the request carries", e))?;
         let read = decode_statement(&statement).map_err(|e| failed("a row the request carries", e))?;
-        if !families.contains(&read.family) {
+        let mine = read.iss == me && consents.contains(&read.family);
+        if !mine && !families.contains(&read.family) {
             return Err(Refusal::Failed(format!("the request carries a row of {}", read.family)));
         }
         signed.push(statement);

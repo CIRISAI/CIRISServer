@@ -715,6 +715,9 @@ pub async fn declared(engine: &Arc<Engine>) -> DeclaredConformance {
                 // on another device where their key is not on the node.
                 crate::agent_places::FEATURE.to_owned(),
                 crate::owner_requests::FEATURE_AGENT.to_owned(),
+                // 0.7.14 (#1174): consent to the analysis of an agent's traces, from
+                // the owner's own device.
+                crate::owner_requests::FEATURE_CAPACITY_ANALYSIS.to_owned(),
                 // How this device tells of messages and calls, decided here.
                 crate::notifications::FEATURE.to_owned(),
                 // However many ask to be a contact: pages and a number.

@@ -12,10 +12,16 @@
 //! A node whose agent and node are one key answers 409
 //! `consent.single_key_node`: nothing is shared there.
 //!
-//! A node that cannot open its owner's key (claimed from another device)
-//! answers `community.author_signer_unavailable` and authors nothing.
+//! **From another device** (CIRISServer#1174). An agent may run where its owner's key
+//! never comes to:
+//! - on a device that has the key, `?agent=<key>` names any agent of the owner's
+//!   (`GET /v1/self/agents`). The row is placed with the owner's own devices, so it
+//!   reaches the agent's node by itself;
+//! - on the agent's node, `POST` and `DELETE` answer 409 `consent.sign_elsewhere`
+//!   with what to sign. It stays among `GET /v1/self/owner-requests` until it is
+//!   signed, or the owner says otherwise there.
 
-use axum::extract::State;
+use axum::extract::{Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::{Json, Router};
@@ -44,11 +50,22 @@ fn refusal(e: &SealError) -> Response {
     (code, Json(json!({ "error": e.detail, "reason_id": format!("consent.{}", e.kind) }))).into_response()
 }
 
-async fn parties(st: &ChatState) -> Result<(String, String), Response> {
-    let agent = share::trace_signer(&st.engine).await.map_err(|e| refusal(&e))?;
+#[derive(Default, serde::Deserialize)]
+struct Of {
+    /// Another agent of the owner's than the one that runs here.
+    agent: Option<String>,
+}
+
+/// The agent, the node that scores, and whether the agent runs here.
+async fn parties(st: &ChatState, of: &Of) -> Result<(String, String, bool), Response> {
+    let own = share::trace_signer(&st.engine).await.map_err(|e| refusal(&e))?;
     let scorer = crate::node_key::this_node_id(&st.engine)
         .await
         .map_err(|e| refusal(&SealError { kind: "node_unreadable".into(), detail: e.to_string() }))?;
+    let (agent, here) = match &of.agent {
+        Some(a) if *a != own => (a.clone(), false),
+        _ => (own, true),
+    };
     if agent == scorer {
         return Err((
             StatusCode::CONFLICT,
@@ -59,7 +76,7 @@ async fn parties(st: &ChatState) -> Result<(String, String), Response> {
         )
             .into_response());
     }
-    Ok((agent, scorer))
+    Ok((agent, scorer, here))
 }
 
 async fn answer(st: &ChatState, agent: &str, scorer: &str, row: Option<String>, code: StatusCode) -> Response {
@@ -69,32 +86,72 @@ async fn answer(st: &ChatState, agent: &str, scorer: &str, row: Option<String>, 
     }
 }
 
-async fn read(State(st): State<ChatState>, headers: HeaderMap) -> Response {
-    if let Err(r) = crate::contacts_chat::require_owner(&st, &headers).await {
-        return r;
-    }
-    match parties(&st).await {
-        Ok((agent, scorer)) => answer(&st, &agent, &scorer, None, StatusCode::OK).await,
+async fn read(State(st): State<ChatState>, headers: HeaderMap, Query(of): Query<Of>) -> Response {
+    let owner = match crate::contacts_chat::require_owner(&st, &headers).await {
+        Ok(o) => o,
+        Err(r) => return r,
+    };
+    match parties(&st, &of).await {
+        Ok((agent, _, false)) if crate::agent_places::owns(&st.engine, &owner.key_id, &agent).await.is_err() => not_theirs(&agent),
+        Ok((agent, scorer, _)) => answer(&st, &agent, &scorer, None, StatusCode::OK).await,
         Err(r) => r,
     }
 }
 
-async fn write(st: &ChatState, headers: &HeaderMap, grant: bool) -> Response {
+fn not_theirs(agent: &str) -> Response {
+    refusal(&SealError {
+        kind: "consent_signer_not_owner".into(),
+        detail: format!("{agent} is no agent of the owner's that this node has heard of"),
+    })
+}
+
+/// The owner said it on the node of an agent of theirs, where their key is not: what
+/// to sign on a device that has it. `None` where nothing is to be signed.
+async fn sign_elsewhere(st: &ChatState, owner: &str, agent: &str, scorer: &str, grant: bool) -> Option<Response> {
+    share::ask_owner(agent, grant);
+    let request = match crate::agent_requests::consent_asked(&st.engine, scorer, owner).await {
+        Ok(Some(r)) => vec![r],
+        Ok(None) => return None,
+        // Whose the agent is has to be signed first; this is asked for after it.
+        Err(e) => {
+            tracing::info!(agent, why = %e, "consent to capacity analysis: asked of the owner later");
+            Vec::new()
+        }
+    };
+    Some(crate::auth::refusal::refuse_with(
+        StatusCode::CONFLICT,
+        "consent.sign_elsewhere",
+        "Your key isn't on this device. Approve this on a device that has it.",
+        json!({ "agent": agent, "requests": request }),
+    ))
+}
+
+async fn write(st: &ChatState, headers: &HeaderMap, of: &Of, grant: bool) -> Response {
     let owner = match crate::contacts_chat::require_owner(st, headers).await {
         Ok(o) => o,
         Err(r) => return r,
     };
-    let pen = match crate::communities::pen_of(st, headers, &owner).await {
+    let (agent, scorer, here) = match parties(st, of).await {
         Ok(p) => p,
         Err(r) => return r,
     };
-    let (agent, scorer) = match parties(st).await {
+    let pen = match crate::communities::pen_of(st, headers, &owner).await {
         Ok(p) => p,
-        Err(r) => return r,
+        Err(r) if !here || owner.caller.actor.is_some() => return r,
+        Err(_) => {
+            return match sign_elsewhere(st, &owner.key_id, &agent, &scorer, grant).await {
+                Some(r) => r,
+                None => answer(st, &agent, &scorer, None, StatusCode::OK).await,
+            }
+        }
     };
     // Split home: the owner of this node states their ownership of its agent
     // first (persist reads an agent's owner from rows about the agent key).
-    if let Err(e) = crate::auth::ownership::ensure_agent_owned(&st.engine, pen.signer()).await {
+    if !here {
+        if crate::agent_places::owns(&st.engine, pen.iss(), &agent).await.is_err() {
+            return not_theirs(&agent);
+        }
+    } else if let Err(e) = crate::auth::ownership::ensure_agent_owned(&st.engine, pen.signer()).await {
         let (code, kind) = match &e {
             crate::auth::ownership::OwnershipError::Validation(_) => (StatusCode::FORBIDDEN, "consent_signer_not_owner"),
             crate::auth::ownership::OwnershipError::Held { .. } => (StatusCode::CONFLICT, "agent_binding_held"),
@@ -116,12 +173,12 @@ async fn write(st: &ChatState, headers: &HeaderMap, grant: bool) -> Response {
     }
 }
 
-async fn grant(State(st): State<ChatState>, headers: HeaderMap) -> Response {
-    write(&st, &headers, true).await
+async fn grant(State(st): State<ChatState>, headers: HeaderMap, Query(of): Query<Of>) -> Response {
+    write(&st, &headers, &of, true).await
 }
 
-async fn revoke(State(st): State<ChatState>, headers: HeaderMap) -> Response {
-    write(&st, &headers, false).await
+async fn revoke(State(st): State<ChatState>, headers: HeaderMap, Query(of): Query<Of>) -> Response {
+    write(&st, &headers, &of, false).await
 }
 
 pub(crate) fn routes() -> Router<ChatState> {
