@@ -6,7 +6,8 @@
 //!   keeping the item or withholding it. Else the members vote. A report nobody
 //!   answered takes the item away for everybody.
 //! - **An objection** is any member's but the moderator's own. More than half of the
-//!   others, two at least, within 48 hours: what the moderator did is over.
+//!   others, two at least, within 48 hours: the item is there again, behind a curtain
+//!   that each reader may open (CC 4.5.13). It isn't back in plain view.
 //!
 //! Persist writes the rows and counts ([`ciris_persist::ask::moderation`]). Here the
 //! caller's key in the room signs, and [`RoomsHost::settle_reports`] does what a

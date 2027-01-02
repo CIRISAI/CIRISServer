@@ -560,7 +560,7 @@ async fn a_contacts_announced_owner_binding_arrives_on_a_subject_pull() {
         &canonical.engine,
         &contact_node,
         cohort_scope::SELF,
-        ciris_persist::prelude::HybridPolicy::Strict,
+        ciris_server::gone::persist::prelude::HybridPolicy::Strict,
         &binding,
     )
     .await

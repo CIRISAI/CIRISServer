@@ -38,7 +38,8 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
 use ciris_keyring::MlDsa65SoftwareSigner;
 use ciris_persist::federation::types::{cohort_scope, identity_type};
-use ciris_persist::prelude::{Engine, HybridPolicy, LocalSigner};
+use ciris_persist::prelude::{Engine, LocalSigner};
+use ciris_server::gone::persist::prelude::HybridPolicy;
 use ciris_persist::wa_cert::WaRole;
 use ed25519_dalek::SigningKey;
 
