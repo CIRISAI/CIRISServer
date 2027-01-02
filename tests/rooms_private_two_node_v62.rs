@@ -764,7 +764,33 @@ async fn a_third_member_is_seated_on_a_second_voice() {
         );
     }
     println!("step 7: B and C read A's message");
+    nothing_is_judged_twice([&a, &b, &c], &id).await;
     let _ = (std::fs::remove_dir_all(&a.home), std::fs::remove_dir_all(&b.home), std::fs::remove_dir_all(&c.home));
+}
+
+/// CIRISServer#1121: B's yes decided, so B's node sent A all that was said, A's own
+/// yes included: A held that and did not put it again. And once its keys are in, a
+/// node judges no grant again, whatever else comes.
+async fn nothing_is_judged_twice([a, b, c]: [&rooms_support::Node; 3], id: &str) {
+    let at_a = a.rooms.carried_counts();
+    assert!(at_a.held >= 1, "step 8: A put its own yes again: {at_a:?}");
+    let quiet = rooms_support::until(60, || async {
+        let was = c.rooms.carried_counts();
+        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+        let _ = c.rooms.read_mail(&c.pen).await;
+        (c.rooms.carried_counts() == was).then_some(was)
+    })
+    .await
+    .expect("step 8: C's node never came to rest");
+    for n in 0..3 {
+        let (st, s) = b.post(&format!("/v1/chat/{id}/messages"), json!({ "body": format!("word {n}") })).await;
+        assert_eq!(st.as_u16(), 200, "step 8 send: {s}");
+        assert!(reads(c, id, &format!("word {n}"), 60).await, "step 8: C never read word {n}");
+    }
+    let now = c.rooms.carried_counts();
+    // B's own key may come with B's first word; A's was in before.
+    assert!(now.grants <= quiet.grants + 2, "step 8: old grants were judged again: {quiet:?}, then {now:?}");
+    println!("step 8: A was spared {} statements; C judged {} grants for three words", at_a.held, now.grants - quiet.grants);
 }
 
 /// Rev 14 (2): A proposes removing C (409, pending); B voices it; the removal

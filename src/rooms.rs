@@ -323,6 +323,9 @@ mod let_in;
 // 0.7.7: mail that a mail node holds goes again until something comes of it.
 mod held;
 mod pass_steps;
+// 0.7.14: what a pass need not do twice.
+mod carried;
+pub use carried::CarriedCounts;
 // 0.7.14: the device a person began with speaks with their first key alone.
 mod one_key;
 // 0.7.14: mail for the person's voice that came to the wrong one of their devices.
@@ -1980,8 +1983,8 @@ pub struct RoomsHost {
     opened: Arc<opened::Opened>,
     /// The key each grant row brought that was installed here.
     grants_in: Arc<Mutex<BTreeMap<RowId, KeyName>>>,
-    /// Mail brought a row that may name a node this one needs a link to.
-    node_named: Arc<std::sync::atomic::AtomicBool>,
+    /// What a mail pass need not do twice ([`carried`]).
+    carried: Arc<carried::Carried>,
     /// Since when a look at the reach of every room key is owed
     /// ([`strangers::look`]).
     reach_owed: Arc<Mutex<Option<std::time::Instant>>>,
@@ -3628,7 +3631,7 @@ impl RoomsHost {
             content: Arc::default(),
             opened: Arc::default(),
             grants_in: Arc::default(),
-            node_named: Arc::default(),
+            carried: Arc::default(),
             reach_owed: Arc::default(),
             installed: Arc::default(),
             device_placed: Arc::default(),
@@ -5334,6 +5337,7 @@ impl RoomsHost {
                 continue;
             }
             use ciris_persist::ask::key_grants as kg;
+            self.carried.grant_judged();
             match kg::grant_reading(dir.as_ref(), &id).await {
                 Ok(kg::GrantReading::Concludes { key, by, .. }) if key == own => {
                     ids.push((u8::from(!matches!(by, kg::ConcludedBy::Sealer)), id, r));
@@ -7448,6 +7452,7 @@ impl RoomsHost {
 
     async fn mail_pass_timed(&self, person: &Writer, lock_wait: std::time::Duration) -> Result<MailPass, Refusal> {
         let t0 = std::time::Instant::now();
+        let before = self.carried.counts();
         let read = self.read_mail_locked(person).await?;
         let t_mail = t0.elapsed();
         if read > 0 {
@@ -7455,7 +7460,7 @@ impl RoomsHost {
             // route: the nodes this one needs are named to edge now. Only then:
             // it looks up every device of every room, and while a room of
             // fourteen took somebody in, that was half of each pass (#1121).
-            if self.node_named.swap(false, std::sync::atomic::Ordering::AcqRel) {
+            if self.carried.take_node_named() {
                 let _ = self.want_needed_peers("mail_read").await;
                 pass_steps::mark("want_peers");
             }
@@ -7499,6 +7504,7 @@ impl RoomsHost {
         // A slow pass names where its time went (owner's phone 2026-12-21:
         // list routes waited 10 to 30 s and no log line said on what).
         if total >= std::time::Duration::from_secs(1) || lock_wait >= std::time::Duration::from_secs(1) {
+            let now = self.carried.counts();
             tracing::warn!(
                 total_ms = total.as_millis() as u64,
                 lock_wait_ms = lock_wait.as_millis() as u64,
@@ -7507,6 +7513,9 @@ impl RoomsHost {
                 admitted_ms = t_admitted.as_millis() as u64,
                 admitted_rows = admitted,
                 names_ms = t_names.as_millis() as u64,
+                put = now.put - before.put,
+                held = now.held - before.held,
+                grants = now.grants - before.grants,
                 steps = %pass_steps::line(),
                 "rooms: a slow mail pass"
             );
@@ -7607,7 +7616,7 @@ impl RoomsHost {
             let kind = text_of(&v, "t");
             // These two name a node only by a row that was not held (`admit_carried`).
             if !matches!(kind.as_deref(), Some("rows" | "binding")) {
-                self.node_named.store(true, std::sync::atomic::Ordering::Release);
+                self.carried.a_node_may_be_named();
             }
             match kind.as_deref() {
                 Some("invite") => {
@@ -7994,13 +8003,6 @@ impl RoomsHost {
         true
     }
 
-    /// Whether this very statement is held here, byte for byte. One that brings
-    /// words the held one lacks differs, and goes through the door.
-    async fn holds(&self, st: &[u8]) -> bool {
-        let Some(id) = ciris_persist::federation::edition2::receipts::statement_id_of(st) else { return false };
-        matches!(self.engine.federation_directory().edition2_statement(&id).await, Ok(Some(h)) if h == st)
-    }
-
     /// A carried row through the door; an answer that is not a row is noted.
     async fn admit_carried(&self, st: &[u8], what: &str) -> Option<RowId> {
         if st.is_empty() {
@@ -8009,7 +8011,7 @@ impl RoomsHost {
         // Held already, byte for byte: nothing is judged again. Each member who
         // says yes to somebody new sends what the others said too, so most of
         // what comes in a room of many is here already (#1121).
-        let held = self.holds(st).await;
+        let held = self.is_held(st).await;
         // A carried `identity:occurrence` is put only when it could count
         // (CC 3.3.6: an occurrence is signed by a live roster key of the
         // identity it names, and carries the occurrence key's own statement).
@@ -8035,9 +8037,7 @@ impl RoomsHost {
                     ) {
                         self.note(format!("{what}: the door answered {out:?}"));
                     }
-                    if may_name_a_node(st) {
-                        self.node_named.store(true, std::sync::atomic::Ordering::Release);
-                    }
+                    self.carried.was_put(st);
                 }
                 Err(e) => self.note(format!("{what}: the door refused: {e}")),
             }
@@ -10741,13 +10741,6 @@ fn membership_end(r: &ciris_persist::federation::edition2::door::AdmittedRow) ->
         return None;
     }
     Some((text_of(&r.payload, "group")?, text_of(&r.payload, "member")?))
-}
-
-/// Whether a row that came may name a node, or say whose one is: any but a
-/// room's membership rows and its keys. A new member's node is named by the
-/// binding that comes with their key.
-fn may_name_a_node(st: &[u8]) -> bool {
-    rows::decode_statement(st).map_or(true, |r| !r.family.starts_with("membership:") && Some(r.family.as_str()) != family_of_dimension(KEY_GRANT_DIMENSION).as_deref())
 }
 
 async fn first_statement(engine: &Engine, id: &RowId) -> Result<Option<Vec<u8>>, Refusal> {
