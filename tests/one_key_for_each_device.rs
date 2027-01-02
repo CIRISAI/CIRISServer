@@ -143,7 +143,7 @@ async fn who_acts_for_a_person_follows_their_list() {
     }
 
     // The list as the app asks for it: the owner sees their devices, a stranger none.
-    let app = ciris_server::auth::occurrence::router(std::sync::Arc::clone(&a.engine), ciris_server::gone::persist::prelude::HybridPolicy::Strict);
+    let app = ciris_server::auth::occurrence::router(std::sync::Arc::clone(&a.engine), ciris_server::gone::persist::prelude::HybridPolicy);
     let ask = |more: &str| format!("/v1/self/occurrences?identity_key_id={}{more}", a.person);
     let keys = |v: &serde_json::Value, revoked: bool| -> BTreeSet<String> {
         v["occurrences"].as_array().expect("a list").iter().filter(|o| o["revoked"] == revoked).map(|o| o["occurrence_key_id"].as_str().unwrap().to_owned()).collect()
