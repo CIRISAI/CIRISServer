@@ -90,6 +90,8 @@ POST	/v1/ceremony/pipeline/seat-drafts
 POST	/v1/ceremony/pipeline/statements
 POST	/v1/ceremony/pipeline/voice-draft
 POST	/v1/chat
+POST	/v1/chat/{community_id}/acts/{act_id}/object
+POST	/v1/chat/{community_id}/answers/{row_id}/take-back
 GET	/v1/chat/{community_id}/files
 POST	/v1/chat/{community_id}/files
 GET	/v1/chat/{community_id}/files/{attestation_id}
@@ -105,6 +107,8 @@ POST	/v1/chat/{community_id}/messages
 POST	/v1/chat/{community_id}/messages/{attestation_id}/{action}
 GET	/v1/chat/{community_id}/pending
 POST	/v1/chat/{community_id}/pending/{attestation_id}/voice
+GET	/v1/chat/{community_id}/reports
+POST	/v1/chat/{community_id}/reports/{report_id}/answer
 DELETE	/v1/chat/{room}/call
 GET	/v1/chat/{room}/call
 POST	/v1/chat/{room}/call

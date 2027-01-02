@@ -704,6 +704,9 @@ pub async fn declared(engine: &Arc<Engine>) -> DeclaredConformance {
                 // 0.7.9 (CIRISServer#1035, step 2): a moderator's flag on a
                 // message holds it back for the room.
                 crate::room_moderation::FEATURE.to_owned(),
+                // 0.7.14 (#665, #873): any member reports, the room votes, and
+                // members can object to what a moderator did.
+                crate::room_moderation::FEATURE_MEMBERS.to_owned(),
                 // Sign out everywhere: `POST /v1/auth/sessions/end-all`.
                 crate::auth::remember::FEATURE_END_ALL.to_owned(),
                 crate::auth::remember::FEATURE_OWN_SIGN_INS.to_owned(),

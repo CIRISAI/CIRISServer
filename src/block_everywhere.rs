@@ -308,7 +308,7 @@ pub(crate) fn spawn(engine: Arc<Engine>, rooms: crate::rooms::RoomsHost, seeds: 
 }
 
 /// The pen that signs as the person here: their own, else this device's.
-async fn pen_here(engine: &Arc<Engine>, rooms: &crate::rooms::RoomsHost, seeds: &std::path::Path, node: &str, person: &str) -> Option<Writer> {
+pub(crate) async fn pen_here(engine: &Arc<Engine>, rooms: &crate::rooms::RoomsHost, seeds: &std::path::Path, node: &str, person: &str) -> Option<Writer> {
     if let Ok(c) = crate::owner_signer_capsule::for_owned_node_in(engine, node, seeds.to_owned()).await {
         if let Some(w) = Writer::of(c.local_signer_arc()).await.ok().filter(|w| w.iss() == person) {
             return Some(w);

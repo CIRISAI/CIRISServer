@@ -449,3 +449,54 @@ where
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
     }
 }
+
+fn free_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+}
+
+/// `n` free addresses on this machine.
+pub fn addrs(n: usize) -> Vec<SocketAddr> {
+    let mut ports: Vec<u16> = Vec::new();
+    while ports.len() < n {
+        let p = free_port();
+        if !ports.contains(&p) {
+            ports.push(p);
+        }
+    }
+    ports.into_iter().map(|p| format!("127.0.0.1:{p}").parse().unwrap()).collect()
+}
+
+/// Whether the two nodes know each other within two minutes.
+pub async fn linked(a: &Node, b: &Node) -> bool {
+    let (ma, mb) = (a.mesh.clone().unwrap(), b.mesh.clone().unwrap());
+    until(120, || {
+        let (ma, mb) = (ma.clone(), mb.clone());
+        let (ak, bk) = (a.node_key.clone(), b.node_key.clone());
+        async move { (ma.knows_peer(&bk) && mb.knows_peer(&ak)).then_some(()) }
+    })
+    .await
+    .is_some()
+}
+
+/// A invites B into `room`; B accepts and is seated on A's roster.
+pub async fn seat_b(a: &Node, b: &Node, room: &ciris_server::rooms::RoomView) -> ciris_server::rooms::RoomView {
+    let intro = b.rooms.device_rows(&b.pen).await.expect("B's device rows");
+    if let Err(r) = a.rooms.invite(room, &a.pen, b.pen.iss(), &intro).await {
+        panic!("invite: {r:?}; A's notes: {:?}", a.rooms.notes());
+    }
+    let got = until(90, || async {
+        b.rooms.read_mail(&b.pen).await.ok()?;
+        b.rooms.invitations().await.ok()?.into_iter().find(|i| i.room == room.group)
+    })
+    .await;
+    assert!(got.is_some(), "B never held the invitation; A's notes: {:?}", a.rooms.notes());
+    b.rooms.answer(&b.pen, &room.group, true).await.expect("accept");
+    until(90, || async {
+        let _ = b.rooms.read_mail(&b.pen).await;
+        a.rooms.read_mail(&a.pen).await.ok()?;
+        let v = a.rooms.view(&room.group).await.ok()??;
+        (v.roster.len() == 2).then_some(v)
+    })
+    .await
+    .unwrap_or_else(|| panic!("A never seated B; A's notes: {:?}", a.rooms.notes()))
+}

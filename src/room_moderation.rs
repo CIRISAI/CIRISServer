@@ -15,6 +15,10 @@
 //! | `POST /v1/chat/{id}/items/{item}/reveal` | a member | the member's own `view_consent:{class}` for each class flagged on the item |
 //! | `POST /v1/chat/{id}/items/{item}/hide` | a member | a withdrawal of the member's own standing consents on the item: held again (CC 4.5.13) |
 //! | `GET /v1/chat/{id}/items/{item}/moderation` | a member, or a delegate with `chat_read` | the flags on the item as persist reads them |
+//! | `GET /v1/chat/{id}/reports` | a member, or a delegate with `chat_read` | the open reports: about what, by whom, until when, the caller's own vote |
+//! | `POST /v1/chat/{id}/reports/{report}/answer` `{"answer", "as_member"}` | a member | `keep` or `remove`: a vote, or a moderator's word that settles it |
+//! | `POST /v1/chat/{id}/acts/{act}/object` `{"why"}` | a member | an objection to what a moderator did |
+//! | `POST /v1/chat/{id}/answers/{row}/take-back` | a member | their own vote on a report, or objection to an act, is withdrawn |
 //! | `GET /v1/chat/{id}/flags` | a member, or a delegate with `chat_read` | every flagged item of the room with its flags (who, class, when, cleared) |
 //!
 //! Every answer is the item's flags as persist reads them after the act
@@ -48,14 +52,16 @@ use crate::rooms::{self, ItemFlagsView, Refusal, RoomView, RoomsHost, Writer};
 /// when flags HOLD items on its read path (CIRISServer#911, 2026-12-18).
 pub const FEATURE: &str = "room:moderation";
 
+/// The word for the members' part (CC 4.5.13): any member reports an item, the room
+/// votes, and members can object to what a moderator did. Since 0.7.14.
+pub const FEATURE_MEMBERS: &str = "room:members-decide";
+
 /// Whether the node names [`FEATURE`]. Since 0.7.9. The ruling (Eric, through
 /// the Client, 2026-12-22, CIRISClient#512): the app's moderation screens stay
 /// off until moderation is proven on a real node and blocking a person holds
 /// first. A block holds since `peer:block` is named, and `flags2` and `flags3`
 /// ran on installed builds. The word covers the flag, its clear, the member's
-/// own look and the hold. A member's REPORT to the room is not in it: `flag`
-/// refuses `reported` by anybody but a moderator (`moderation.report_not_served`)
-/// until the room can vote on it (CIRISServer#665, #873).
+/// own look and the hold. A member's report and vote are [`FEATURE_MEMBERS`].
 pub const FEATURE_NAMED: bool = true;
 
 // ─── The hold on the read path ──────────────────────────────────────────────
@@ -438,9 +444,161 @@ async fn read(State(st): State<ChatState>, headers: HeaderMap, Path((id, item)):
         Err(r) => return r,
     };
     match st.rooms.item_flags(&room, &row).await {
-        Ok(v) => Json(view_json(&v, &[])).into_response(),
+        Ok(v) => {
+            let mut out = view_json(&v, &[]);
+            // What the members can still do about a moderator's act.
+            match st.rooms.acts_on(&room, &owner.key_id, &row).await {
+                Ok(acts) => out["acts"] = serde_json::json!(acts),
+                Err(r) => out["acts_reading"] = serde_json::json!(r.reason),
+            }
+            Json(out).into_response()
+        }
         Err(r) => answer(r),
     }
+}
+
+/// The room of `id`'s chat that the row `row` is placed in.
+async fn room_of_row(st: &ChatState, owner: &Owner, id: &str, row: &str) -> Result<(RoomView, RowId), Response> {
+    let Some(row) = rooms::row_of_hex(row) else {
+        return Err(malformed(format!("{row:?} is not a row id (64 hex)")));
+    };
+    let (_, all) = crate::communities::rooms_of_chat(st, owner, id).await?;
+    let of = st.rooms.placed_in(&row).await.map_err(answer)?;
+    match all.into_iter().find(|r| of.as_deref() == Some(r.group.as_str())) {
+        Some(r) => Ok((r, row)),
+        None => Err(answer(Refusal::new(404, "moderation.item_not_found", format!("{} is not in this chat", rooms::hex_of(&row))))),
+    }
+}
+
+/// `GET /v1/chat/{id}/reports`.
+async fn reports(State(st): State<ChatState>, headers: HeaderMap, Path(id): Path<String>) -> Response {
+    let owner = match require_owner(&st, &headers).await {
+        Ok(o) => o,
+        Err(r) => return r,
+    };
+    if let Some(r) = require_verb(&owner, CapabilityVerb::ChatRead, "moderation.delegation_denied") {
+        return r;
+    }
+    let (room, all) = match crate::communities::rooms_of_chat(&st, &owner, &id).await {
+        Ok(x) => x,
+        Err(r) => return r,
+    };
+    let (mut open, mut waiting, mut i_moderate) = (Vec::new(), 0, false);
+    for r in &all {
+        match st.rooms.reports(r, &owner.key_id).await {
+            Ok(x) => {
+                i_moderate |= x.i_moderate && r.group == room.group;
+                waiting += x.not_readable_yet;
+                open.extend(x.reports);
+            }
+            Err(e) => return answer(e),
+        }
+    }
+    Json(serde_json::json!({
+        "community_id": room.group,
+        "reports": open,
+        "not_readable_yet": waiting,
+        "i_moderate": i_moderate,
+    }))
+    .into_response()
+}
+
+#[derive(serde::Deserialize)]
+struct AnswerBody {
+    answer: String,
+    /// A moderator's answer is one vote and no decision.
+    #[serde(default)]
+    as_member: bool,
+}
+
+/// What an act wrote.
+fn wrote(room: &RoomView, r: Result<Vec<RowId>, Refusal>) -> Response {
+    match r {
+        Ok(rows) => Json(serde_json::json!({
+            "community_id": room.group,
+            "written": rows.iter().map(rooms::hex_of).collect::<Vec<_>>(),
+        }))
+        .into_response(),
+        Err(r) => answer(r),
+    }
+}
+
+async fn answer_report(State(st): State<ChatState>, headers: HeaderMap, Path((id, report)): Path<(String, String)>, body: axum::body::Bytes) -> Response {
+    use crate::rooms::members_check::Answer;
+    let (owner, pen) = match actor(&st, &headers).await {
+        Ok(x) => x,
+        Err(r) => return r,
+    };
+    let b = serde_json::from_slice::<AnswerBody>(&body).ok();
+    let (said, as_member) = match b.as_ref().map(|b| (b.answer.trim(), b.as_member)) {
+        Some(("keep", m)) => (Answer::Keep, m),
+        Some(("remove", m)) => (Answer::Remove, m),
+        _ => return malformed("the body is {\"answer\": \"keep\" | \"remove\", \"as_member\"?: bool}"),
+    };
+    let (room, row) = match room_of_row(&st, &owner, &id, &report).await {
+        Ok(x) => x,
+        Err(r) => return r,
+    };
+    wrote(&room, st.rooms.answer_report(&room, &pen, &row, said, as_member).await)
+}
+
+#[derive(Default, serde::Deserialize)]
+struct ObjectBody {
+    #[serde(default)]
+    why: Option<String>,
+}
+
+async fn object(State(st): State<ChatState>, headers: HeaderMap, Path((id, act)): Path<(String, String)>, body: axum::body::Bytes) -> Response {
+    let (owner, pen) = match actor(&st, &headers).await {
+        Ok(x) => x,
+        Err(r) => return r,
+    };
+    let b = if body.is_empty() { Ok(ObjectBody::default()) } else { serde_json::from_slice::<ObjectBody>(&body) };
+    let Ok(b) = b else {
+        return malformed("the body is {\"why\"?: string}");
+    };
+    let (room, row) = match room_of_row(&st, &owner, &id, &act).await {
+        Ok(x) => x,
+        Err(r) => return r,
+    };
+    wrote(&room, st.rooms.object(&room, &pen, &row, b.why.as_deref()).await.map(|r| vec![r]))
+}
+
+async fn take_back(State(st): State<ChatState>, headers: HeaderMap, Path((id, of)): Path<(String, String)>) -> Response {
+    let (owner, pen) = match actor(&st, &headers).await {
+        Ok(x) => x,
+        Err(r) => return r,
+    };
+    let (room, row) = match room_of_row(&st, &owner, &id, &of).await {
+        Ok(x) => x,
+        Err(r) => return r,
+    };
+    wrote(&room, st.rooms.take_back(&room, &pen, &row).await)
+}
+
+/// How often a device looks at what it owes the count of the reports.
+const COUNT_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// [`RoomsHost::settle_reports`] and the takedowns a room decided, by themselves.
+pub(crate) fn spawn_count(st: ChatState) -> tokio::task::JoinHandle<()> {
+    crate::workload::spawn_loop("room_reports", async move {
+        let mut over = BTreeMap::new();
+        loop {
+            tokio::select! {
+                () = crate::node_control::stopping() => break,
+                () = tokio::time::sleep(COUNT_EVERY) => {}
+            }
+            if let Err(e) = st.engine.takedown_sweep().await {
+                tracing::debug!(error = %e, "reports: the takedowns are looked at again later");
+            }
+            let Ok(node) = crate::node_key::this_node_id(&st.engine).await else { continue };
+            let Ok(Some(person)) = crate::auth::ownership::node_owner(&st.engine, &node).await else { continue };
+            let Some(pen) = crate::block_everywhere::pen_here(&st.engine, &st.rooms, &st.user_seed_dir, &node, &person).await else { continue };
+            if let Err(e) = st.rooms.settle_reports(&pen, &mut over, chrono::Utc::now().timestamp_millis()).await {
+                tracing::debug!(reason = e.reason, detail = %e.detail, "reports: looked at again later");
+            }
+        }
+    })
 }
 
 /// `GET /v1/chat/{id}/flags`: every flagged item of the room, with its flags
@@ -478,6 +636,10 @@ pub(crate) fn routes() -> Router<ChatState> {
     use axum::routing::{get, post};
     Router::new()
         .route("/v1/chat/{community_id}/flags", get(room_flags))
+        .route("/v1/chat/{community_id}/reports", get(reports))
+        .route("/v1/chat/{community_id}/reports/{report_id}/answer", post(answer_report))
+        .route("/v1/chat/{community_id}/acts/{act_id}/object", post(object))
+        .route("/v1/chat/{community_id}/answers/{row_id}/take-back", post(take_back))
         .route("/v1/chat/{community_id}/items/{item_id}/flag", post(flag))
         .route("/v1/chat/{community_id}/items/{item_id}/clear", post(clear))
         .route("/v1/chat/{community_id}/items/{item_id}/reveal", post(reveal))

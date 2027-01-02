@@ -2278,6 +2278,8 @@ pub fn router(
         crate::device_removal::spawn_removals(state.clone());
         // 0.7.14 (#1112): a block holds on all of a person's devices.
         crate::block_everywhere::spawn(Arc::clone(&state.engine), state.rooms.clone(), state.user_seed_dir.clone());
+        // 0.7.14 (#665): this device counts the votes on the reports of its rooms.
+        crate::room_moderation::spawn_count(state.clone());
     }
     Router::new()
         .route(

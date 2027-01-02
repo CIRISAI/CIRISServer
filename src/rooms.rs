@@ -294,6 +294,7 @@ pub use group_seats::CallSeat;
 
 // 0.7.7: a moderator's flag, its clear, a member's reveal (CIRISServer#911).
 mod flags;
+pub mod members_check;
 pub use flags::{FlagView, ItemFlagsView, FLAG_CLASSES};
 pub(crate) use flags::flag_family;
 // 0.7.7: leaving a room never fails (CIRISServer#1071).

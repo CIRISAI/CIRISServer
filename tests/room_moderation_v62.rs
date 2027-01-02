@@ -20,59 +20,9 @@
 
 mod rooms_support;
 
-use std::net::SocketAddr;
-
-use ciris_server::rooms::{self, RoomView};
+use ciris_server::rooms;
+use rooms_support::{addrs, linked, seat_b};
 use serde_json::json;
-
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
-}
-
-fn addrs(n: usize) -> Vec<SocketAddr> {
-    let mut ports: Vec<u16> = Vec::new();
-    while ports.len() < n {
-        let p = free_port();
-        if !ports.contains(&p) {
-            ports.push(p);
-        }
-    }
-    ports.into_iter().map(|p| format!("127.0.0.1:{p}").parse().unwrap()).collect()
-}
-
-async fn linked(a: &rooms_support::Node, b: &rooms_support::Node) -> bool {
-    let (ma, mb) = (a.mesh.clone().unwrap(), b.mesh.clone().unwrap());
-    rooms_support::until(120, || {
-        let (ma, mb) = (ma.clone(), mb.clone());
-        let (ak, bk) = (a.node_key.clone(), b.node_key.clone());
-        async move { (ma.knows_peer(&bk) && mb.knows_peer(&ak)).then_some(()) }
-    })
-    .await
-    .is_some()
-}
-
-/// A invites B into `room`; B accepts and is seated on A's roster.
-async fn seat_b(a: &rooms_support::Node, b: &rooms_support::Node, room: &RoomView) -> RoomView {
-    let intro = b.rooms.device_rows(&b.pen).await.expect("B's device rows");
-    if let Err(r) = a.rooms.invite(room, &a.pen, b.pen.iss(), &intro).await {
-        panic!("invite: {r:?}; A's notes: {:?}", a.rooms.notes());
-    }
-    let got = rooms_support::until(90, || async {
-        b.rooms.read_mail(&b.pen).await.ok()?;
-        b.rooms.invitations().await.ok()?.into_iter().find(|i| i.room == room.group)
-    })
-    .await;
-    assert!(got.is_some(), "B never held the invitation; A's notes: {:?}", a.rooms.notes());
-    b.rooms.answer(&b.pen, &room.group, true).await.expect("accept");
-    rooms_support::until(90, || async {
-        let _ = b.rooms.read_mail(&b.pen).await;
-        a.rooms.read_mail(&a.pen).await.ok()?;
-        let v = a.rooms.view(&room.group).await.ok()??;
-        (v.roster.len() == 2).then_some(v)
-    })
-    .await
-    .unwrap_or_else(|| panic!("A never seated B; A's notes: {:?}", a.rooms.notes()))
-}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_moderators_flag_its_clear_and_a_reveal_on_one_node() {
@@ -335,13 +285,6 @@ async fn a_member_s_read_holds_a_moderator_s_flag_until_they_choose_to_see_it() 
     b.rooms.flag_item(&b_room, &b.pen, &b_msg, "infohazard").await.expect("B flags");
     let h = held_for_viewer(&b.rooms, &b_room, &[b_msg], &b_key).await;
     assert_eq!(h.get(&b_msg), Some(&Hold::Shown), "a non-holder's flag holds nothing");
-    // A report by B would remove the message after 48 hours, with no vote to
-    // stop it: refused, and nothing of it is written.
-    let before = b.rooms.item_flags(&b_room, &plain).await.expect("the flags").flags.len();
-    let no = b.rooms.flag_item(&b_room, &b.pen, &plain, "reported").await.err().expect("a member's report is refused");
-    assert_eq!((no.status, no.reason), (501, "moderation.report_not_served"), "{no:?}");
-    assert_eq!(b.rooms.item_flags(&b_room, &plain).await.expect("the flags").flags.len(), before, "a row was written");
-
     // B chooses to see it: shown to B by choice.
     b.rooms.reveal_item(&b_room, &b.pen, &flagged).await.expect("B reveals");
     let h = held_for_viewer(&b.rooms, &b_room, &[flagged], &b_key).await;

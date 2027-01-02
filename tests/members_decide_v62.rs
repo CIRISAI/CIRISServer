@@ -1,0 +1,160 @@
+//! What the members of a private room decide about what is in it (CC 4.5.13;
+//! CIRISServer#665, #873), on two nodes: a report and its votes, a moderator's keep,
+//! what becomes of a report nobody answers, and an objection.
+//!
+//! `timeout 1500 cargo test --test members_decide_v62 -- --nocapture --test-threads=1`
+
+mod rooms_support;
+
+use std::collections::BTreeMap;
+
+use ciris_persist::federation::edition2::names::RowId;
+use ciris_server::rooms::members_check::{Answer, RoomReports};
+use ciris_server::rooms::{self, RoomView};
+use ciris_server::room_moderation::{held_for_viewer, Hold};
+use rooms_support::Node;
+
+const DAY_MS: i64 = 86_400_000;
+
+async fn pair() -> (Node, Node, RoomView, RoomView) {
+    let at = rooms_support::addrs(2);
+    let a = rooms_support::node("decide-a", 0x71, Some((at[0], Vec::new()))).await;
+    let b = rooms_support::node("decide-b", 0x72, Some((at[1], vec![at[0]]))).await;
+    assert!(rooms_support::linked(&a, &b).await, "A and B never linked");
+    let room = a.rooms.found(&a.pen, "decides", true).await.expect("found");
+    let room = rooms_support::seat_b(&a, &b, &room).await;
+    let on_b = rooms_support::until(90, || async {
+        let _ = b.rooms.read_mail(&b.pen).await;
+        b.rooms.view(&room.group).await.ok().flatten().filter(|v| v.roster.len() == 2)
+    })
+    .await
+    .expect("B never saw the room with both in it");
+    (a, b, room, on_b)
+}
+
+/// The open reports as `n` sees them, once `ok` holds.
+async fn reports(n: &Node, room: &RoomView, ok: impl Fn(&RoomReports) -> bool) -> RoomReports {
+    let got = rooms_support::until(120, || async {
+        let _ = n.rooms.read_mail(&n.pen).await;
+        n.rooms.reports(room, n.pen.iss()).await.ok().filter(|r| ok(r))
+    })
+    .await;
+    match got {
+        Some(r) => r,
+        None => panic!("never so: {:?}", n.rooms.reports(room, n.pen.iss()).await),
+    }
+}
+
+async fn text_on(n: &Node, room: &RoomView, id: &RowId) -> bool {
+    rooms_support::until(120, || async {
+        let _ = n.rooms.read_mail(&n.pen).await;
+        n.rooms.messages(room, n.pen.iss()).await.ok()?.iter().any(|m| m.id == *id).then_some(())
+    })
+    .await
+    .is_some()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_report_its_votes_and_a_moderators_keep() {
+    let (a, b, on_a, on_b) = pair().await;
+    let m = a.rooms.send(&on_a, &a.pen, &rooms::text_inner("is this all right"), None).await.expect("send").id;
+    assert!(text_on(&b, &on_b, &m).await, "B never had the message");
+
+    // B, who moderates nothing, reports it. Both see it open, for two days.
+    let report = b.rooms.flag_item(&on_b, &b.pen, &m, "reported").await.expect("B reports");
+    let on = reports(&b, &on_b, |r| r.reports.len() == 1).await;
+    assert!(on.reports[0].mine && !on.i_moderate, "{on:?}");
+    assert_eq!(on.reports[0].report_id, rooms::hex_of(&report));
+    assert_eq!(on.reports[0].item_attestation_id, Some(rooms::hex_of(&m)));
+    let left = on.reports[0].closes_at_ms - chrono::Utc::now().timestamp_millis();
+    assert!((DAY_MS..=2 * DAY_MS).contains(&left), "it closes in {left} ms");
+    let on = reports(&a, &on_a, |r| r.reports.len() == 1).await;
+    assert!(!on.reports[0].mine && on.i_moderate, "{on:?}");
+
+    // B votes, thinks again, and takes the vote back: one vote at any time.
+    b.rooms.answer_report(&on_b, &b.pen, &report, Answer::Remove, false).await.expect("B votes");
+    assert_eq!(reports(&b, &on_b, |r| r.reports.len() == 1).await.reports[0].my_vote, Some("remove"));
+    let changed = b.rooms.answer_report(&on_b, &b.pen, &report, Answer::Keep, false).await.expect("B changes it");
+    assert_eq!(changed.len(), 2, "the earlier vote is taken back, and the new one written");
+    assert_eq!(reports(&b, &on_b, |r| r.reports.len() == 1).await.reports[0].my_vote, Some("keep"));
+    b.rooms.take_back(&on_b, &b.pen, &report).await.expect("B takes it back");
+    assert_eq!(reports(&b, &on_b, |r| r.reports.len() == 1).await.reports[0].my_vote, None);
+    let none = b.rooms.take_back(&on_b, &b.pen, &report).await.expect_err("nothing is left");
+    assert_eq!(none.reason, "moderation.nothing_to_take_back", "{none:?}");
+
+    // A moderates: one word settles it, on both devices, and nobody is asked any more.
+    a.rooms.answer_report(&on_a, &a.pen, &report, Answer::Keep, false).await.expect("A keeps it");
+    reports(&a, &on_a, |r| r.reports.is_empty() && r.not_readable_yet == 0).await;
+    reports(&b, &on_b, |r| r.reports.is_empty() && r.not_readable_yet == 0).await;
+    let late = b.rooms.answer_report(&on_b, &b.pen, &report, Answer::Remove, false).await.expect_err("it is over");
+    assert_eq!((late.status, late.reason), (409, "moderation.report_closed"), "{late:?}");
+    // Three days on it is still there.
+    let later = chrono::Utc::now().timestamp_millis() + 3 * DAY_MS;
+    b.rooms.settle_reports(&b.pen, &mut BTreeMap::new(), later).await.expect("B counts");
+    let me = b.rooms.speaker(&on_b, b.pen.iss()).await.unwrap().expect("B's key");
+    assert_eq!(held_for_viewer(&b.rooms, &on_b, &[m], &me).await.get(&m), Some(&Hold::Shown));
+    for n in [&a, &b] {
+        let _ = std::fs::remove_dir_all(&n.home);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_nobody_answers_for_is_taken_away() {
+    let (a, b, on_a, on_b) = pair().await;
+    let m = a.rooms.send(&on_a, &a.pen, &rooms::text_inner("nobody speaks up for this"), None).await.expect("send").id;
+    let other = a.rooms.send(&on_a, &a.pen, &rooms::text_inner("and this is fine"), None).await.expect("send").id;
+    assert!(text_on(&b, &on_b, &m).await && text_on(&b, &on_b, &other).await, "B never had the messages");
+    let report = b.rooms.flag_item(&on_b, &b.pen, &m, "reported").await.expect("B reports");
+    reports(&a, &on_a, |r| r.reports.len() == 1).await;
+
+    let now = chrono::Utc::now().timestamp_millis();
+    for (n, room) in [(&a, &on_a), (&b, &on_b)] {
+        // Today each device only says since when it counts, and says it once.
+        let mut over = BTreeMap::new();
+        assert_eq!(n.rooms.settle_reports(&n.pen, &mut over, now).await.expect("count"), 1, "its own start");
+        assert_eq!(n.rooms.settle_reports(&n.pen, &mut over, now).await.expect("count"), 0, "a second time");
+        let dir = n.engine.federation_directory();
+        assert!(dir.purge_execution(&rooms::hex_of(&report)).await.expect("read").is_none(), "too early");
+        // Three days on it is taken away, and the other message is not.
+        n.rooms.settle_reports(&n.pen, &mut over, now + 3 * DAY_MS).await.expect("count");
+        let e = dir.purge_execution(&rooms::hex_of(&report)).await.expect("read").expect("taken away on this device");
+        assert!(e.finalized_at.is_none(), "deleted for good only after 30 days: {e:?}");
+        let texts: Vec<String> = n.rooms.messages(room, n.pen.iss()).await.expect("read").iter().map(|m| format!("{m:?}")).collect();
+        assert!(!texts.iter().any(|t| t.contains("nobody speaks up")), "{texts:?}");
+        assert!(texts.iter().any(|t| t.contains("and this is fine")), "{texts:?}");
+        // And after the 30 days it is deleted.
+        n.rooms.settle_reports(&n.pen, &mut BTreeMap::new(), now + 40 * DAY_MS).await.expect("count");
+        let e = dir.purge_execution(&rooms::hex_of(&report)).await.expect("read").expect("still written down");
+        assert!(e.finalized_at.is_some(), "{e:?}");
+    }
+    for n in [&a, &b] {
+        let _ = std::fs::remove_dir_all(&n.home);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_member_objects_to_what_a_moderator_did() {
+    let (a, b, on_a, on_b) = pair().await;
+    let m = b.rooms.send(&on_b, &b.pen, &rooms::text_inner("B's own"), None).await.expect("send").id;
+    assert!(text_on(&a, &on_a, &m).await, "A never had the message");
+    let act = a.rooms.flag_item(&on_a, &a.pen, &m, "infohazard").await.expect("A withholds it");
+    let own = a.rooms.object(&on_a, &a.pen, &act, None).await.expect_err("A's own");
+    assert_eq!(own.reason, "moderation.own_act", "{own:?}");
+
+    let seen = rooms_support::until(120, || async {
+        let _ = b.rooms.read_mail(&b.pen).await;
+        b.rooms.acts_on(&on_b, b.pen.iss(), &m).await.ok().filter(|a| a.len() == 1)
+    })
+    .await
+    .expect("B never saw what A did");
+    // Two in the room: one objection is not more than half of two voices.
+    assert_eq!((seen[0].standing, seen[0].still_needed, seen[0].can_be_lifted, seen[0].mine), ("stands", 2, false, false), "{seen:?}");
+    let o = b.rooms.object(&on_b, &b.pen, &act, Some("it is a recipe")).await.expect("B objects");
+    assert_eq!(b.rooms.object(&on_b, &b.pen, &act, None).await.expect("again"), o, "one objection of one member");
+    let seen = b.rooms.acts_on(&on_b, b.pen.iss(), &m).await.expect("read");
+    assert_eq!((seen[0].objections, seen[0].still_needed, seen[0].i_objected), (1, 1, true), "{seen:?}");
+    b.rooms.take_back(&on_b, &b.pen, &act).await.expect("B takes it back");
+    for n in [&a, &b] {
+        let _ = std::fs::remove_dir_all(&n.home);
+    }
+}
